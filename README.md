@@ -241,6 +241,7 @@ session controls and reports exit 2 because ledger state is unconfirmed.
 The utility uses the installed `opencode2` CLI for service discovery and
 authentication; `OPENCODE_SWARMS_BIN` selects another compatible executable.
 It needs a running service and never deletes the database or installs packages.
+Its implementation and tests are in `scripts/opencode/`.
 
 See [the Swarm plugin guide](home/.config/opencode/plugins/swarm/README.md)
 for test-engineer responsibilities, recovery, permissions, and limitations.
@@ -253,7 +254,7 @@ These tests use temporary homes and require no downloads or provider requests:
 
 ```bash
 node --test scripts/opencode-profile.test.mjs
-node --test scripts/opencode-swarms.test.mjs
+node --test scripts/opencode/opencode-swarms.test.mjs
 bash scripts/test-links.sh
 node --test home/.config/opencode/plugins/go-usage/test/usage-core.test.js
 node --test home/.config/opencode/plugins/openai-usage/test/*.test.js

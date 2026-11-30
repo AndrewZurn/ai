@@ -469,7 +469,7 @@ delete its database or session history to recover a run.
 ### Operator recovery without an agent
 
 `oc2-swarms` is a terminal utility, linked by the normal home-link setup.
-Before linking, use `node scripts/opencode-swarms.mjs --help` from this checkout.
+Before linking, use `node scripts/opencode/opencode-swarms.mjs --help` from this checkout.
 It uses OpenCode's CLI discovery/authentication, not direct database access.
 
 ```sh
@@ -591,7 +591,7 @@ No downloads or provider requests:
 ```sh
 node --test home/.config/opencode/plugins/swarm/test/*.test.js
 node --test scripts/opencode-profile.test.mjs
-node --test scripts/opencode-swarms.test.mjs
+node --test scripts/opencode/opencode-swarms.test.mjs
 ```
 
 Tests cover workflow validation, complete description-based specialist selection,

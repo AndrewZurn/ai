@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import os from "node:os";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { argumentsFor, run } from "./opencode-swarms.mjs";
 
 function fixture() {
@@ -255,4 +258,13 @@ test("general and every subcommand help work without a running service or target
     if (args.length > 1 && args[0] !== "help") assert.match(lines[0], /Examples:/);
   }
   await assert.rejects(run(["help", "unknown"]), /Unknown help topic/);
+});
+
+test("launcher resolves the relocated swarm script outside the repository", () => {
+  const launcher = fileURLToPath(new URL("../../home/.local/bin/oc2-swarms", import.meta.url));
+  const help = execFileSync("bash", [launcher, "help", "interrupt"], {
+    cwd: os.tmpdir(), encoding: "utf8",
+  });
+  assert.match(help, /Usage: oc2-swarms interrupt/);
+  assert.match(help, /Examples:/);
 });

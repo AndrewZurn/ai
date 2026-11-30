@@ -10,4 +10,4 @@ while [[ -L "${script_path}" ]]; do
   fi
 done
 repo_root=$(cd "$(dirname "${script_path}")/../../.." && pwd)
-exec node "${repo_root}/scripts/opencode-swarms.mjs" "$@"
+exec node "${repo_root}/scripts/opencode/opencode-swarms.mjs" "$@"

@@ -10,6 +10,7 @@ It is intentionally small and script-driven.
 - `scripts/retired-links.txt` lists obsolete repository-owned symlinks.
 - `scripts/link-home.sh` backs up replaced/retired paths and creates symlinks.
 - `scripts/check-links.sh` verifies link targets.
+- `scripts/opencode/` contains the swarm operator utility and its tests.
 - `config/opencode/` contains common settings and machine profiles.
 - `scripts/opencode-profile.mjs` builds local OpenCode config; `oc2 --setup`
   selects a machine profile. See README.md's **OpenCode 2** section before editing.
@@ -30,7 +31,7 @@ Use the scripts below as the primary validation mechanisms.
 - Test OpenCode profiles and the launcher in isolated temporary homes:
   - `node --test scripts/opencode-profile.test.mjs`
 - Test the swarm operator utility without a live service:
-  - `node --test scripts/opencode-swarms.test.mjs`
+  - `node --test scripts/opencode/opencode-swarms.test.mjs`
 - Test the OpenCode Go usage plugin with Node's built-in runner:
   - `node --test home/.config/opencode/plugins/go-usage/test/usage-core.test.js`
 - Test the OpenAI Codex usage plugin with Node's built-in runner:
