@@ -143,6 +143,47 @@ reloads configuration changes; use `/reload` if a full config reload is needed.
 Machine-specific `service.json` and Herdr-generated files stay with their owning
 tools. `oc2-restart-service` remains an explicit, separate service helper.
 
+#### Kotlin and Java language servers (staged, not active)
+
+**OpenCode V2.4.3 does not run language servers, expose LSP tools, or return LSP
+diagnostics.** It accepts and preserves `lsp` settings only. See the
+[V2 migration guide](https://opencode.ai/docs/migrate-v1/#supported-fields-without-direct-native-equivalents)
+and [upstream LSP port task](https://github.com/anomalyco/opencode/issues/38528).
+Use each project's compiler, typecheck, or lint commands until runtime support
+is available. Reloading config or restarting the service does not add support.
+
+Both profiles inherit staged settings from `config/opencode/common.json`:
+
+- `kotlin-ls`: runs `kotlin-lsp --stdio` for `.kt` and `.kts`, using the official
+  [JetBrains Kotlin LSP](https://github.com/Kotlin/kotlin-lsp), based on IntelliJ.
+- `jdtls`: runs `jdtls` for `.java`, using
+  [Eclipse JDT LS](https://github.com/eclipse-jdtls/eclipse.jdt.ls).
+  Java files use a separate server; this setup does not assume Kotlin LSP
+  provides Java diagnostics.
+
+Install the executables on each macOS machine that will use the settings:
+
+```bash
+brew install JetBrains/utils/kotlin-lsp jdtls
+kotlin-lsp --version
+kotlin-lsp --help
+jdtls --help
+oc2 --setup <saved-profile>
+oc2 --profile-status
+```
+
+Installation is separate from profile setup and can download large packages
+and upgrade Homebrew dependencies, including OpenJDK. JDT LS needs Java 21+
+and Python 3; the Homebrew launcher uses its OpenJDK unless `JAVA_HOME` is set.
+Ensure both commands are on the OpenCode **server's** `PATH`, not only the
+terminal client's. Kotlin LSP is alpha software; check its current EULA and
+license requirements before use. Do not store license keys in this repository.
+
+These are configuration/launcher checks, not end-to-end diagnostics tests.
+When native V2 LSP support ships, recheck its configuration and lifecycle
+requirements, then verify diagnostics in real Gradle/Maven projects before
+treating the integration as active.
+
 #### Add a profile
 
 1. Copy `config/opencode/profiles/personal.json` to a new `<name>.json`.

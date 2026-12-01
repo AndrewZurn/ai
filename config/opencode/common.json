@@ -2,6 +2,16 @@
   "$schema": "https://opencode.ai/config.json",
   "default_agent": "plan",
   "update": "notify",
+  "lsp": {
+    "kotlin-ls": {
+      "command": ["kotlin-lsp", "--stdio"],
+      "extensions": [".kt", ".kts"]
+    },
+    "jdtls": {
+      "command": ["jdtls"],
+      "extensions": [".java"]
+    }
+  },
   "mcp": {
     "servers": {
       "playwright": {

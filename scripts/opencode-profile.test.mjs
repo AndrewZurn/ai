@@ -143,6 +143,21 @@ test("personal defaults use Go with local providers, without work settings", t =
 });
 
 for (const profile of ["personal", "work"]) {
+  test(`${profile} stages JetBrains Kotlin and Eclipse Java language servers`, t => {
+    const f = fixture(t);
+    success(f.run(["--setup", profile]));
+    assert.deepEqual(f.config().lsp, {
+      "kotlin-ls": {
+        command: ["kotlin-lsp", "--stdio"],
+        extensions: [".kt", ".kts"],
+      },
+      jdtls: {
+        command: ["jdtls"],
+        extensions: [".java"],
+      },
+    });
+  });
+
   test(`${profile} enables independent browser servers for parallel reviewers`, t => {
     const f = fixture(t);
     success(f.run(["--setup", profile]));
