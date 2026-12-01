@@ -1058,6 +1058,33 @@ test("new user requirements revoke approvals, deduplicate retries, and survive r
   assert.equal(f.state().phase, "CANCELLED");
 });
 
+test("user messages after approval leave the completed run unchanged across restart", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  assert.equal(f.state().phase, "APPROVED");
+  assert(f.state().htmlReport.path);
+  const approved = f.state();
+  const sessions = structuredClone([...f.sessions]);
+  const deliveries = structuredClone([...f.deliveries]);
+  const prompt = {
+    text: "Thanks. Can you explain the result?",
+    files: [{ uri: "file:///repo/follow-up.md", name: "follow-up.md" }],
+    skills: [{ id: "follow-up-skill" }],
+  };
+  await f.gate.externalPrompt("ses_root", "msg_after_approval", prompt);
+  await f.gate.externalPrompt("ses_root", "msg_after_approval", prompt);
+  await f.gate.externalPrompt("ses_root", "msg_follow_up", { text: "Also support empty inputs." });
+  assert.equal(f.state().phase, "APPROVED");
+  assert.deepEqual(f.state(), approved, "messages must not change phase, requirements, report, or history");
+  assert.deepEqual([...f.sessions], sessions, "completed participants must not be interrupted");
+  assert.deepEqual([...f.deliveries], deliveries, "messages must not dispatch blocker notifications");
+  await f.restart().reconcile();
+  assert.deepEqual(await f.tool("status", {}), approved, "approval must remain durable");
+  assert.equal(f.writtenReports.length, 1);
+  assert.equal(f.openedReports.length, 1);
+});
+
 test("only one active run can own a checkout; moved sessions cannot submit", async () => {
   const f = fixture();
   await f.start();
@@ -1999,6 +2026,84 @@ test("new requirements during reporting cannot reuse the previous review approva
   assert.deepEqual(rounds[0].reports, reports,
     "cleared current approvals must not erase the earlier round's historical evidence");
   assert.deepEqual(f.state().reports, {}, "historical verdicts are not current approvals");
+});
+
+test("a user message received during report generation still blocks after reporting releases the lock", async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = fixture({
+    autoReport: false,
+    writeReport: async run => {
+      entered.resolve();
+      await release.promise;
+      return { path: "/repo/.swarms/report.html", candidate: run.candidate.id };
+    },
+  });
+  await reportingReady(f);
+  const rendering = f.tool("report_html", htmlInput(f));
+  await entered.promise;
+  const clarifying = f.gate.externalPrompt("ses_root", "msg_during_report", {
+    text: "Also validate empty inputs.",
+  });
+  release.resolve();
+  await Promise.all([rendering, clarifying]);
+  assert.equal(f.state().phase, "BLOCKED", "arrival before approval must not be discarded");
+  assert.match(f.state().requirements, /Also validate empty inputs/);
+  assert.equal(f.state().history.filter(entry => entry.messageID === "msg_during_report").length, 1);
+  await f.restart().reconcile();
+  assert.equal(f.state().phase, "BLOCKED");
+});
+
+test("a message received after approval stays ignored while browser launch holds the lock", async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = fixture({
+    autoReport: false,
+    openReport: async () => {
+      entered.resolve();
+      await release.promise;
+    },
+  });
+  await reportingReady(f);
+  const rendering = f.tool("report_html", htmlInput(f));
+  await entered.promise;
+  assert.equal(f.state().phase, "APPROVED");
+  const approved = f.state();
+  const chatting = f.gate.externalPrompt("ses_root", "msg_after_approval_during_launch", {
+    text: "Thanks. Explain the result.",
+  });
+  release.resolve();
+  await Promise.all([rendering, chatting]);
+  assert.equal(f.state().phase, "APPROVED");
+  assert.equal(f.state().requirements, approved.requirements);
+  assert.deepEqual(f.state().history, approved.history);
+  assert.deepEqual(f.state().jobs, approved.jobs);
+  assert.equal(f.state().htmlReport.browser.state, "opened");
+});
+
+test("a queued user message cannot add old-run clarifications to a replacement run", async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = fixture({
+    autoReport: false,
+    writeReport: async run => {
+      entered.resolve();
+      await release.promise;
+      return { path: "/repo/.swarms/report.html", candidate: run.candidate.id };
+    },
+  });
+  await reportingReady(f);
+  const original = f.state().id;
+  const rendering = f.tool("report_html", htmlInput(f));
+  await entered.promise;
+  const replacing = f.gate.start("ses_root", "Replacement task", {}, "PLAN.md");
+  const clarifying = f.gate.externalPrompt("ses_root", "msg_old_run", { text: "Old-run clarification." });
+  release.resolve();
+  await Promise.all([rendering, replacing, clarifying]);
+  assert.notEqual(f.state().id, original);
+  assert.equal(f.state().phase, "PLAN_REVIEW");
+  assert.equal(f.state().requirements, "Replacement task");
+  assert(!f.state().history.some(entry => entry.messageID === "msg_old_run"));
 });
 
 test("an interrupted HTML tool does not publish completion or launch a browser", async () => {

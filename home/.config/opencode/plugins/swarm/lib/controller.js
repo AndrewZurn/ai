@@ -820,8 +820,14 @@ export class SwarmController {
 
   async externalPrompt(sessionID, messageID, prompt, metadata) {
     if (metadata?.reviewGateInternal) return;
+    // Bind input before waiting for the lock: reporting can finish or a new run
+    // can start while it waits. Only messages received after completion are ignored.
+    const admitted = await this.ctx.storage.get(this.key);
+    if (!admitted || admitted.root !== sessionID ||
+      ["APPROVED", "CANCELLED"].includes(admitted.phase)) return;
     return this.locked(async () => {
-      if (!this.run || this.run.root !== sessionID || this.run.phase === "CANCELLED") return;
+      if (!this.run || this.run.id !== admitted.id ||
+        this.run.root !== sessionID || this.run.phase === "CANCELLED") return;
       const root = await this.ctx.session.get({ sessionID });
       if (root.agent !== "orchestrator" || root.location.directory !== this.run.location) {
         if (!terminal(this.run.phase)) await this.block("The primary session left the workflow.");

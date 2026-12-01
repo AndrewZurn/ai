@@ -124,7 +124,7 @@ export async function setup(ctx, dependencies = {}) {
           }
           await ctx.session.synthetic({
             sessionID,
-            text: "Swarm plan enrolled for orchestrator review; implementation has not started. Answer any targeted clarification questions; the builder starts when the plan is clear. /swarm-status checks progress. After implementation starts, ordinary messages pause the workflow as requirement changes and /swarm-resume continues after clarification. /swarm-cancel stops the run. Successful completion saves the HTML summary in <repository-root>/.swarms/ and attempts to open it in the browser.",
+            text: "Swarm plan enrolled for orchestrator review; implementation has not started. Answer any targeted clarification questions; the builder starts when the plan is clear. /swarm-status checks progress. After implementation starts and before completion, ordinary messages pause the workflow as requirement changes and /swarm-resume continues after clarification. After APPROVED, ordinary messages leave the completed run unchanged. /swarm-cancel stops the run. Successful completion saves the HTML summary in <repository-root>/.swarms/ and attempts to open it in the browser.",
           })
         },
       })
@@ -197,10 +197,9 @@ export async function setup(ctx, dependencies = {}) {
         if (!(build || readOnlyReview || (test && event.action === "shell"))) {
           event.effect = "deny"
           event.message = "Swarm: only the active builder may edit; reviewers may only run permitted checks during review."
-        } else if (test && event.action === "shell") {
-          event.effect = "ask"
-          event.message = "Approve this exploratory check. Build tools can write unignored metadata inside the checkout and invalidate the candidate. Check .gitignore first; use a temporary directory outside the checkout where possible. Do not change candidate files or ignore rules."
         }
+        // Active test engineers use the resolved agent/session shell policy.
+        // Never force an allowed check to ask, or weaken an existing deny.
       }
     })
     const abort = new AbortController()

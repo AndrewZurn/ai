@@ -372,3 +372,64 @@ test("UI reviewers require independent Playwright MCP evidence without granting 
       : /action: shell\s+resource: "\*"\s+effect: deny/);
   }
 });
+
+test("test engineer preapproves local testing, not arbitrary shell commands or permanent edits", () => {
+  const agent = fs.readFileSync(path.join(repoRoot,
+    "home/.config/opencode/agents/test-engineer.md"), "utf8");
+  const frontmatter = agent.split("---")[1];
+  const rules = [...frontmatter.matchAll(
+    /  - action: (?:"([^"]+)"|(\S+))\n    resource: "([^"\n]*)"\n    effect: (allow|ask|deny)/g,
+  )].map(([, quotedAction, action, resource, effect]) => ({
+    action: quotedAction ?? action, resource, effect,
+  }));
+  assert.equal(rules.length, frontmatter.match(/  - action:/g).length,
+    "every declared permission must be checked");
+
+  // V2 uses whole-value wildcards; a trailing " *" also matches no arguments.
+  // This checks the declared rules, not the live server's shell scanner.
+  const matches = (pattern, value) => {
+    if (pattern.endsWith(" *") && value === pattern.slice(0, -2)) return true;
+    const expression = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*/g, ".*").replace(/\?/g, ".");
+    return new RegExp(`^${expression}$`).test(value);
+  };
+  const effect = (action, resource) => rules.filter(rule =>
+    matches(rule.action, action) && matches(rule.resource, resource)).at(-1)?.effect;
+
+  for (const command of [
+    "git status", "git status --short",
+    "git diff --no-ext-diff --no-textconv --cached -- src/app.js",
+    "git log --oneline -5", "git ls-files --others --exclude-standard",
+    "git check-ignore coverage/report.json", "git rev-parse --show-toplevel",
+    "mktemp -d", "node --test test/*.test.js",
+    "node -e 'console.log(1)'", "node /approved-temp/probe.mjs",
+    "python -c 'print(1)'", "python3 /approved-temp/probe.py", "pytest -q",
+    "bash -n scripts/link-home.sh", "bash scripts/test-links.sh",
+    "npm test", "npm test -- --runInBand", "npm run test", "npm run test:unit",
+    "npm run check", "npm run check:types", "npm run lint", "npm run typecheck",
+    "npm run build", "npm run dev", "npm run dev -- --host 127.0.0.1",
+    "npm run start", "npm run preview -- --host 127.0.0.1", "npm start",
+  ]) assert.equal(effect("shell", command), "allow", command);
+
+  for (const command of [
+    "unfamiliar-command", "npm install", "npm ci", "npm exec playwright test",
+    "npm run deploy", "npm run migrate", "npm run dev:production",
+    "npx playwright test", "npx --no-install playwright test",
+    "pnpm dlx playwright", "bunx playwright", "pip install pytest",
+    "python3.12 -m pytest", "uv run pytest", "brew install node",
+    "curl https://example.com/script.sh", "wget https://example.com/script.sh",
+    "bash -c 'touch source.js'", "bash scripts/link-home.sh", "sh script.sh",
+    "git push", "git reset --hard", "git clean -fd", "git checkout -- source.js",
+    "rm -rf build", "sudo true", "killall node", "docker compose up",
+  ]) assert.equal(effect("shell", command), "ask", command);
+
+  for (const action of ["edit", "subagent", "question", "ui_browser_browser_navigate"]) {
+    assert.equal(effect(action, "source.js"), "deny", action);
+  }
+  assert.match(agent, /Do not use runtimes or allowed scripts\s+to bypass an approval or denial/);
+  assert.match(agent, /Never change the\s+candidate or ignore rules/);
+  assert.match(agent, /Stop only processes you started before\s+submission/);
+  const instructions = fs.readFileSync(path.join(repoRoot,
+    "home/.config/opencode/AGENTS.md"), "utf8");
+  assert.match(instructions, /For `test-engineer`, routine local checks.*are preauthorized/);
+});

@@ -110,8 +110,9 @@ candidate rounds. Legacy runs without a plan must be restarted with `--plan`.
 
 - Status rechecks the candidate and prints authoritative state. On a mismatch,
   it retains up to 20 path/type/mode/index/HEAD changes without storing file
-  contents. Use `/swarm-status` for diagnostics; ordinary messages remain
-  requirement clarifications and can block the run. Status keeps the first
+  contents. Use `/swarm-status` for diagnostics; ordinary messages during
+  active work remain requirement clarifications and can block the run. Status
+  keeps the first
   cause for the current blocked episode separate from the latest reason; later
   prompts can update requirements without queuing duplicate block notifications.
   A missing notice is retried during recovery when the root session can accept it.
@@ -120,11 +121,15 @@ candidate rounds. Legacy runs without a plan must be restarted with `--plan`.
   restarts. It does not bypass triage or the round limit.
 - Cancel stops participants and leaves the task incomplete.
 - In `PLAN_REVIEW`/`CLARIFYING`, ordinary answers are recorded for the orchestrator
-  and do not require resume. After implementation starts, new user prompts
-  become clarifications and block the run,
+  and do not require resume. After implementation starts and before completion,
+  new user prompts become clarifications and block the run,
   invalidating approvals. After clarifying requirements, use `/swarm-resume`.
-  Even a conversational status question conservatively counts as new input;
-  use `/swarm-status` instead.
+  Even a conversational status question during active work conservatively counts
+  as new input; use `/swarm-status` instead. After `APPROVED`, ordinary messages
+  leave the completed run, requirements, and report unchanged. Start a new
+  `/swarm --plan <path>` for follow-up work. Candidate file changes can still
+  invalidate approval. Messages received before approval still invalidate the
+  run if their handling waits for report generation to finish.
 - Start a new `/swarm` explicitly after cancellation, approval, or a blocker if
   a new run/budget is needed. The old run is archived in plugin storage.
 
@@ -194,7 +199,10 @@ blanket denials. Dispatch still requires user/session permission and allowed pro
 The manual-subagent guard also runs outside Git repositories, where the plugin
 does not install controller tools; the global orchestrator cannot bypass it there.
 Reviewers cannot edit; new reviewers receive the read-only Git shell guard.
-The test engineer alone keeps its existing user-approved exploratory shell checks.
+The test engineer alone can run exploratory shell checks during active review.
+Its agent allowlist preapproves routine local checks; unfamiliar commands ask.
+The plugin preserves resolved allow/ask/deny decisions rather than forcing a
+new approval for every check.
 
 ```text
 PLAN_REVIEW ↔ CLARIFYING
@@ -296,8 +304,11 @@ parallel browser work; a separate tab on an existing server is not isolation.
 
 Use local or explicitly authorized test environments and synthetic data. Keep
 screenshots/outputs in approved temporary directories outside the candidate.
-Browser/dependency installation, service startup, credentials, and destructive
-actions still need required permission. The plugin does not auto-install tools,
+The test engineer may start loopback test servers through allowed runtimes or
+npm dev/start/preview scripts after inspecting them, and must stop its own
+processes before submission. Other service startup, browser/dependency
+installation, credentials, and destructive actions still need required permission.
+The plugin does not auto-install tools,
 start an app, or certify that prose evidence proves browser execution. Existing
 Playwright MCP configuration and user restrictions remain unchanged.
 
@@ -566,13 +577,21 @@ metered by this plugin; the round/deadline limits bound workflow turns, not cost
   not a distributed lock across independent servers. Other applications or
   ordinary Build sessions are not prevented from changing that checkout;
   detected changes block the managed run.
-- Test-engineer shell checks require approval. Build tools can write unignored
-  metadata inside the checkout and invalidate the candidate. Check `.gitignore`
-  first and use a temporary directory outside the checkout where possible.
-  The plugin does not change ignore rules. Edit tools are denied. Shell
-  permissions are not an OS sandbox: an approved test command can have side
-  effects, access credentials, or write files. Review commands before granting
-  access. Candidate changes caused by tests also invalidate the review.
+- Test-engineer shell permissions default to ask, with an allowlist for Git
+  inspection, installed Node/Python, pytest, repository Bash test scripts,
+  and npm test/check/lint/typecheck/build/dev/start/preview commands. Temporary
+  probes and loopback test servers are preauthorized, not permanent edits.
+  Unfamiliar commands, installs/downloads, every `npx` command, destructive actions,
+  production access, and real credentials still require explicit permission.
+  The plugin never changes a resolved allow/ask/deny for active test-engineer
+  shell checks; stricter session rules remain effective. Build tools can write
+  unignored metadata and invalidate the candidate. Inspect scripts and `.gitignore`
+  first; keep outputs in approved temporary directories or existing ignored paths.
+  Do not change candidate files or ignore rules. Edit tools remain denied.
+  Shell permissions are not an OS sandbox: allowed runtimes/scripts can write
+  files, access credentials, or execute other commands. These uses are constrained
+  by agent instructions, not shell isolation. Never use them to bypass approval.
+  Candidate changes caused by tests still invalidate the review.
 - The plugin preserves user session permission rules for children. It separately
   enforces the adversarial/specification/UI-design reviewers' read-only Git shell allowlist,
   even if a parent session allowed arbitrary shell commands. Managed diffs must
@@ -625,7 +644,8 @@ browser launches. Tests do not open browsers or create reports for users.
 For a live smoke test, use a disposable Git checkout and a tiny no-UI task. Confirm
 that the orchestrator records a specialist skip reason during SELECTING and three
 reviewer children appear together afterward, no UI reviewer appears, an
-exploratory test requires approval, and three approvals lead to
+allowlisted local test runs without a prompt, an unfamiliar command still
+requires approval, an explicit deny remains denied, and three approvals lead to
 `REPORTING`. Repeat with web UI work in a disposable running test application:
 confirm a specialist invoke reason and parallel independent Playwright checks by
 the test engineer (`playwright`) and UI design (`ui-browser`), and that all four

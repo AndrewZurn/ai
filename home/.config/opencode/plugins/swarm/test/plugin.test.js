@@ -61,7 +61,9 @@ test("standard instructions include reusable workflow policy without seeded-eval
     /final response must link htmlReport\.path.*candidate ID, review rounds, test evidence.*limitations/,
     /Do not claim checks that were not run/,
     /use \/swarm-status rather than a conversational status question/,
-    /After implementation starts, new ordinary messages.*invalidate current approvals.*block the workflow/,
+    /After implementation starts and before completion, new ordinary messages.*invalidate current approvals.*block the workflow/,
+    /After APPROVED, ordinary messages leave the completed run unchanged/,
+    /start a new \/swarm --plan <path> for follow-up work/,
     /\/swarm-resume after clarification/,
     /Wait for plugin notifications rather than polling/,
   ]) assert.match(orchestratorInstructions, requirement);
@@ -393,6 +395,7 @@ async function scriptedRun(t, uiChanges) {
   assert.equal(synthetics[0].sessionID, "ses_root");
   assert.match(synthetics[0].text, /\/swarm-status checks progress/);
   assert.match(synthetics[0].text, /ordinary messages pause the workflow/);
+  assert.match(synthetics[0].text, /After APPROVED, ordinary messages leave the completed run unchanged/);
   assert.match(synthetics[0].text, /\/swarm-resume.*\/swarm-cancel/);
   assert(!synthetics[0].text.includes(orchestratorInstructions),
     "persistent startup help must not retain the agent-only workflow policy");
@@ -446,14 +449,25 @@ async function scriptedRun(t, uiChanges) {
   assert(subscriber.signal);
   await select();
   assert.equal(active().phase, "REVIEWING");
-  const testShell = {
-    sessionID: run.sessions["test-engineer"], action: "shell", effect: "allow",
+  const testSession = run.sessions["test-engineer"];
+  for (const resources of [
+    ["node --test test/*.test.js"],
+    ["npm test", "npx playwright install"],
+    ["python3 -c 'print(1)'"],
+    ["git status --short"],
+  ]) {
+    for (const effect of ["allow", "ask", "deny"]) {
+      const event = { sessionID: testSession, action: "shell", resources, effect };
+      await hooks.get("permission:evaluate")(event);
+      assert.equal(event.effect, effect, `test engineer must preserve ${effect}: ${resources}`);
+      assert.equal(event.message, undefined, "no unconditional exploratory approval prompt");
+    }
+  }
+  const testEdit = {
+    sessionID: testSession, action: "edit", resources: ["code.js"], effect: "allow",
   };
-  await hooks.get("permission:evaluate")(testShell);
-  assert.equal(testShell.effect, "ask");
-  assert.match(testShell.message, /unignored metadata inside the checkout/);
-  assert.match(testShell.message, /Check \.gitignore first/);
-  assert.match(testShell.message, /Do not change candidate files or ignore rules/);
+  await hooks.get("permission:evaluate")(testEdit);
+  assert.equal(testEdit.effect, "deny", "local testing does not grant candidate edit access");
   for (const [role, action, expected] of [
     ["test-engineer", "ui_browser_browser_navigate", "deny"],
     ["test-engineer", "playwright_browser_navigate", "allow"],
@@ -498,6 +512,12 @@ async function scriptedRun(t, uiChanges) {
       }] : [],
       decisions: [],
     }, run.sessions[role]);
+    const afterReport = {
+      sessionID: run.sessions[role], action: "shell",
+      resources: ["node --test test/*.test.js"], effect: "allow",
+    };
+    await hooks.get("permission:evaluate")(afterReport);
+    assert.equal(afterReport.effect, "deny", "review submission ends shell access");
     sessions.get(run.sessions[role]).time.idle = Date.now() + 2000;
     messages.get(run.sessions[role]).push({
       type: "idle", id: `msg_${role}_idle`, outcome: "succeeded",
@@ -510,6 +530,12 @@ async function scriptedRun(t, uiChanges) {
   t.after(finalCleanup);
   finalCleanup = await finishUI(finalCleanup);
   assert.equal(active().phase, "TRIAGING");
+  const inactiveTestShell = {
+    sessionID: testSession, action: "shell",
+    resources: ["node --test test/*.test.js"], effect: "allow",
+  };
+  await hooks.get("permission:evaluate")(inactiveTestShell);
+  assert.equal(inactiveTestShell.effect, "deny", "test access is limited to active review");
   const triageJob = active().jobs.at(-1);
   assert.equal(triageJob.role, "orchestrator");
   assert.equal(triageJob.kind, "triage");
@@ -604,6 +630,15 @@ async function scriptedRun(t, uiChanges) {
   assert.equal((await invoke("status", {}, "ses_root")).phase, "APPROVED",
     "restart retains artifact provenance and the candidate fingerprint");
   assert.equal(openedReports.length, 1, "restart does not open another browser tab");
+  const completed = structuredClone(active());
+  const completedPrompts = prompts.length;
+  await hooks.get("session:prompt")({
+    sessionID: "ses_root", messageID: "msg_after_approval",
+    prompt: { text: "Thanks. Explain the completed review." },
+  });
+  assert.deepEqual(active(), completed, "post-approval chat must not change the completed run");
+  assert.equal((await invoke("status", {}, "ses_root")).phase, "APPROVED");
+  assert.equal(prompts.length, completedPrompts, "post-approval chat must not queue a blocker");
   sessions.get("ses_root").agent = "build";
   const buildContext = {
     sessionID: "ses_root", agent: "build", system: [], tools: {},

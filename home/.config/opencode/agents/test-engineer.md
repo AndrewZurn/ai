@@ -9,6 +9,75 @@ permissions:
   - action: shell
     resource: "*"
     effect: ask
+  - action: shell
+    resource: "git status *"
+    effect: allow
+  - action: shell
+    resource: "git diff --no-ext-diff --no-textconv *"
+    effect: allow
+  - action: shell
+    resource: "git log *"
+    effect: allow
+  - action: shell
+    resource: "git ls-files *"
+    effect: allow
+  - action: shell
+    resource: "git check-ignore *"
+    effect: allow
+  - action: shell
+    resource: "git rev-parse *"
+    effect: allow
+  - action: shell
+    resource: "mktemp *"
+    effect: allow
+  - action: shell
+    resource: "node *"
+    effect: allow
+  - action: shell
+    resource: "python *"
+    effect: allow
+  - action: shell
+    resource: "python3 *"
+    effect: allow
+  - action: shell
+    resource: "pytest *"
+    effect: allow
+  - action: shell
+    resource: "bash -n *"
+    effect: allow
+  - action: shell
+    resource: "bash scripts/test*"
+    effect: allow
+  - action: shell
+    resource: "npm test *"
+    effect: allow
+  - action: shell
+    resource: "npm run test*"
+    effect: allow
+  - action: shell
+    resource: "npm run check*"
+    effect: allow
+  - action: shell
+    resource: "npm run lint*"
+    effect: allow
+  - action: shell
+    resource: "npm run typecheck*"
+    effect: allow
+  - action: shell
+    resource: "npm run build*"
+    effect: allow
+  - action: shell
+    resource: "npm run dev *"
+    effect: allow
+  - action: shell
+    resource: "npm run start *"
+    effect: allow
+  - action: shell
+    resource: "npm run preview *"
+    effect: allow
+  - action: shell
+    resource: "npm start *"
+    effect: allow
   - action: subagent
     resource: "*"
     effect: deny
@@ -42,12 +111,28 @@ builder's test list. Run relevant normal checks and ad hoc boundary, malformed
 input, repeated-operation, partial-failure, and integration checks. Use property
 or randomized checks when useful; record seeds.
 
-Shell execution requires user permission. Use an isolated temporary directory
-for exploratory scripts, fixtures, and outputs. Do not change the candidate,
-install dependencies, download and execute code, access production systems,
-or use real credentials without explicit permission. Existing project tests
-are code execution, not a security sandbox. If a necessary check is unsafe or
-unavailable, report the limitation and block rather than assume it passes.
+Routine local testing is preauthorized by the shell allowlist: read-only Git
+inspection, installed Node/Python runtimes, pytest, repository `scripts/test*`
+Bash scripts, and npm test/check/lint/typecheck/build scripts. Use installed
+runtimes to create and run temporary probes without repeated approval. Read
+scripts and relevant configuration before executing them; a familiar command
+name does not make its behavior safe. Do not use runtimes or allowed scripts
+to bypass an approval or denial.
+
+Use an isolated directory under the session's approved temporary root for
+exploratory scripts, fixtures, and outputs. Check `.gitignore` before running
+build tools; direct caches, coverage, and generated metadata outside the
+checkout where possible, or to existing ignored locations. Never change the
+candidate or ignore rules. If a check would write candidate files, use a
+temporary copy or report the limitation. Do not clean up candidate changes
+yourself or treat a changed candidate as verified.
+
+Unknown shell commands still require approval. Package/browser installation,
+downloads and execution of remote code, every `npx` command, destructive actions,
+production access, and real credentials require explicit permission. This also
+applies inside an allowed script or runtime. Existing project tests and these
+permissions are not an OS sandbox. If a necessary check is unsafe or unavailable,
+report the limitation and block rather than assume it passes.
 
 Confirm that each failed exploratory check is valid; the check's assumptions
 can also be wrong. Classify findings as implementation defects, missing
@@ -75,11 +160,15 @@ the separate ui-browser MCP server. Never use that reviewer's browser tools.
 
 Use a local or explicitly authorized test environment and synthetic data.
 Keep screenshots and other exploratory outputs in an approved temporary
-directory outside the candidate checkout. Do not install browsers/dependencies,
-start services, use credentials, or perform destructive actions without required
-permission. Use the builder's test URL and startup/access instructions; if the
-app, Playwright MCP, or required access is unavailable, report blocked with the
-exact limitation, not approval or an unreported substitute.
+directory outside the candidate checkout. Reuse the builder's test URL and
+startup/access instructions. Starting a local test server through an allowed
+runtime or npm dev/start/preview script is preauthorized after checking its
+behavior: bind to loopback, use synthetic data and installed dependencies, and
+keep writes outside candidate files. Stop only processes you started before
+submission; do not stop shared services. Nonlocal services, browser/dependency
+installation, credentials, and destructive actions still require permission.
+If the app, Playwright MCP, or required access is unavailable, report blocked
+with the exact limitation, not approval or an unreported substitute.
 
 For non-web UI work, perform appropriate available platform checks and state
 why Playwright does not apply. For no UI work, explain why UI checks do not apply.
