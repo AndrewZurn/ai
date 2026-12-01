@@ -209,6 +209,7 @@ export function candidate(run, input, fingerprint) {
     summary: input.summary, evidence: input.evidence, ui: input.ui,
     ...(run.workflow ? { reviewers: requiredReviewers(run) } : {}),
   };
+  run.candidateInvalidation = null;
   run.reports = {};
   run.phase = "HANDOFF";
 }

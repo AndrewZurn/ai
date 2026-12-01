@@ -12,6 +12,36 @@ import { readWorkflow, validateWorkflow } from "./workflow.js";
 import { ControllerRuntime } from "./runtime.js";
 
 const id = prefix => `${prefix}_${randomUUID().replaceAll("-", "")}`;
+const maxMismatchPaths = 20;
+
+function snapshotChanges(previous, current) {
+  if (!previous || !current) return [];
+  const changes = [];
+  if (previous.head !== current.head) changes.push({ kind: "HEAD" });
+  if (previous.index !== current.index) changes.push({ kind: "index" });
+  const before = new Map((previous.files ?? []).map(file => [file.path, file]));
+  const after = new Map((current.files ?? []).map(file => [file.path, file]));
+  for (const file of [...new Set([...before.keys(), ...after.keys()])].sort()) {
+    const old = before.get(file);
+    const next = after.get(file);
+    if (!old) changes.push({ kind: "added", path: file });
+    else if (!next) changes.push({ kind: "deleted", path: file });
+    else {
+      if (old.mode !== next.mode) changes.push({ kind: "mode", path: file });
+      if (old.kind !== next.kind || old.digest !== next.digest)
+        changes.push({ kind: "content", path: file });
+    }
+    if (changes.length >= maxMismatchPaths) break;
+  }
+  return changes;
+}
+
+function mismatchSummary(changes) {
+  if (!changes.length) return "File-level details are unavailable.";
+  const summary = changes.map(change =>
+    change.path ? `${change.kind}: ${change.path}` : `${change.kind} changed`);
+  return `${summary.join("; ")}${changes.length === maxMismatchPaths ? "; further changes omitted" : ""}`;
+}
 
 export class SwarmController {
   constructor(ctx, directory, options = {}) {
@@ -125,6 +155,8 @@ export class SwarmController {
         !["triage", "html_report", "plan_review", "selection"].includes(kind)
         ? `Swarm: ${this.run.phase}. Call swarm_status and report the authoritative outcome. ${this.run.reason ?? ""}`
         : packet(this.run, role),
+      ...(kind === "notification" && this.run.phase === "BLOCKED" && this.run.blockCause
+        ? { blockCauseID: this.run.blockCause.id } : {}),
       sent: false, done: false, priorIdleID,
       created: this.now(), deadline: this.now() + this.timeout,
     });
@@ -136,6 +168,7 @@ export class SwarmController {
     this.run.triage = null;
     this.run.triageRequest = {
       id: id("triage"), candidate: this.run.candidate.id, digest: fingerprint.digest,
+      manifest: fingerprint.manifest,
     };
     this.run.history.push({
       at: this.now(), phase: "TRIAGING", request: this.run.triageRequest,
@@ -419,18 +452,34 @@ export class SwarmController {
   }
 
   async block(reason, phase = "BLOCKED", notify = true) {
+    const wasBlocked = this.run.phase === "BLOCKED";
+    const priorReason = this.run.reason;
     this.run.phase = phase;
     this.run.reason = reason;
+    if (phase === "BLOCKED" && (!wasBlocked || !this.run.blockCause)) {
+      this.run.blockCause = {
+        id: id("block"), at: this.now(), reason: wasBlocked ? priorReason ?? reason : reason,
+        candidate: this.run.candidate?.id ?? null, notify,
+      };
+    }
+    if (phase === "BLOCKED" && !notify && this.run.blockCause) {
+      this.run.blockCause.notify = false;
+    }
+    const blockCauseID = phase === "BLOCKED" ? this.run.blockCause?.id : null;
+    const hasBlockNotice = this.run.jobs.some(job =>
+      job.role === "orchestrator" && job.kind === "notification" &&
+      job.blockCauseID === blockCauseID && !job.cancelled);
     this.run.history.push({
       at: this.now(), phase, reason, candidate: this.run.candidate, reports: this.run.reports,
     });
     // Persist the failure before cancellation: late reports can never approve.
     for (const job of this.run.jobs) {
+      if (hasBlockNotice && job.blockCauseID === blockCauseID) continue;
       job.done = true;
       job.cancelled = true;
     }
     if (this.runtime.pending(this.run.root).length) this.run.rootStopRequired = true;
-    const root = notify && !this.run.rootStopRequired
+    const root = notify && !hasBlockNotice && !this.run.rootStopRequired
       ? await this.ctx.session.get({ sessionID: this.run.root }).catch(() => null) : null;
     if (notify && root?.agent === "orchestrator" && root.location.directory === this.run.location) {
       await this.enqueue("orchestrator");
@@ -438,6 +487,30 @@ export class SwarmController {
     await this.save();
     this.run.stopFailures = await this.stopParticipants();
     await this.save();
+  }
+
+  async ensureBlockNotification() {
+    if (this.run.phase !== "BLOCKED" || this.run.blockCause?.notify === false ||
+      this.run.rootStopRequired ||
+      this.runtime.pending(this.run.root).length) return;
+    if (!this.run.blockCause) {
+      this.run.blockCause = {
+        id: id("block"), at: this.now(),
+        reason: this.run.reason ?? "The run is blocked.",
+        candidate: this.run.candidate?.id ?? null, notify: true,
+      };
+    }
+    const notice = this.run.jobs.find(job =>
+      job.role === "orchestrator" && job.kind === "notification" && !job.cancelled &&
+      (!job.blockCauseID || job.blockCauseID === this.run.blockCause.id));
+    if (notice) {
+      notice.blockCauseID = this.run.blockCause.id;
+      return;
+    }
+    const root = await this.ctx.session.get({ sessionID: this.run.root }).catch(() => null);
+    if (root?.agent === "orchestrator" && root.location?.directory === this.run.location) {
+      await this.enqueue("orchestrator");
+    }
   }
 
   async checkCandidate() {
@@ -448,7 +521,17 @@ export class SwarmController {
       const digest = this.run.phase === "TRIAGING"
         ? this.run.triageRequest.digest : this.run.candidate.digest;
       if (current.digest !== digest) {
-        await this.block("Candidate contents changed. Resume to build and obtain new approvals from all required reviewers.");
+        const changes = snapshotChanges(
+          this.run.phase === "TRIAGING" ? this.run.triageRequest.manifest : this.run.candidate.manifest,
+          current.manifest,
+        );
+        this.run.candidateInvalidation = {
+          at: this.now(), expected: digest, actual: current.digest,
+          changes: changes.slice(0, maxMismatchPaths),
+        };
+        await this.block(
+          `Candidate contents changed; the controller blocked the run and attempted to stop active participants (not a reviewer verdict). ${mismatchSummary(changes)}. Resume to build and obtain new approvals from all required reviewers.`,
+        );
       }
     } catch (error) {
       await this.block(`Candidate cannot be verified: ${error.message}`);
@@ -456,6 +539,7 @@ export class SwarmController {
   }
 
   async flush() {
+    await this.ensureBlockNotification();
     // Session IDs and prompt IDs are saved before dispatch. Both create and
     // prompt are idempotent in V2, including after a crash between send/save.
     const pending = this.run.jobs.filter(job => !job.sent && !job.done);
@@ -562,6 +646,7 @@ export class SwarmController {
         sessions: Object.fromEntries(["builder", ...mandatory].map(role => [role, id("ses")])),
         jobs: [], findings: [], reports: {}, history: [], candidate: null,
         triageRequest: null, triage: null, reportRequest: null, htmlReport: null,
+        candidateInvalidation: null, blockCause: null,
         rootIdleID: (await this.messages(sessionID, "idle"))[0]?.id ?? null,
       };
       this.runtime.bind(this.run.id);
@@ -711,6 +796,7 @@ export class SwarmController {
         requireThat(this.run.stopFailures.length === 0,
           "Cannot resume: prior child turns could not be confirmed stopped. Retry after resolving stopFailures.");
         this.run.reason = null;
+        this.run.blockCause = null;
         this.run.rootIdleID = (await this.messages(sessionID, "idle"))[0]?.id ?? null;
         if (this.run.plan && this.run.planReview?.approved !== this.requirementsDigest()) {
           await this.requestPlan();

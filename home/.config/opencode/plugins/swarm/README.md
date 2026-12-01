@@ -108,7 +108,13 @@ candidate rounds. Legacy runs without a plan must be restarted with `--plan`.
 /swarm-cancel
 ```
 
-- Status rechecks the candidate and prints authoritative state.
+- Status rechecks the candidate and prints authoritative state. On a mismatch,
+  it retains up to 20 path/type/mode/index/HEAD changes without storing file
+  contents. Use `/swarm-status` for diagnostics; ordinary messages remain
+  requirement clarifications and can block the run. Status keeps the first
+  cause for the current blocked episode separate from the latest reason; later
+  prompts can update requirements without queuing duplicate block notifications.
+  A missing notice is retried during recovery when the root session can accept it.
 - Resume preserves requirements, findings, and history. Open findings or
   changes-requested feedback return to orchestrator triage before the builder
   restarts. It does not bypass triage or the round limit.
@@ -546,6 +552,10 @@ metered by this plugin; the round/deadline limits bound workflow turns, not cost
   unstaged changes are included. Submodules and special files fail closed.
   Symlinks are hashed as links, not as external target contents.
   Generated untracked HTML artifacts are the narrow exception described above.
+- Candidate submissions retain content-free per-path fingerprints and HEAD/index
+  identities. Invalidation records a bounded comparison for status and the block
+  reason. It identifies observed changes, not which session or process caused
+  them; a later cleanup does not remove the saved evidence.
 - Ignored files, external dependencies, tools, environment variables, services,
   and external symlink targets are **outside** candidate identity. Make required
   specifications/tests tracked or non-ignored. This is not a reproducible build
@@ -556,11 +566,13 @@ metered by this plugin; the round/deadline limits bound workflow turns, not cost
   not a distributed lock across independent servers. Other applications or
   ordinary Build sessions are not prevented from changing that checkout;
   detected changes block the managed run.
-- Test-engineer shell checks require approval and must use temporary directories
-  for exploratory files. Edit tools are denied. Shell permissions are not an OS
-  sandbox: an approved test command can have side effects, access credentials,
-  or write files. Review commands before granting access. Candidate changes
-  caused by tests also invalidate the review.
+- Test-engineer shell checks require approval. Build tools can write unignored
+  metadata inside the checkout and invalidate the candidate. Check `.gitignore`
+  first and use a temporary directory outside the checkout where possible.
+  The plugin does not change ignore rules. Edit tools are denied. Shell
+  permissions are not an OS sandbox: an approved test command can have side
+  effects, access credentials, or write files. Review commands before granting
+  access. Candidate changes caused by tests also invalidate the review.
 - The plugin preserves user session permission rules for children. It separately
   enforces the adversarial/specification/UI-design reviewers' read-only Git shell allowlist,
   even if a parent session allowed arbitrary shell commands. Managed diffs must

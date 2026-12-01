@@ -27,12 +27,14 @@ export async function trackedFiles(directory) {
 // untracked files all matter. Never follow a symlink outside the checkout.
 export async function snapshot(directory, artifacts = []) {
   const hash = createHash("sha256");
+  const fingerprint = value => createHash("sha256").update(value).digest("hex");
   const add = value => {
     const bytes = Buffer.from(value);
     hash.update(`${bytes.length}:`);
     hash.update(bytes);
   };
   const index = await git(directory, ["ls-files", "--stage", "-z"]);
+  const indexFingerprint = fingerprint(index);
   add(index);
   const tracked = new Set(index.toString().split("\0").filter(Boolean)
     .map(entry => entry.slice(entry.indexOf("\t") + 1)));
@@ -43,11 +45,14 @@ export async function snapshot(directory, artifacts = []) {
     .toString().split("\0").filter(Boolean))].sort();
   const reviewed = [];
   // HEAD is optional for a repository with no commits.
-  add(await git(directory, ["rev-parse", "--verify", "--quiet", "HEAD"])
+  const head = await git(directory, ["rev-parse", "--verify", "--quiet", "HEAD"])
     .catch(error => {
       if (error.code === 1) return Buffer.from("unborn");
       throw error;
-    }));
+    });
+  add(head);
+  const headFingerprint = fingerprint(head);
+  const manifest = [];
   for (const file of files) {
     if (path.isAbsolute(file) || file.split("/").includes("..")) {
       throw new Error(`Unsafe repository path: ${file}`);
@@ -83,15 +88,24 @@ export async function snapshot(directory, artifacts = []) {
     add(file);
     if (!stat) {
       add("deleted");
+      manifest.push({ path: file, kind: "deleted", mode: null, digest: fingerprint("deleted") });
     } else if (stat.isSymbolicLink()) {
       add("symlink");
-      add(await fs.readlink(full));
+      const target = await fs.readlink(full);
+      add(target);
+      manifest.push({ path: file, kind: "symlink", mode: null, digest: fingerprint(target) });
     } else if (stat.isFile()) {
-      add(`file:${stat.mode & 0o777}`);
-      add(content ?? await fs.readFile(full));
+      const mode = stat.mode & 0o777;
+      const bytes = content ?? await fs.readFile(full);
+      add(`file:${mode}`);
+      add(bytes);
+      manifest.push({ path: file, kind: "file", mode, digest: fingerprint(bytes) });
     } else {
       throw new Error(`Cannot fingerprint directory/submodule or special file: ${file}`);
     }
   }
-  return { digest: hash.digest("hex"), files: reviewed };
+  return {
+    digest: hash.digest("hex"), files: reviewed,
+    manifest: { head: headFingerprint, index: indexFingerprint, files: manifest },
+  };
 }

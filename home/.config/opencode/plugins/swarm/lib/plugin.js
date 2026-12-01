@@ -84,7 +84,7 @@ export async function setup(ctx, dependencies = {}) {
             start: "Enroll a required plan file for orchestrator review before any builder dispatch.",
             plan: "Orchestrator only: record plan review, targeted questions and user answers; release the builder only when the plan is clear.",
             select: "Orchestrator only: select specialists by description for this candidate; mandatory and selected reviewers run in parallel.",
-            status: "Read authoritative swarm state and recheck candidate contents.",
+            status: "Read status and bounded candidate-change diagnostics without changing requirements.",
             triage: "Orchestrator only: classify every open finding as fix or propose dismissal, with reasons.",
             candidate: "Builder only: submit a candidate and a response to every open finding, then stop.",
             report: "Registered reviewer only: submit findings, resolution decisions, and a verdict.",
@@ -199,7 +199,7 @@ export async function setup(ctx, dependencies = {}) {
           event.message = "Swarm: only the active builder may edit; reviewers may only run permitted checks during review."
         } else if (test && event.action === "shell") {
           event.effect = "ask"
-          event.message = "Approve this exploratory check. Use an isolated temporary directory; do not change candidate files."
+          event.message = "Approve this exploratory check. Build tools can write unignored metadata inside the checkout and invalidate the candidate. Check .gitignore first; use a temporary directory outside the checkout where possible. Do not change candidate files or ignore rules."
         }
       }
     })

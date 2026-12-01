@@ -20,6 +20,13 @@ export function fixture(options = {}) {
   ]]]);
   let clock = 1000;
   let digest = "contents-a";
+  let manifest = {
+    head: "head-a", index: "index-a",
+    files: [
+      { path: "code.js", kind: "file", mode: 0o644, digest: "code-a" },
+      { path: "untracked.test.js", kind: "file", mode: 0o644, digest: "test-a" },
+    ],
+  };
   let planContent = "Implement the feature, preserve compatibility, and add regression tests.";
   const ctx = {
     storage: {
@@ -62,7 +69,9 @@ export function fixture(options = {}) {
     },
   };
   const dependencies = {
-    snapshot: async () => ({ digest, files: ["code.js", "untracked.test.js"] }),
+    snapshot: async () => ({
+      digest, files: manifest.files.map(file => file.path), manifest: structuredClone(manifest),
+    }),
     readPlan: async (directory, reference, authorize) => {
       await authorize("/repo/PLAN.md");
       return { path: "/repo/PLAN.md", content: planContent, sha256: planContent };
@@ -119,7 +128,12 @@ export function fixture(options = {}) {
   return {
     ctx, data, sessions, deliveries, messages, writtenReports, openedReports, state, tool, finish, approvePlan,
     get gate() { return gate; },
-    change: () => { digest = "contents-b"; },
+    change: () => {
+      digest = "contents-b";
+      manifest = structuredClone(manifest);
+      manifest.files[0].digest = "code-b";
+    },
+    setSnapshot: value => { digest = value.digest; manifest = structuredClone(value.manifest); },
     changePlan: () => { planContent = "Revised plan: validate all inputs and add regression tests."; },
     advance: duration => { clock += duration; },
     restart: () => { gate = controller(); return gate; },
@@ -857,6 +871,95 @@ test("content changes revoke pending and already issued approvals", async () => 
     assert.match(result.reason, /contents changed/);
     await assert.rejects(f.tool("report", reportInput(f), reviewers[1]), /Stale dispatch/);
   }
+});
+
+test("candidate invalidation retains bounded, content-free snapshot differences", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  f.setSnapshot({
+    digest: "contents-b",
+    manifest: {
+      head: "head-b", index: "index-b",
+      files: [
+        { path: "code.js", kind: "file", mode: 0o755, digest: "code-b" },
+        { path: "new.txt", kind: "file", mode: 0o644, digest: "new-content-hash" },
+      ],
+    },
+  });
+  const result = await f.tool("status", {});
+  assert.equal(result.phase, "BLOCKED");
+  assert.match(result.reason, /controller blocked the run and attempted to stop active participants/);
+  assert.match(result.reason, /not a reviewer verdict/);
+  assert.deepEqual(result.candidateInvalidation.changes.map(change => change.kind),
+    ["HEAD", "index", "mode", "content", "added", "deleted"]);
+  assert(!JSON.stringify(result.candidateInvalidation).includes("new-content-hash"));
+  f.setSnapshot({
+    digest: "contents-a",
+    manifest: { head: "head-a", index: "index-a", files: [] },
+  });
+  const laterStatus = await f.tool("status", {});
+  assert.equal(laterStatus.candidateInvalidation.actual, "contents-b");
+  assert.deepEqual(laterStatus.candidateInvalidation.changes, result.candidateInvalidation.changes);
+  assert.equal(laterStatus.requirements, "Implement the feature");
+});
+
+test("a blocked run keeps its first cause and does not repeat controller notifications", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  f.change();
+  await f.tool("status", {});
+  const originalCause = f.state().blockCause;
+  const notifications = () => f.state().jobs.filter(job =>
+    job.role === "orchestrator" && job.kind === "notification").length;
+  const originalNotifications = notifications();
+  assert.match(originalCause.reason, /Candidate contents changed/);
+
+  await f.gate.externalPrompt("ses_root", "msg_blocked_clarification_1", {
+    text: "Clarify the changed requirement",
+  });
+  assert.equal(f.state().blockCause.reason, originalCause.reason);
+  assert.match(f.state().reason, /New user input invalidated the candidate/);
+  assert.match(f.state().requirements, /Clarify the changed requirement/);
+  assert.equal(notifications(), originalNotifications);
+
+  await f.gate.externalPrompt("ses_root", "msg_blocked_clarification_2", {
+    text: "Add another clarification",
+  });
+  assert.equal(f.state().blockCause.reason, originalCause.reason);
+  assert.match(f.state().requirements, /Add another clarification/);
+  assert.equal(notifications(), originalNotifications);
+});
+
+test("recovery retries a missing blocked notice and deduplicates once queued", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  await f.gate.locked(async () => {
+    f.gate.run.rootStopRequired = true;
+    await f.gate.block("Initial block cause");
+  });
+  const notices = () => f.state().jobs.filter(job =>
+    job.role === "orchestrator" && job.kind === "notification" && !job.cancelled);
+  assert.equal(notices().length, 0);
+
+  const blocked = f.state();
+  blocked.rootStopRequired = false;
+  f.data.set(f.gate.key, blocked);
+  await f.gate.reconcile();
+  assert.equal(notices().length, 1);
+  const noticeID = notices()[0].id;
+  await f.gate.reconcile();
+  assert.deepEqual(notices().map(job => job.id), [noticeID]);
+});
+
+test("successful resume clears the current block cause", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  f.change();
+  await f.tool("status", {});
+  assert.match(f.state().blockCause.reason, /Candidate contents changed/);
+  await f.gate.control("ses_root", "resume");
+  assert.equal(f.state().blockCause, null);
+  assert.equal(f.state().phase, "BUILDING");
 });
 
 test("restart recovers handoff and never duplicates review dispatch", async () => {

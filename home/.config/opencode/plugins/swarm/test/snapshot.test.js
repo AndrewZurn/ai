@@ -21,20 +21,35 @@ test("fingerprints staged, unstaged, untracked, deleted, and executable files", 
   const f = await gitFixture(t);
   assert.equal(await repository(f.root), await fs.realpath(f.root));
   const first = await snapshot(f.root);
+  assert.match(first.manifest.head, /^[a-f0-9]{64}$/);
+  assert.match(first.manifest.index, /^[a-f0-9]{64}$/);
   await f.write("code.js", "unstaged\n");
   const unstaged = await snapshot(f.root);
   assert.notEqual(first.digest, unstaged.digest);
+  assert.equal(first.manifest.index, unstaged.manifest.index);
+  assert.notEqual(
+    first.manifest.files.find(file => file.path === "code.js").digest,
+    unstaged.manifest.files.find(file => file.path === "code.js").digest,
+  );
   f.git("add", "code.js");
-  assert.notEqual(unstaged.digest, (await snapshot(f.root)).digest);
+  const staged = await snapshot(f.root);
+  assert.notEqual(unstaged.digest, staged.digest);
+  assert.notEqual(unstaged.manifest.index, staged.manifest.index);
   await f.write("new.test.js", "untracked\n");
   const untracked = await snapshot(f.root);
   assert(untracked.files.includes("new.test.js"));
+  assert(untracked.manifest.files.some(file =>
+    file.path === "new.test.js" && file.kind === "file" && file.mode === 0o644));
   await f.write("ignored", "generated output\n");
   assert.equal(untracked.digest, (await snapshot(f.root)).digest);
   await fs.chmod(path.join(f.root, "new.test.js"), 0o755);
-  assert.notEqual(untracked.digest, (await snapshot(f.root)).digest);
+  const executable = await snapshot(f.root);
+  assert.notEqual(untracked.digest, executable.digest);
+  assert.equal(executable.manifest.files.find(file => file.path === "new.test.js").mode, 0o755);
   await fs.unlink(path.join(f.root, "code.js"));
-  assert.notEqual(first.digest, (await snapshot(f.root)).digest);
+  const deleted = await snapshot(f.root);
+  assert.notEqual(first.digest, deleted.digest);
+  assert.equal(deleted.manifest.files.find(file => file.path === "code.js").kind, "deleted");
 });
 
 test("symlinks are hashed as links and replaced parent links fail closed", async t => {

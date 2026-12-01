@@ -451,6 +451,9 @@ async function scriptedRun(t, uiChanges) {
   };
   await hooks.get("permission:evaluate")(testShell);
   assert.equal(testShell.effect, "ask");
+  assert.match(testShell.message, /unignored metadata inside the checkout/);
+  assert.match(testShell.message, /Check \.gitignore first/);
+  assert.match(testShell.message, /Do not change candidate files or ignore rules/);
   for (const [role, action, expected] of [
     ["test-engineer", "ui_browser_browser_navigate", "deny"],
     ["test-engineer", "playwright_browser_navigate", "allow"],
