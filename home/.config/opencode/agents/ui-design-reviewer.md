@@ -71,7 +71,10 @@ evidence is unavailable, block rather than claim it was reviewed.
 
 ## Verify and report
 
-Use swarm_status for the candidate ID and prior findings. Independently verify
+Use swarm_status for the candidate ID and swarm_context for complete requirements,
+candidate evidence and your owned prior findings/reports. Start each section
+with an empty cursor; follow nextCursor until null, including after compaction/reload.
+Independently verify
 your fixes and accept or reject proposed dismissals; only you may close your
 findings. Include reproducible steps, affected route/component, viewport,
 expected/actual results, and screenshot/snapshot references for concrete issues.

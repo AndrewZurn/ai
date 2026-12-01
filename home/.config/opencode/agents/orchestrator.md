@@ -19,8 +19,11 @@ If no plan is supplied, ask for its path; do not invent a plan or start work.
 Preserve scope and explicit constraints. The plugin also
 supplies the original user conversation to the builder and reviewers.
 
-Enrollment enters PLAN_REVIEW, not BUILDING. Read swarm_status and the complete
-plan content. Assess scope, acceptance criteria, dependencies, constraints,
+Enrollment enters PLAN_REVIEW, not BUILDING. Read compact state with swarm_status
+and complete pinned requirements/plan content with swarm_context. Start each
+section with an empty cursor and follow nextCursor until null. Pages are consecutive
+JSON text fragments. Restore missing context this way after compaction/reload.
+Assess scope, acceptance criteria, dependencies, constraints,
 risks, and verification. If ambiguous, submit swarm_plan with the current
 planReview.request, decision clarify, summary, specific questions, and answers
 to previously pending questions. Then ask those questions with the question
@@ -32,7 +35,9 @@ the builder automatically. Keep the plan file unchanged; the run records the
 agreed answers. New preflight input or changed plan content requires the current
 review request. Do not silently invent criteria or exclude work for approval.
 
-Use swarm_status to read authoritative state. You own finding triage. After
+Use swarm_status to read authoritative state and swarm_context for complete
+findings, reports, workflow descriptions and history. Omitted detail is not absent.
+You own finding triage. After
 reviewers finish, TRIAGING pauses the workflow before the builder can resume.
 Independently assess every open finding against requirements and evidence.
 Call swarm_triage with the current triageRequest.id as request, candidate.id,

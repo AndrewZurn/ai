@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  candidate, inputs, packet, report, requireThat, requiredReviewers,
+  candidate, inputs, report, requireThat, requiredReviewers, requirementsDigest,
   terminal, triage, uiReviewer, validate, validateExecutiveSummary,
 } from "./protocol.js";
 import { snapshot, trackedFiles } from "./snapshot.js";
@@ -10,6 +10,7 @@ import { openReport } from "./browser.js";
 import { readPlan } from "./plan.js";
 import { readWorkflow, validateWorkflow } from "./workflow.js";
 import { ControllerRuntime } from "./runtime.js";
+import { contextPage, contextReference, packet } from "./views.js";
 
 const id = prefix => `${prefix}_${randomUUID().replaceAll("-", "")}`;
 const maxMismatchPaths = 20;
@@ -249,11 +250,7 @@ export class SwarmController {
   }
 
   requirementsDigest() {
-    return createHash("sha256").update(JSON.stringify({
-      requirements: this.run.requirements, context: this.run.context,
-      files: this.run.files, skills: this.run.skills,
-      plan: this.run.plan,
-    })).digest("hex");
+    return requirementsDigest(this.run);
   }
 
   async loadPlan(reference) {
@@ -669,9 +666,15 @@ export class SwarmController {
       requireThat(this.run, "No swarm run exists in this checkout.");
       const role = await this.authorize(sessionID, name === "candidate" ? ["builder"]
         : name === "report" ? requiredReviewers(this.run) : ["triage", "report_html", "plan", "select"].includes(name) ? ["orchestrator"]
-        : ["orchestrator", "builder", ...requiredReviewers(this.run)], name === "status");
+        : ["orchestrator", "builder", ...requiredReviewers(this.run)], ["status", "context"].includes(name));
       await this.checkPlan();
       await this.checkCandidate();
+      if (name === "context") {
+        const page = contextPage(this.run, input, role);
+        await this.save();
+        await this.flush();
+        return page;
+      }
       if (["candidate", "report"].includes(name)) {
         requireThat(admitted && admitted === this.job(role)?.id && !this.job(role).cancelled,
           "Stale dispatch: this call belongs to a previous or undispatched turn.");
@@ -950,6 +953,7 @@ export class SwarmController {
     }
     return {
       role, phase: run?.phase,
+      ...(role ? { contextRef: contextReference(run) } : {}),
       submitted: role ? run.jobs.findLast(job => job.role === role)?.done : false,
       dispatchTargets: run ? ["builder", ...(run.workflow
         ? Object.keys(run.workflow.reviewers) : [...requiredReviewers(run), uiReviewer])] : [],

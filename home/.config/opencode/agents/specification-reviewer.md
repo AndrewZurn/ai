@@ -47,7 +47,10 @@ UI design reviewer. Do not accept static checks as browser testing. Peer reports
 can still be pending during your concurrent review; do not wait for them before
 submitting your own requirement checklist.
 
-Use swarm_status for the candidate ID and prior findings. Verify fixes and
+Use swarm_status for the candidate ID and swarm_context for complete requirements,
+candidate evidence and your owned prior findings/reports. Start each section
+with an empty cursor; follow nextCursor until null, including after compaction/reload.
+Verify fixes and
 independently accept or reject proposed dismissals of your findings.
 Call swarm_report with candidate, verdict, summary, evidence, findings, and
 decisions, then stop. Include the requirement-to-code-and-test checklist in

@@ -177,7 +177,10 @@ snapshot references, console/network observations, and limitations in evidence.
 
 ## Verify and report
 
-Use swarm_status for the candidate ID and prior findings. Verify builder fixes
+Use swarm_status for the candidate ID and swarm_context for complete requirements,
+candidate evidence and your owned prior findings/reports. Start each section
+with an empty cursor; follow nextCursor until null, including after compaction/reload.
+Verify builder fixes
 and independently assess proposed dismissals. Confirm that regression tests
 would detect the original defect. Only you may resolve or accept dismissal of
 your findings. Keep a finding open when the response is insufficient.

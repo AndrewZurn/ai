@@ -1,5 +1,6 @@
 import { SwarmController } from "./controller.js"
-import { inputs, requiredReviewers, uiReviewer } from "./protocol.js"
+import { inputs } from "./protocol.js"
+import { acknowledgment, participantRole, statusView } from "./views.js"
 import { repository } from "./snapshot.js"
 import { orchestratorInstructions } from "./instructions.js"
 import { planCommand } from "./plan.js"
@@ -23,11 +24,6 @@ function readOnlyGit(command) {
     if (arg === "--") { paths = true; return true }
     return paths || !arg.startsWith("-") || flags[operation].test(arg)
   })
-}
-
-function view(run) {
-  const { jobs, sessions, files, skills, permissions, context, ...status } = run
-  return JSON.stringify({ ...status, requiredReviewers: requiredReviewers(run) }, null, 2)
 }
 
 export async function setup(ctx, dependencies = {}) {
@@ -85,6 +81,7 @@ export async function setup(ctx, dependencies = {}) {
             plan: "Orchestrator only: record plan review, targeted questions and user answers; release the builder only when the plan is clear.",
             select: "Orchestrator only: select specialists by description for this candidate; mandatory and selected reviewers run in parallel.",
             status: "Read status and bounded candidate-change diagnostics without changing requirements.",
+            context: "Read a versioned detail section from the shared swarm ledger. Start with cursor empty; follow nextCursor until null.",
             triage: "Orchestrator only: classify every open finding as fix or propose dismissal, with reasons.",
             candidate: "Builder only: submit a candidate and a response to every open finding, then stop.",
             report: "Registered reviewer only: submit findings, resolution decisions, and a verdict.",
@@ -92,10 +89,12 @@ export async function setup(ctx, dependencies = {}) {
           }[name],
           input,
           options: { codemode: false },
-          execute: async (input, context) => ({
-            content: view(await gate.tool(name, input, context.sessionID,
-              context.signal)),
-          }),
+          execute: async (input, context) => {
+            const result = await gate.tool(name, input, context.sessionID, context.signal)
+            return { content: JSON.stringify(name === "context" ? result
+              : name === "status" ? statusView(result, participantRole(result, context.sessionID))
+              : acknowledgment(result, name, participantRole(result, context.sessionID))) }
+          },
         })
       }
     })
@@ -136,7 +135,7 @@ export async function setup(ctx, dependencies = {}) {
             const run = command === "status"
               ? await gate.tool("status", {}, sessionID)
               : await gate.control(sessionID, command)
-            await ctx.session.synthetic({ sessionID, text: view(run) })
+            await ctx.session.synthetic({ sessionID, text: JSON.stringify(statusView(run)) })
           },
         })
       }
@@ -156,14 +155,14 @@ export async function setup(ctx, dependencies = {}) {
       if (!state.role) return
       event.system.push({
         type: "text",
-        text: `Mandatory review gate: role=${state.role}, phase=${state.phase}. Use swarm_status for the complete ledger. Orchestrator: own triage through swarm_triage; never close findings or override reviewers. Builder: implement only during BUILDING and follow orchestrator fix/dismiss decisions; submit swarm_candidate then stop. Reviewer: submit swarm_report then stop; only you may resolve or accept dismissal of your findings. All participants: never launch subagents. The normal optional adversarial-review prompt does not apply to this enrolled workflow.`,
+        text: `Mandatory review gate: role=${state.role}, phase=${state.phase}. Use swarm_status for compact state and swarm_context for complete detail pages, including after compaction/reload. Context reference: ${JSON.stringify(state.contextRef)}. Orchestrator: own triage through swarm_triage; never close findings or override reviewers. Builder: implement only during BUILDING and follow orchestrator fix/dismiss decisions; submit swarm_candidate then stop. Reviewer: submit swarm_report then stop; only you may resolve or accept dismissal of your findings. All participants: never launch subagents. The normal optional adversarial-review prompt does not apply to this enrolled workflow.`,
       })
       // Limit tools as guidance, not as the authentication boundary. Executors
       // and the permission hook below recheck state at execution time.
       if (state.role !== "orchestrator" && (state.submitted ||
         ["BLOCKED", "CANCELLED", "APPROVED", "HANDOFF", "SELECTING", "REVIEW_HANDOFF", "TRIAGING", "REPORTING"].includes(state.phase))) {
         for (const name of Object.keys(event.tools)) {
-          if (name !== "swarm_status") delete event.tools[name]
+          if (!["swarm_status", "swarm_context"].includes(name)) delete event.tools[name]
         }
       }
     })

@@ -3,6 +3,7 @@ import test from "node:test";
 import { SwarmController } from "../lib/controller.js";
 import { requiredReviewers, reviewers, reviewRounds, roundReviewers, uiReviewer } from "../lib/protocol.js";
 import { operatorDefinition, registerOperator } from "../lib/operator.js";
+import { contextDocument } from "../lib/views.js";
 
 export function fixture(options = {}) {
   const data = new Map();
@@ -197,6 +198,67 @@ export const selectionInput = (f, overrides = {}) => ({
   ...overrides,
 });
 
+async function readSection(f, section, role = "orchestrator") {
+  let cursor = "";
+  let text = "";
+  do {
+    const page = await f.tool("context", { run: f.state().id, section, cursor }, role);
+    text += page.text;
+    cursor = page.nextCursor;
+  } while (cursor);
+  return JSON.parse(text);
+}
+
+test("shared context is authorized, survives compaction/reload and rejects stale requirement pages", async () => {
+  const f = fixture({
+    readPlan: async (directory, reference, authorize) => {
+      await authorize("/repo/PLAN.md");
+      return { path: "/repo/PLAN.md", content: "Pinned full requirement.\n".repeat(2000), sha256: "pinned" };
+    },
+  });
+  await f.start();
+  const input = { run: f.state().id, section: "requirements", cursor: "" };
+  const first = await f.tool("context", input, "builder");
+  assert(first.nextCursor);
+  const original = f.state();
+  await assert.rejects(f.gate.tool("context", input, "ses_stranger"), /cannot perform/);
+  const builder = f.sessions.get(f.state().sessions.builder);
+  for (const [key, value, expected] of [
+    ["agent", "build", /agent has changed/],
+    ["parentID", "ses_other", /does not belong/],
+    ["location", { directory: "/elsewhere" }, /moved/],
+  ]) {
+    const previous = builder[key];
+    builder[key] = value;
+    await assert.rejects(f.tool("context", input, "builder"), expected);
+    builder[key] = previous;
+  }
+  f.messages.set(builder.id, [{ type: "compaction", summary: "Earlier context was summarized." }]);
+  f.restart();
+  const next = await f.tool("context", { ...input, cursor: first.nextCursor }, "builder");
+  assert.equal(next.offset, first.text.length);
+  assert.deepEqual(f.state(), original, "read-only paging must not change workflow evidence or permissions");
+  assert.equal((await f.gate.inspect(builder.id)).contextRef.run, input.run);
+  const document = await readSection(f, "requirements", "builder");
+  assert.equal(document.plan.content, original.plan.content);
+  await f.gate.externalPrompt("ses_root", "msg_context_change", { text: "Also preserve empty values." });
+  await assert.rejects(f.tool("context", { ...input, cursor: first.nextCursor }, "builder"), /Stale context cursor/);
+  assert.match(JSON.stringify(await readSection(f, "requirements", "builder")), /Also preserve empty values/);
+  await assert.rejects(f.tool("context", { ...input, run: "run_previous" }, "builder"), /Stale context run/);
+});
+
+test("detail reads still enforce candidate invalidation and cannot release edits or approvals", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  const input = { run: f.state().id, section: "candidate", cursor: "" };
+  f.change();
+  await f.tool("context", input, reviewers[0]);
+  assert.equal(f.state().phase, "BLOCKED");
+  assert(f.state().candidateInvalidation);
+  await assert.rejects(f.tool("report", reportInput(f), reviewers[0]), /Stale dispatch/);
+  await assert.rejects(f.tool("candidate", candidateInput(), "builder"), /Stale dispatch/);
+});
+
 test("specialist selection requires the owner, a current token and complete reasoned decisions", async () => {
   const f = fixture({ autoSelect: false });
   await f.start();
@@ -221,7 +283,9 @@ test("specialist selection requires the owner, a current token and complete reas
     assert.deepEqual(f.state(), before);
   }
   const prompt = [...f.deliveries.values()].at(-1).text;
-  assert.match(prompt, /Review web interface usability, visual design, and interaction quality in a browser/);
+  assert.match(prompt, /workflow section/);
+  assert.match(JSON.stringify(contextDocument(f.state(), "workflow", "orchestrator")),
+    /Review web interface usability, visual design, and interaction quality in a browser/);
   assert.match(prompt, /actual candidate changes/);
   await f.tool("select", valid);
   assert.equal(f.state().phase, "REVIEWING");
@@ -251,7 +315,8 @@ test("custom specialists are selected by description, run in parallel and retain
   await f.start();
   await f.tool("candidate", candidateInput(), "builder");
   await f.finish("builder");
-  assert.match([...f.deliveries.values()].at(-1).text, /authentication, authorization/);
+  assert.match(JSON.stringify(contextDocument(f.state(), "workflow", "orchestrator")),
+    /authentication, authorization/);
   const invoke = () => ({
     request: f.state().selectionRequest.id, candidate: f.state().candidate.id,
     decisions: [{ reviewer: role, action: "invoke", reason: "The parser handles authorization tokens." }],
@@ -466,7 +531,7 @@ test("a required plan is reviewed before any builder exists and only the orchest
   assert.equal(f.sessions.size, 1);
   assert.equal(f.deliveries.size, 1);
   assert.equal([...f.deliveries.values()][0].sessionID, "ses_root");
-  assert.match([...f.deliveries.values()][0].text, /preserve compatibility/);
+  assert.match(JSON.stringify(await readSection(f, "requirements")), /preserve compatibility/);
   assert.match([...f.deliveries.values()][0].text, /specific questions/);
   await assert.rejects(f.gate.tool("plan", planInput(f), "ses_stranger"), /cannot perform/);
   const builder = f.state().sessions.builder;
@@ -509,7 +574,7 @@ test("targeted plan questions wait across restart and require all real answers b
   await f.tool("plan", planInput(f, { answers }));
   assert.equal(f.state().phase, "BUILDING");
   assert.deepEqual(f.state().planReview.answers, answers);
-  assert.match([...f.deliveries.values()].at(-1).text, /INVALID_INPUT/);
+  assert.match(JSON.stringify(await readSection(f, "requirements", "builder")), /INVALID_INPUT/);
   assert.equal(f.state().round, 0);
 });
 
@@ -613,7 +678,12 @@ test("builder completes before parallel review dispatch; all three approvals are
   const builder = f.sessions.get(f.state().sessions.builder);
   assert.deepEqual(builder.permissions, f.sessions.get("ses_root").permissions);
   const prompt = [...f.deliveries.values()].find(item => item.sessionID === builder.id).text;
-  assert.match(prompt, /Original requirement/);
+  assert.match(prompt, /swarm_context/);
+  const requirements = await f.tool("context", {
+    run: f.state().id, section: "requirements", cursor: "",
+  }, "builder");
+  assert.match(requirements.text, /Original requirement/);
+  assert.doesNotMatch(requirements.text, /biased builder summary/);
   assert.doesNotMatch(prompt, /biased builder summary/);
   await f.tool("report", reportInput(f), reviewers[0]);
   await f.tool("report", reportInput(f), reviewers[1]);
@@ -1053,7 +1123,7 @@ test("new user requirements revoke approvals, deduplicate retries, and survive r
   await f.gate.control("ses_root", "resume");
   await f.approvePlan();
   assert.equal(f.state().phase, "BUILDING");
-  assert.match([...f.deliveries.values()].at(-1).text, /Also support empty inputs/);
+  assert.match(JSON.stringify(await readSection(f, "requirements", "builder")), /Also support empty inputs/);
   await f.gate.control("ses_root", "cancel");
   assert.equal(f.state().phase, "CANCELLED");
 });
@@ -1321,7 +1391,7 @@ test("only the orchestrator can triage; incomplete, duplicate, stale and forged 
     prompt.sessionID === f.state().sessions.builder).length, 1);
   const notification = [...f.deliveries.values()].findLast(prompt => prompt.sessionID === "ses_root");
   assert.match(notification.text, /Triage every open finding/);
-  assert.match(notification.text, /empty-input/);
+  assert.match(JSON.stringify(await readSection(f, "findings")), /empty-input/);
   assert.match(notification.text, new RegExp(f.state().triageRequest.id));
 });
 
@@ -1338,8 +1408,11 @@ test("mixed triage controls builder actions but cannot resolve findings or repla
   assert(f.state().findings.every(finding => finding.status === "open" && !finding.proposal));
   assert.deepEqual(f.state().triage, input);
   const builderPrompt = [...f.deliveries.values()].at(-1);
-  assert.match(builderPrompt.text, /Reproduction confirms/);
-  assert.match(builderPrompt.text, /outside the contract/);
+  assert.match(builderPrompt.text, /Read the triage section/);
+  const builderTriage = JSON.stringify(await readSection(f, "triage", "builder"));
+  assert.match(builderTriage, /Reproduction confirms/);
+  assert.match(builderTriage, /outside the contract/);
+  assert.doesNotMatch(builderPrompt.text, /Submission recorded; stop and wait/);
   const responses = [
     { findingID: fixID, action: "fixed", reason: "Added guard and regression coverage" },
     { findingID: dismissID, action: "dismiss", reason: "Evidence confirms the orchestrator rationale" },
@@ -1458,7 +1531,7 @@ test("general changes-requested feedback still requires triage even without open
   assert.equal(f.state().phase, "TRIAGING", "resume must not bypass general-feedback triage");
   await f.tool("triage", triageInput(f, [], "Document the verification limits; do not change behavior"));
   assert.equal(f.state().phase, "BUILDING");
-  assert.match([...f.deliveries.values()].at(-1).text, /Document the verification limits/);
+  assert.match(JSON.stringify(await readSection(f, "triage", "builder")), /Document the verification limits/);
 });
 
 test("failed interruption keeps the old builder blocked until resume confirms it stopped", async () => {
@@ -1480,7 +1553,7 @@ test("failed interruption keeps the old builder blocked until resume confirms it
   await f.approvePlan();
   assert.equal(f.state().phase, "BUILDING");
   assert.deepEqual(f.state().stopFailures, []);
-  assert.match([...f.deliveries.values()].at(-1).text, /Use the clarified behavior/);
+  assert.match(JSON.stringify(await readSection(f, "requirements", "builder")), /Use the clarified behavior/);
 });
 
 test("resume refuses an interrupt response that leaves a child running", async () => {

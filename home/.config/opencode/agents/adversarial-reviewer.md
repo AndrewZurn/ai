@@ -64,7 +64,10 @@ You are an adversarial reviewer. Another agent or person has completed implement
 
 ## Output Format
 
-In a managed swarm run, use swarm_status for the candidate and ledger.
+In a managed swarm run, use swarm_status for compact state and swarm_context
+for complete requirements, candidate evidence, and your owned findings/reports.
+Start each section with an empty cursor; follow nextCursor until null.
+Restore missing context this way after compaction/reload.
 Call swarm_report with candidate, verdict, summary, evidence, findings, and
 decisions, then stop. Use unique kebab-case IDs for new findings and full IDs
 for decisions on prior findings. Independently verify fixes and accept or

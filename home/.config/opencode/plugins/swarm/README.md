@@ -228,7 +228,7 @@ BUILDING → HANDOFF → SELECTING → REVIEWING → REVIEW_HANDOFF → REPORTIN
    a report. Status exposes the complete `requiredReviewers` list.
 4. After all required reports arrive and their reviewer turns finish, requested
    changes enter `TRIAGING`. The plugin supplies the full reports/findings to
-   the orchestrator and pauses builder edits. Completion is correlated through
+  the orchestrator through `swarm_context` and pauses builder edits. Completion is correlated through
    a saved pre-dispatch idle-marker ID and a new durable idle marker, not
    timestamps alone. This survives compaction of the original prompt.
    A blocked reviewer blocks the entire run.
@@ -245,11 +245,75 @@ BUILDING → HANDOFF → SELECTING → REVIEWING → REVIEW_HANDOFF → REPORTIN
    Neither orchestrator nor builder can close findings or override that reviewer.
 8. Only explicit `approve` verdicts from every required reviewer for the current
    candidate, with no open findings, transition to `REPORTING`.
-9. The orchestrator reads the final ledger and calls `swarm_report_html` with
+9. The orchestrator reads the final ledger through `swarm_context` and calls `swarm_report_html` with
    `request` (`reportRequest.id`), `candidate` (`candidate.id`), `title`,
    `summary`, `executiveSummary`, and `limitations`. The plugin adds authoritative evidence and
    writes the HTML file. Only successful publication transitions to `APPROVED`.
    It then automatically attempts to open the file in the browser.
+
+### Shared context and bounded messages
+
+The durable plugin ledger is the single source for status, resume, participant
+handoffs, detailed history, and HTML reporting. These views do not write a second
+history or handoff file into the reviewed worktree. The existing HTML report
+remains the human-readable file artifact.
+
+`swarm_status`, `/swarm-status`, `/swarm-resume`, and `/swarm-cancel` return the
+same compact status projection: current phase and candidate, request IDs,
+reviewer progress, finding counts, bounded diagnostics, HTML path, next action,
+and `contextRef`. Submission tools return small receipts, not the ledger.
+Handoffs reuse that projection and add role/phase instructions. Repository-wide
+file lists, per-file fingerprint manifests, outbox messages, and nested archival
+snapshots are never included in these messages. The full integrity data and
+audit evidence remain in storage and continue to protect approvals.
+
+Read details on demand:
+
+```json
+{
+  "run": "<contextRef.run>",
+  "section": "requirements",
+  "cursor": ""
+}
+```
+
+`swarm_context` sections are:
+
+- `requirements`: the full original user context, task, pinned plan, and real
+  clarification answers.
+- `candidate`: current candidate identity, full summary, evidence, UI scope,
+  file count and reviewer selection; no repository fingerprint manifest.
+- `workflow`: saved reviewer descriptions and selection membership.
+- `findings`: findings, builder responses, triage and owner decisions.
+- `reports`: current review reports and complete verification evidence.
+- `triage`: current request and decisions, including general feedback with no
+  open findings.
+- `history`: unique chronological review rounds and projected workflow events,
+  without repeated candidate manifests.
+- `reporting`: frozen narrative draft, publication errors and HTML result.
+  After compaction/reload, a publication retry must reuse the unchanged draft.
+
+Each response contains consecutive JSON text in `text`, its `offset`, a
+`reference` with run/requirements/candidate identities and the document SHA-256,
+and `nextCursor`. Start with an empty cursor and follow `nextCursor` until
+`null`; concatenate the text fragments to recover the section's JSON document.
+Pages are at most 16,000 UTF-8 bytes of serialized response JSON, including
+escaping and cursor metadata. Reviewers receive their own findings/reports;
+the builder and orchestrator can inspect all owners.
+
+The reference is reusable after compaction or plugin reload. A cursor cannot
+cross runs, sections, participant roles, changed requirements/candidates, or a
+changed section. On a stale cursor, restart the section with an empty cursor;
+use status to obtain the current run reference if necessary. Fresh reads always
+use the authoritative ledger, not a transcript summary. Participants must read
+complete current requirements before acting; they need not reread unchanged
+text that is still fully present in active context. Omitted detail in compact
+status is not evidence that the detail is absent.
+
+Read-only context access does not grant edit rights, record approvals, change
+finding ownership, or bypass candidate/plan checks. Resume routing, budgets,
+permission policy, mandatory reviewers and final HTML requirements are unchanged.
+Existing transcripts and already-admitted legacy outbox messages are not rewritten.
 
 Every candidate creates a new round and clears prior approvals, even when the
 orchestrator only proposes dismissals. Review sessions are reused. All required

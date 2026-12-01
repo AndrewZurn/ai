@@ -213,7 +213,10 @@ The plan file is required. The orchestrator reviews it and asks targeted
 questions before any builder starts. Answers are recorded without editing the
 plan; implementation starts automatically once the plan is clear.
 Use `/swarm-status`, `/swarm-resume`, and `/swarm-cancel` to inspect or control
-the run. After implementation starts and before completion, new user input blocks
+the run. Status, resume, and handoffs reuse compact views of one durable ledger;
+agents retrieve full requirements and evidence in bounded `swarm_context` pages.
+The complete audit ledger and integrity manifests stay out of chat.
+After implementation starts and before completion, new user input blocks
 the run until resumed so changed requirements cannot retain old approvals.
 After `APPROVED`, ordinary messages leave the completed run unchanged; start a
 new `/swarm --plan <path>` for follow-up work. Candidate file changes can still

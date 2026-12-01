@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setup } from "../lib/plugin.js";
-import { packet, reviewers, reviewRounds, roundReviewers, uiReviewer } from "../lib/protocol.js";
+import { reviewers, reviewRounds, roundReviewers, uiReviewer } from "../lib/protocol.js";
+import { packet, statusView } from "../lib/views.js";
 import { orchestratorInstructions } from "../lib/instructions.js";
 import { SwarmController } from "../lib/controller.js";
 
@@ -298,7 +299,7 @@ async function scriptedRun(t, uiChanges) {
   };
   const cleanup = await configure();
   t.after(cleanup);
-  assert.equal(tools.size, 8);
+  assert.equal(tools.size, 9);
   assert.deepEqual([...commands.keys()], ["swarm", "swarm-status", "swarm-resume", "swarm-cancel"]);
   assert.equal(agents.get("builder").system, undefined);
   assert.equal(agents.get("builder").model, "profile-specific");
@@ -332,8 +333,17 @@ async function scriptedRun(t, uiChanges) {
     sessionID: "ses_root", prompt: { text: "--plan PLAN.md Implement the task", files: [], skills: [] },
   });
   const active = () => [...state.entries()].find(([key]) => key.endsWith("/active"))[1];
-  const invoke = async (name, input, sessionID) => JSON.parse((await tools.get(`swarm_${name}`)
-    .execute(input, { sessionID })).content);
+   const invoke = async (name, input, sessionID) => {
+     const output = (await tools.get(`swarm_${name}`).execute(input, { sessionID })).content;
+     const result = JSON.parse(output);
+     if (name !== "context") {
+       assert(output.length < 6000, `${name} must return a compact response`);
+       assert.equal(result.history, undefined);
+       assert.equal(result.candidate?.manifest, undefined);
+       if (name !== "status") assert.equal(result.operation, name);
+     }
+     return result;
+   };
   const select = async () => {
     assert.equal(active().phase, "SELECTING");
     const input = {
@@ -410,7 +420,12 @@ async function scriptedRun(t, uiChanges) {
   assert.equal(active().requirements, run.requirements);
   assert.equal(prompts.length, 1, "only the orchestrator receives the plan at enrollment");
   assert.equal(prompts[0].sessionID, "ses_root");
-  assert.match(prompts[0].text, /Implement the task and add guard regression tests/);
+  assert.match(prompts[0].text, /swarm_context/);
+  const requirements = await invoke("context", {
+    run: run.id, section: "requirements", cursor: "",
+  }, "ses_root");
+  assert.match(requirements.text, /Implement the task and add guard regression tests/);
+  assert.equal(requirements.nextCursor, null);
   await invoke("plan", {
     request: active().planReview.request, decision: "ready",
     summary: "The provided plan defines the implementation and regression checks.",
@@ -664,8 +679,14 @@ async function scriptedRun(t, uiChanges) {
   assert.equal(prompts.length, notifications);
   sessions.get("ses_root").agent = "orchestrator";
   await fs.writeFile(path.join(directory, "untracked.test.js"), "new content");
-  assert.equal((await invoke("status", {}, "ses_root")).phase, "BLOCKED");
-  await commands.get("swarm-cancel").execute({ sessionID: "ses_root" });
+   assert.equal((await invoke("status", {}, "ses_root")).phase, "BLOCKED");
+   await commands.get("swarm-status").execute({ sessionID: "ses_root" });
+   assert.deepEqual(JSON.parse(synthetics.at(-1).text), statusView(active()));
+   assert(synthetics.at(-1).text.length < 6000, "slash status must not insert the full ledger");
+   await commands.get("swarm-resume").execute({ sessionID: "ses_root" });
+   assert.deepEqual(JSON.parse(synthetics.at(-1).text), statusView(active()));
+   assert(synthetics.at(-1).text.length < 6000, "resume must reuse the compact status projection");
+   await commands.get("swarm-cancel").execute({ sessionID: "ses_root" });
   sessions.get("ses_root").agent = "build";
   for (const action of ["edit", "shell"]) {
     const event = { sessionID: "ses_root", action, resources: ["anything"], effect: "allow" };
