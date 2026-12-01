@@ -15,13 +15,16 @@ import { contextPage, contextReference, packet } from "./views.js";
 const id = prefix => `${prefix}_${randomUUID().replaceAll("-", "")}`;
 const maxMismatchPaths = 20;
 
-function snapshotChanges(previous, current) {
+function snapshotChanges(previous, current, contentOnly = false) {
   if (!previous || !current) return [];
   const changes = [];
-  if (previous.head !== current.head) changes.push({ kind: "HEAD" });
-  if (previous.index !== current.index) changes.push({ kind: "index" });
-  const before = new Map((previous.files ?? []).map(file => [file.path, file]));
-  const after = new Map((current.files ?? []).map(file => [file.path, file]));
+  if (!contentOnly && previous.head !== current.head) changes.push({ kind: "HEAD" });
+  if (!contentOnly && previous.index !== current.index) changes.push({ kind: "index" });
+  // A committed deletion and an unstaged deletion have the same file contents.
+  const entries = manifest => (manifest.files ?? [])
+    .filter(file => !contentOnly || file.kind !== "deleted").map(file => [file.path, file]);
+  const before = new Map(entries(previous));
+  const after = new Map(entries(current));
   for (const file of [...new Set([...before.keys(), ...after.keys()])].sort()) {
     const old = before.get(file);
     const next = after.get(file);
@@ -85,16 +88,19 @@ export class SwarmController {
     await this.ctx.storage.set(this.key, this.run);
   }
 
-  async fingerprint(directory) {
+  async fingerprint(directory, options = {}) {
     const artifacts = await this.artifacts();
     if (artifacts.some(entry => entry.kind === "temporary")) {
+      const protectedPaths = await trackedFiles(directory);
+      for (const file of options.reviewedPaths ?? []) protectedPaths.add(file);
       await recoverReportTemps(directory, {
-        artifacts, tracked: await trackedFiles(directory),
+        artifacts, tracked: protectedPaths,
         record: entry => this.recordArtifact(entry),
       });
     }
     const artifactsNow = await this.artifacts();
-    return this.runtime.wait("candidate fingerprint", () => this.snapshot(directory, artifactsNow));
+    return this.runtime.wait("candidate fingerprint",
+      () => this.snapshot(directory, artifactsNow, options));
   }
 
   async artifacts() {
@@ -514,16 +520,21 @@ export class SwarmController {
     if (!this.run?.candidate ||
       !["HANDOFF", "SELECTING", "REVIEWING", "REVIEW_HANDOFF", "TRIAGING", "REPORTING", "APPROVED"].includes(this.run.phase)) return;
     try {
-      const current = await this.fingerprint(this.directory);
-      const digest = this.run.phase === "TRIAGING"
-        ? this.run.triageRequest.digest : this.run.candidate.digest;
-      if (current.digest !== digest) {
-        const changes = snapshotChanges(
-          this.run.phase === "TRIAGING" ? this.run.triageRequest.manifest : this.run.candidate.manifest,
-          current.manifest,
-        );
+      const approved = this.run.phase === "APPROVED";
+      const expected = this.run.phase === "TRIAGING" ? this.run.triageRequest : this.run.candidate;
+      const reviewedPaths = approved
+        ? expected.manifest?.files?.map(file => file.path) ?? expected.files ?? [] : [];
+      const current = await this.fingerprint(this.directory, {
+        reviewedPaths, approved,
+      });
+      const changes = snapshotChanges(expected.manifest, current.manifest, approved);
+      // Preserve the original review provenance. Only completed approvals may
+      // ignore Git bookkeeping; legacy candidates without manifests stay strict.
+      const sameContents = approved && expected.manifest?.files && current.manifest?.files &&
+        changes.length === 0;
+      if (current.digest !== expected.digest && !sameContents) {
         this.run.candidateInvalidation = {
-          at: this.now(), expected: digest, actual: current.digest,
+          at: this.now(), expected: expected.digest, actual: current.digest,
           changes: changes.slice(0, maxMismatchPaths),
         };
         await this.block(

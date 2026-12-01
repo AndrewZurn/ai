@@ -403,6 +403,40 @@ test("only recorded unchanged untracked artifacts are excluded; lookalikes and t
   assert.notEqual((await snapshot(root, artifacts)).digest, previous);
 });
 
+test("post-approval tracked artifact exemptions preserve provenance and the original reviewed paths", async t => {
+  const { root, run, narrative, write, artifacts } = await fixture(t);
+  const before = await snapshot(root);
+  const report = await write(run, narrative);
+  const file = `.swarms/${reportFilename(run)}`;
+  execFileSync("git", ["add", "--", file], { cwd: root });
+  const approvedOptions = { reviewedPaths: before.files, approved: true };
+  assert.deepEqual((await snapshot(root, artifacts, approvedOptions)).manifest.files, before.manifest.files,
+    "staging the unchanged generated report must not change approved file contents");
+  assert((await snapshot(root, [], approvedOptions)).files.includes(file),
+    "post-approval reports must still have durable provenance");
+  const tracked = await snapshot(root, artifacts);
+  execFileSync("git", ["rm", "--cached", "--", file], { cwd: root, stdio: "pipe" });
+  assert.deepEqual((await snapshot(root, artifacts, {
+    reviewedPaths: tracked.files, approved: true,
+  })).manifest.files, tracked.manifest.files,
+    "an originally reviewed artifact must remain checked after it becomes untracked");
+  execFileSync("git", ["add", "--", file], { cwd: root });
+  await fs.appendFile(report.path, "\nchanged");
+  assert((await snapshot(root, artifacts, approvedOptions)).files.includes(file),
+    "editing a tracked report must revoke its exemption");
+  const content = await fs.readFile(report.path, "utf8");
+  await fs.writeFile(report.path, content.slice(0, -"\nchanged".length));
+  await fs.chmod(report.path, 0o644);
+  assert((await snapshot(root, artifacts, approvedOptions)).files.includes(file),
+    "broader report permissions must revoke its exemption");
+  await fs.chmod(report.path, 0o600);
+  const replacement = `${report.path}.replacement`;
+  await fs.writeFile(replacement, await fs.readFile(report.path), { mode: 0o600 });
+  await fs.rename(replacement, report.path);
+  assert((await snapshot(root, artifacts, approvedOptions)).files.includes(file),
+    "replacing a tracked report must revoke its exemption");
+});
+
 test("refuses symlink output directories and destinations without changing existing files", async t => {
   const { root, run, narrative, write } = await fixture(t);
   const outside = await fs.mkdtemp(path.join(os.tmpdir(), "swarm-html-outside-"));
@@ -613,6 +647,45 @@ test("temporary recovery preserves a recorded original inode after it is added t
   const current = await snapshot(root, artifacts);
   assert(current.files.includes(relative), "tracked temporary files must be reviewed");
   assert.notEqual(current.digest, before.digest);
+});
+
+test("approval and reload preserve a reviewed temporary artifact after it becomes untracked", async t => {
+  const { root, run, record, artifacts } = await fixture(t);
+  await fs.mkdir(path.join(root, ".swarms"));
+  const relative = `.swarms/.${reportFilename(run)}.tmp-${"c".repeat(32)}`;
+  const file = path.join(root, relative);
+  await fs.writeFile(file, "reviewed temporary HTML", { mode: 0o600 });
+  const stat = await fs.stat(file);
+  await record({ file: relative, kind: "temporary",
+    identity: { dev: stat.dev, ino: stat.ino, birthtime: stat.birthtimeMs }, sha256: "unfinished" });
+  execFileSync("git", ["add", "--", relative], { cwd: root });
+  Object.assign(run.candidate, await snapshot(root, artifacts));
+  Object.assign(run, { phase: "APPROVED", location: root, sessions: {}, jobs: [] });
+  const stored = new Map();
+  const ctx = {
+    storage: {
+      get: async key => structuredClone(stored.get(key)),
+      set: async (key, value) => { stored.set(key, structuredClone(value)); },
+    },
+    session: {
+      get: async () => ({ agent: "orchestrator", location: { directory: root }, time: {} }),
+      context: async () => [], prompt: async () => {},
+    },
+  };
+  const gate = new SwarmController(ctx, root);
+  await ctx.storage.set(gate.key, run);
+  await ctx.storage.set(`${gate.key}/artifacts`, artifacts);
+  execFileSync("git", ["rm", "--cached", "--", relative], { cwd: root, stdio: "pipe" });
+  const result = await gate.tool("status", {}, run.root);
+  assert.equal(await fs.readFile(file, "utf8"), "reviewed temporary HTML",
+    "Git bookkeeping must not delete a reviewed file");
+  assert.equal(result.phase, "APPROVED");
+  const restarted = new SwarmController(ctx, root);
+  t.after(() => restarted.close());
+  await restarted.reconcile();
+  assert.equal(stored.get(gate.key).phase, "APPROVED");
+  assert.equal(await fs.readFile(file, "utf8"), "reviewed temporary HTML");
+  assert.deepEqual(stored.get(`${gate.key}/artifacts`), artifacts);
 });
 
 test("browser launch plans pass a file URL as one argument without a shell", () => {

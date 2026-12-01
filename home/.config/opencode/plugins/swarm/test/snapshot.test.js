@@ -64,3 +64,13 @@ test("symlinks are hashed as links and replaced parent links fail closed", async
   await fs.symlink(os.tmpdir(), path.join(f.root, "nested"));
   await assert.rejects(snapshot(f.root), /Unsafe parent/);
 });
+
+test("post-approval index normalization still rejects submodules", async t => {
+  const f = await gitFixture(t);
+  const before = await snapshot(f.root);
+  await fs.mkdir(path.join(f.root, "submodule"));
+  f.git("update-index", "--add", "--cacheinfo", "160000", "a".repeat(40), "submodule");
+  await assert.rejects(snapshot(f.root, [], {
+    reviewedPaths: before.files, approved: true,
+  }), /Cannot fingerprint directory\/submodule/);
+});

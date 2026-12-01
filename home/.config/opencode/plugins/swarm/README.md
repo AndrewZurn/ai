@@ -127,9 +127,11 @@ candidate rounds. Legacy runs without a plan must be restarted with `--plan`.
   Even a conversational status question during active work conservatively counts
   as new input; use `/swarm-status` instead. After `APPROVED`, ordinary messages
   leave the completed run, requirements, and report unchanged. Start a new
-  `/swarm --plan <path>` for follow-up work. Candidate file changes can still
-  invalidate approval. Messages received before approval still invalidate the
-  run if their handling waits for report generation to finish.
+  `/swarm --plan <path>` for follow-up work. After `APPROVED`, staging, unstaging,
+  commits, and history changes preserve approval when reviewed file contents and
+  modes are unchanged. Candidate file changes can still invalidate approval.
+  Messages received before approval still invalidate the run if their handling
+  waits for report generation to finish.
 - Start a new `/swarm` explicitly after cancellation, approval, or a blocker if
   a new run/budget is needed. The old run is archived in plugin storage.
 
@@ -469,16 +471,20 @@ private (`0600`), and `.swarms` symlinks are rejected. Text is HTML-escaped;
 there are no scripts, remote assets, or external dependencies. Reports can
 contain task/code details: inspect them before sharing.
 
-Only **untracked** reports and temporary files with durable controller provenance,
-matching filesystem identity, private permissions, and matching content hashes
-are excluded from candidate fingerprints. A generated-looking filename alone
-does not establish ownership. Tracked files, changed/replaced artifacts, and
-other `.swarms` contents remain reviewed. Provenance persists across runs and
-plugin restarts, preventing reporting from invalidating its own candidate.
+During active review, only **untracked** reports and temporary files with durable
+controller provenance, matching filesystem identity, private permissions, and
+matching content hashes are excluded from candidate fingerprints. After
+`APPROVED`, staging or committing these unchanged artifacts also preserves
+approval. Artifacts already included in the reviewed candidate are never exempted
+by this post-approval rule. A generated-looking filename alone does not establish
+ownership. Changed/replaced artifacts and other `.swarms` contents remain
+reviewed. Provenance persists across runs and plugin restarts, preventing
+reporting from invalidating its own candidate.
 Before checking a candidate, recovery removes recorded temporary files whose
 original filesystem identity and private permissions still match, including
-empty/partial files left by an interrupted write. Tracked files, replaced files,
-and symlinks are preserved and remain subject to fingerprint checks.
+empty/partial files left by an interrupted write. Tracked files, previously
+approved paths, replaced files, and symlinks are preserved and remain subject
+to fingerprint checks.
 The plugin does not edit `.gitignore`. Reports are historical snapshots, not
 live approval indicators; later code/requirement changes can revoke approval.
 
@@ -626,7 +632,15 @@ metered by this plugin; the round/deadline limits bound workflow turns, not cost
   tracked and non-ignored untracked files throughout the checkout. Staged and
   unstaged changes are included. Submodules and special files fail closed.
   Symlinks are hashed as links, not as external target contents.
-  Generated untracked HTML artifacts are the narrow exception described above.
+  Generated HTML artifacts use the narrow exception described above.
+- From candidate submission through reporting, any HEAD, index, or candidate
+  file change blocks the run.
+  After `APPROVED`, only file content, mode, type, or path changes invalidate it;
+  Git-only changes do not. Reviewed paths remain checked even if subsequently
+  untracked or ignored, and committing an approved deletion is allowed.
+  The original candidate ID, Git fingerprints, reviewer evidence, and HTML remain
+  unchanged: approval follows the reviewed contents, not a new commit's history
+  or staged version. Legacy candidates without per-file manifests stay strict.
 - Candidate submissions retain content-free per-path fingerprints and HEAD/index
   identities. Invalidation records a bounded comparison for status and the block
   reason. It identifies observed changes, not which session or process caused

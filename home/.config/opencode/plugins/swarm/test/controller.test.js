@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { SwarmController } from "../lib/controller.js";
+import { snapshot } from "../lib/snapshot.js";
 import { requiredReviewers, reviewers, reviewRounds, roundReviewers, uiReviewer } from "../lib/protocol.js";
 import { operatorDefinition, registerOperator } from "../lib/operator.js";
 import { contextDocument } from "../lib/views.js";
@@ -942,6 +947,164 @@ test("content changes revoke pending and already issued approvals", async () => 
     await assert.rejects(f.tool("report", reportInput(f), reviewers[1]), /Stale dispatch/);
   }
 });
+
+for (const phase of ["REVIEWING", "REPORTING", "APPROVED"]) {
+  for (const field of ["head", "index"]) {
+    test(`${field} changes ${phase === "APPROVED" ? "preserve" : "block"} ${phase}`, async () => {
+      const f = fixture({ autoReport: phase !== "REPORTING" });
+      await reviewReady(f);
+      if (phase !== "REVIEWING") {
+        for (const role of reviewers) await f.tool("report", reportInput(f), role);
+      }
+      assert.equal(f.state().phase, phase);
+      const original = f.state();
+      const manifest = structuredClone(original.candidate.manifest);
+      manifest[field] = `${field}-changed`;
+      f.setSnapshot({ digest: "git-only-change", manifest });
+      const result = await f.tool("status", {});
+      if (phase === "APPROVED") {
+        assert.deepEqual(result, original, "Git bookkeeping must not rewrite review provenance");
+        await f.restart().reconcile();
+        assert.deepEqual(f.state(), original, "the policy must survive recovery");
+        await f.tool("report_html", htmlInput(f));
+        assert.equal(f.writtenReports.length, 1, "report retries must remain idempotent");
+        assert.equal(f.openedReports.length, 1);
+      } else {
+        assert.equal(result.phase, "BLOCKED");
+        assert(result.candidateInvalidation.changes.some(change =>
+          change.kind === (field === "head" ? "HEAD" : "index")));
+      }
+    });
+  }
+}
+
+for (const [name, mutate] of [
+  ["content", files => { files[0].digest = "changed"; }],
+  ["mode", files => { files[0].mode = 0o755; }],
+  ["type", files => { files[0].kind = "symlink"; files[0].mode = null; }],
+  ["addition", files => { files.push({ ...files[0], path: "new.js" }); }],
+  ["deletion", files => { files[0] = { ...files[0], kind: "deleted", mode: null, digest: "deleted" }; }],
+  ["rename", files => { files[0].path = "renamed.js"; }],
+]) {
+  test(`approved ${name} changes still block after Git bookkeeping changes`, async () => {
+    const f = fixture();
+    await reviewReady(f);
+    for (const role of reviewers) await f.tool("report", reportInput(f), role);
+    const manifest = structuredClone(f.state().candidate.manifest);
+    manifest.head = "new-head";
+    manifest.index = "new-index";
+    mutate(manifest.files);
+    f.setSnapshot({ digest: "changed-content-and-git", manifest });
+    const result = await f.tool("status", {});
+    assert.equal(result.phase, "BLOCKED");
+    assert(result.candidateInvalidation.changes.some(change => change.path));
+    assert(!result.candidateInvalidation.changes.some(change => ["HEAD", "index"].includes(change.kind)),
+      "post-approval diagnostics must identify file changes, not harmless Git bookkeeping");
+  });
+}
+
+test("approved legacy candidates without manifests still fail closed on fingerprint changes", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  const original = f.state();
+  delete original.candidate.manifest;
+  f.data.set(f.gate.key, original);
+  const manifest = { head: "new-head", index: "new-index", files: [] };
+  f.setSnapshot({ digest: "different", manifest });
+  assert.equal((await f.tool("status", {})).phase, "BLOCKED");
+});
+
+test("approved real Git staging, commits and history changes preserve contents and detect hidden edits", async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-approved-git-")));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", [
+    "-c", "user.name=Swarm test", "-c", "user.email=swarm@example.invalid",
+    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args,
+  ], { cwd: root, stdio: "pipe" });
+  git("init", "-q");
+  await fs.writeFile(path.join(root, ".gitignore"), "ignored.js\n");
+  await fs.writeFile(path.join(root, "code.js"), "initial\n");
+  await fs.writeFile(path.join(root, "removed.js"), "remove this\n");
+  await fs.writeFile(path.join(root, "ignored.js"), "tracked despite ignore rule\n");
+  git("add", "--force", "--", ".gitignore", "code.js", "removed.js", "ignored.js");
+  git("commit", "-qm", "Initial");
+  await fs.writeFile(path.join(root, "code.js"), "approved\n");
+  await fs.writeFile(path.join(root, "new.js"), "approved addition\n");
+  await fs.unlink(path.join(root, "removed.js"));
+  const f = fixture({
+    snapshot: (_directory, artifacts, options) => snapshot(root, artifacts, options),
+  });
+  t.after(() => f.gate.close());
+  await reviewReady(f);
+  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  const approved = f.state();
+  assert.equal(approved.phase, "APPROVED");
+  for (const args of [
+    ["add", "--", "code.js"],
+    ["restore", "--staged", "--", "code.js"],
+    ["add", "-A"],
+    ["commit", "-qm", "Commit reviewed files"],
+    ["commit", "--amend", "-qm", "Amend reviewed commit metadata"],
+    ["reset", "--soft", "HEAD^"],
+    ["reset", "--mixed", "--quiet", "HEAD"],
+    ["rm", "--cached", "--", "ignored.js"],
+  ]) {
+    git(...args);
+    assert.deepEqual(await f.tool("status", {}), approved, args.join(" "));
+  }
+  await f.restart().reconcile();
+  assert.deepEqual(f.state(), approved, "Git-only changes must survive reload without new review rounds");
+  assert(!git("ls-files", "--cached", "--others", "--exclude-standard").toString().includes("ignored.js"));
+  await fs.writeFile(path.join(root, "ignored.js"), "unreviewed edit hidden from git ls-files\n");
+  assert.equal((await f.tool("status", {})).phase, "BLOCKED");
+  assert(f.state().candidateInvalidation.changes.some(change => change.path === "ignored.js"));
+});
+
+for (const approvedKind of ["file", "directory"]) {
+  test(`approved ${approvedKind} contents survive an index with the opposite topology`, async t => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-approved-topology-")));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const git = (...args) => execFileSync("git", [
+      "-c", "user.name=Swarm test", "-c", "user.email=swarm@example.invalid",
+      "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args,
+    ], { cwd: root, stdio: "pipe" });
+    const writeSource = async kind => {
+      if (kind === "directory") {
+        await fs.mkdir(path.join(root, "src"));
+        await fs.writeFile(path.join(root, "src", "code.js"), "approved code\n");
+      } else {
+        await fs.writeFile(path.join(root, "src"), "approved code\n");
+      }
+    };
+    git("init", "-q");
+    await writeSource(approvedKind === "file" ? "directory" : "file");
+    git("add", "-A");
+    git("commit", "-qm", "Original topology");
+    await fs.rm(path.join(root, "src"), { recursive: true });
+    await writeSource(approvedKind);
+    git("add", "-A");
+    git("commit", "-qm", "Reviewed topology");
+    const f = fixture({
+      snapshot: (_directory, artifacts, options) => snapshot(root, artifacts, options),
+    });
+    t.after(() => f.gate.close());
+    await reviewReady(f);
+    for (const role of reviewers) await f.tool("report", reportInput(f), role);
+    const approved = f.state();
+    git("reset", "--mixed", "--quiet", "HEAD^");
+    await assert.rejects(snapshot(root), /Unsafe parent|Cannot fingerprint directory/,
+      "active reviews must keep rejecting index topology conflicts");
+    assert.deepEqual(await f.tool("status", {}), approved,
+      "index-only topology conflicts must not change approved contents");
+    await f.restart().reconcile();
+    assert.deepEqual(f.state(), approved, "the original paths must survive reload");
+    await fs.writeFile(path.join(root, approvedKind === "file" ? "src" : "src/addition.js"),
+      "unreviewed change\n");
+    assert.equal((await f.tool("status", {})).phase, "BLOCKED",
+      "normalizing the index must not conceal changed or additional working files");
+  });
+}
 
 test("candidate invalidation retains bounded, content-free snapshot differences", async () => {
   const f = fixture();

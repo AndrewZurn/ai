@@ -639,6 +639,20 @@ async function scriptedRun(t, uiChanges) {
   assert.equal((await invoke("status", {}, "ses_root")).phase, "APPROVED");
   assert([...state.keys()].some(key => key.endsWith("/active/artifacts")),
     "artifact provenance is stored outside the individual run");
+  const reviewedCandidate = structuredClone(active().candidate);
+  execFileSync("git", ["add", "-A"], { cwd: directory });
+  assert.equal((await invoke("status", {}, "ses_root")).phase, "APPROVED",
+    "staging reviewed files and the unchanged owned HTML report must preserve approval");
+  execFileSync("git", [
+    "-c", "user.name=Swarm test", "-c", "user.email=swarm@example.invalid",
+    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null",
+    "commit", "-qm", "Commit reviewed files and report",
+  ], { cwd: directory, stdio: "pipe" });
+  assert.equal((await invoke("status", {}, "ses_root")).phase, "APPROVED");
+  assert.deepEqual(active().candidate, reviewedCandidate,
+    "committing must not change the candidate or its original review provenance");
+  await invoke("report_html", reportInput, "ses_root");
+  assert.equal(openedReports.length, 1, "Git bookkeeping must not republish the report");
   await approvedCleanup();
   const reportReloadCleanup = await configure();
   t.after(reportReloadCleanup);
