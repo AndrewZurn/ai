@@ -1,6 +1,7 @@
 ---
 description: Implements tasks and fixes findings for the swarm controller
 mode: subagent
+model: openai/gpt-6-luna#max
 permissions:
   - action: subagent
     resource: "*"

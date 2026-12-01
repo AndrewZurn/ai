@@ -1,6 +1,7 @@
 ---
 description: Checks every requirement against the implementation and verification evidence
 mode: subagent
+model: openai/gpt-6.1-sol#medium
 steps: 40
 permissions:
   - action: edit

@@ -9,12 +9,15 @@ function fixture() {
   const calls = [];
   const lines = [];
   const sessions = new Map([
-    ["ses_root", { id: "ses_root", agent: "orchestrator", location: { directory: "/repo" }, time: { busy: 2 } }],
+    ["ses_root", { id: "ses_root", agent: "orchestrator", location: { directory: "/repo" }, time: { busy: 2 },
+      model: { providerID: "openai", id: "root-model" } }],
     ["ses_child", { id: "ses_child", parentID: "ses_root", agent: "builder",
-      location: { directory: "/repo" }, time: { busy: 2 }, metadata: { reviewGate: "run_test" } }],
+      location: { directory: "/repo" }, time: { busy: 2 }, metadata: { reviewGate: "run_test" },
+      model: { providerID: "github-copilot", id: "builder-model", variant: "high" } }],
     ["ses_nested", { id: "ses_nested", parentID: "ses_child", agent: "general",
       location: { directory: "/repo" }, time: {} }],
   ]);
+  const messages = new Map();
   const inboxes = new Map([["ses_root", [{ id: "msg_root" }]], ["ses_child", [{ id: "msg_child" }]]]);
   const saved = {
     runID: "run_test", root: "ses_root", directory: "/repo", phase: "BUILDING",
@@ -52,6 +55,16 @@ function fixture() {
     const [, , , id, resource, item] = url.pathname.split("/");
     const session = sessions.get(id);
     if (!session) throw Object.assign(new Error("SessionNotFoundError"), { status: 404 });
+    if (resource === "message") {
+      assert.equal(method, "get");
+      assert.equal(url.searchParams.get("type"), "assistant");
+      assert.equal(url.searchParams.get("order"), "desc");
+      assert.equal(url.searchParams.get("limit"), "1");
+      assert.equal(url.searchParams.has("cursor"), false);
+      return { data: structuredClone((messages.get(id) ?? [])
+        .filter(message => message.type === "assistant")
+        .sort((a, b) => b.time.created - a.time.created).slice(0, 1)), cursor: {} };
+    }
     if (resource === "inbox") {
       if (method === "delete") {
         inboxes.set(id, (inboxes.get(id) ?? []).filter(m => m.id !== item));
@@ -64,7 +77,7 @@ function fixture() {
     return { data: structuredClone(session) };
   };
   return {
-    api, calls, lines, saved, failures, sessions, inboxes,
+    api, calls, lines, saved, failures, sessions, messages, inboxes,
     invoke: args => run(args, { api, output: line => lines.push(line), isRepository: async () => true }),
   };
 }
@@ -75,7 +88,139 @@ test("no arguments lists loaded swarms without sending a model turn or mutation"
   const rows = JSON.parse(f.lines[0]);
   assert.equal(rows[0].runID, "run_test");
   assert.equal(rows[0].active, 2);
+  assert.deepEqual(rows[0].sessions.map(s => [s.agent, s.model]), [
+    ["orchestrator", { providerID: "openai", id: "root-model" }],
+    ["builder", { providerID: "github-copilot", id: "builder-model", variant: "high" }],
+  ]);
+  assert(rows[0].sessions.every(s => s.modelSource === "session"));
+  assert(!f.calls.some(c => c.endpoint.includes("/message?")));
   assert(f.calls.every(c => c.method === "get" || c.endpoint.endsWith("/inspect")));
+});
+
+test("list displays each participant's provider, model and optional variant", async () => {
+  const f = fixture();
+  assert.equal(await f.invoke(["list"]), 0);
+  assert.match(f.lines[0], /\tMODELS$/);
+  assert.match(f.lines[1], /orchestrator: openai\/root-model; builder: github-copilot\/builder-model#high$/);
+  assert(f.calls.every(c => c.method === "get" || c.endpoint.endsWith("/inspect")));
+});
+
+test("inspect enriches saved participants with live model selections without changing the ledger", async () => {
+  for (const target of ["run_test", "ses_root", "ses_child"]) {
+    const f = fixture();
+    f.sessions.get("ses_child").model = { providerID: "openai", id: "changed-model", variant: "low" };
+    assert.equal(await f.invoke(["inspect", target, "--directory", "/repo"]), 0);
+    const snapshot = JSON.parse(f.lines[0]);
+    assert.deepEqual(snapshot.sessions[1].model,
+      { providerID: "openai", id: "changed-model", variant: "low" });
+    assert.equal(snapshot.sessions[1].agent, "builder");
+    assert.equal(f.saved.sessions[1].model, undefined);
+    assert(f.calls.every(c => c.method === "get" || c.endpoint.endsWith("/inspect")));
+    assert(f.calls.filter(c => c.endpoint.startsWith("/api/session/"))
+      .every(c => c.directory === "/repo"));
+  }
+});
+
+test("missing selected models are unknown rather than inferred from profiles", async () => {
+  const f = fixture();
+  delete f.sessions.get("ses_child").model;
+  assert.equal(await f.invoke(["list"]), 0);
+  assert.match(f.lines[1], /builder: unknown$/);
+  assert.equal(await f.invoke(["inspect", "ses_root"]), 0);
+  const child = JSON.parse(f.lines.at(-1)).sessions[1];
+  assert.equal(child.model, null);
+  assert.equal(child.modelSource, null);
+  assert.equal(child.modelError, undefined);
+});
+
+test("an inherited builder model is read from the newest assistant message in all read outputs", async () => {
+  for (const args of [["list"], ["list", "--json"], ["inspect", "ses_root"]]) {
+    const f = fixture();
+    delete f.sessions.get("ses_child").model;
+    const model = { providerID: "openai", id: "effective-builder-model", variant: "high" };
+    f.messages.set("ses_child", [
+      { type: "assistant", model: { providerID: "other", id: "old-model" }, time: { created: 1 } },
+      { type: "user", time: { created: 3 }, content: ["private user prompt"] },
+      { type: "assistant", model, time: { created: 2 }, content: ["private assistant content"] },
+    ]);
+    assert.equal(await f.invoke(args), 0);
+    if (args.length === 1) {
+      assert.match(f.lines[1], /builder: openai\/effective-builder-model#high$/);
+    } else {
+      const result = JSON.parse(f.lines[0]);
+      const child = (Array.isArray(result) ? result[0] : result).sessions[1];
+      assert.deepEqual(child.model, model);
+      assert.equal(child.modelSource, "latest-assistant");
+    }
+    assert(!f.lines.join("").includes("private"));
+    const reads = f.calls.filter(c => c.endpoint.includes("/message?"));
+    assert.equal(reads.length, 1);
+    assert.equal(reads[0].directory, "/repo");
+    assert.equal(f.saved.sessions[1].model, undefined);
+    assert(f.calls.every(c => c.method === "get" || c.endpoint.endsWith("/inspect")));
+  }
+});
+
+test("explicit session selections take precedence over older assistant models", async () => {
+  const f = fixture();
+  f.messages.set("ses_child", [
+    { type: "assistant", model: { providerID: "other", id: "old-model" }, time: { created: 1 } },
+  ]);
+  assert.equal(await f.invoke(["inspect", "ses_root"]), 0);
+  const child = JSON.parse(f.lines[0]).sessions[1];
+  assert.equal(child.model.id, "builder-model");
+  assert.equal(child.modelSource, "session");
+  assert(!f.calls.some(c => c.endpoint.includes("/message?")));
+});
+
+test("assistant model lookup failures preserve the swarm and report incomplete output", async () => {
+  const f = fixture();
+  delete f.sessions.get("ses_child").model;
+  f.failures.add("/api/session/ses_child/message?type=assistant&order=desc&limit=1");
+  assert.equal(await f.invoke(["inspect", "ses_root"]), 2);
+  const snapshot = JSON.parse(f.lines[0]);
+  assert.equal(snapshot.phase, "BUILDING");
+  assert.equal(snapshot.sessions[0].model.id, "root-model");
+  assert.equal(snapshot.sessions[1].model, null);
+  assert.equal(snapshot.sessions[1].modelSource, null);
+  assert.match(snapshot.sessions[1].modelError, /simulated API failure/);
+});
+
+test("model lookup failures preserve readable swarm state and report incomplete output", async () => {
+  for (const failure of ["unavailable", "deleted"]) {
+    const f = fixture();
+    if (failure === "deleted") f.sessions.delete("ses_child");
+    else f.failures.add("/api/session/ses_child");
+    assert.equal(await f.invoke(["list"]), 2);
+    assert.match(f.lines[1], /BUILDING/);
+    assert.match(f.lines[1], /ses_child: unavailable$/);
+    assert.equal(await f.invoke(["inspect", "ses_root", "--json"]), 2);
+    const snapshot = JSON.parse(f.lines.at(-1));
+    assert.equal(snapshot.runID, "run_test");
+    assert.equal(snapshot.sessions[0].model.id, "root-model");
+    assert.equal(snapshot.sessions[1].model, null);
+    assert.match(snapshot.sessions[1].modelError, /simulated API failure|SessionNotFoundError/);
+  }
+});
+
+test("list does not fetch models for filtered completed runs or unavailable checkouts", async () => {
+  const f = fixture();
+  f.saved.phase = "APPROVED";
+  await f.invoke(["list", "--json"]);
+  assert(!f.calls.some(c => c.endpoint === "/api/session/ses_child" && c.directory));
+  f.calls.length = 0;
+  f.failures.add("/api/rpc/swarm-operator/inspect");
+  assert.equal(await f.invoke(["list", "--all", "--json"]), 2);
+  assert(JSON.parse(f.lines.at(-1)).every(row => row.phase === "UNAVAILABLE"));
+  assert(!f.calls.some(c => c.endpoint.startsWith("/api/session/") && c.directory));
+});
+
+test("terminal model summaries cannot inject lines or terminal control characters", async () => {
+  const f = fixture();
+  f.sessions.get("ses_child").model.id = "model\n\t\x1b[31m";
+  assert.equal(await f.invoke(["list"]), 0);
+  assert(!/[\n\x1b]/.test(f.lines[1]));
+  assert.equal(f.lines[1].split("\t").length, 6);
 });
 
 test("completed runs require --all and inspect exposes their saved operator snapshot", async () => {

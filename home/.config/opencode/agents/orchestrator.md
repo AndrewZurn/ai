@@ -1,6 +1,7 @@
 ---
 description: Coordinates a builder, mandatory reviewers, and description-selected specialists
 mode: all
+model: openai/gpt-6.1-sol#high
 permissions:
   - action: edit
     resource: "*"
@@ -85,10 +86,10 @@ executiveSummary, and limitations:
 
 - summary: 2–3 sentences on the requested outcome, what changed, and approval scope.
 - executiveSummary.rounds: every unique candidate in chronological order,
-   including the final one. Each entry has its exact candidate ID and two short
+  including the final one. Each entry has its exact candidate ID and two short
   storytelling sentences on what happened and why repair was needed or it passed.
-   Replace general round bullets with a reviewers array, using that candidate's
-   saved reviewers list in its recorded order. Each entry has reviewer
+  Replace general round bullets with a reviewers array, using that candidate's
+  saved reviewers list in its recorded order. Each entry has reviewer
   (exact role), summary (one concise line), and findings (a nonempty bullet array).
   Prefer 2–3 short bullets on that reviewer's own findings, resolutions,
   dismissals, and verification. One explicit no-new-findings bullet can suffice.

@@ -15,7 +15,7 @@ const missing = error => error.status === 404 || /SessionNotFoundError|\b404\b/.
 const commands = {
   list: {
     usage: "list [--all] [--json]",
-    description: "List active and blocked swarms in this service's loaded checkouts.",
+    description: "List active and blocked swarms with participant models in this service's loaded checkouts.",
     details: "--all includes approved/cancelled runs. Unavailable checkouts produce exit code 2.\n" +
       "Unloaded history and other independently running services are not searched.",
     examples: ["oc2-swarms list", "oc2-swarms list --all --json"],
@@ -23,7 +23,8 @@ const commands = {
   inspect: {
     usage: "inspect <run-or-session-id> [--directory <checkout>]",
     description: "Read a swarm's saved recovery state without starting an agent turn.",
-    details: "Shows phase, participants, pending admissions, operator fences and stop errors.\n" +
+    details: "Shows phase, participants and their models, pending admissions, operator fences and stop errors.\n" +
+      "Models use the session selection, or the latest assistant message when unset.\n" +
       "Output is JSON; task prompts and source contents are not included.",
     examples: ["oc2-swarms inspect run_...", "oc2-swarms inspect ses_... --directory /path/to/repo"],
   },
@@ -168,6 +169,43 @@ const rpc = (api, directory, method, input = {}) =>
   api("post", `/api/rpc/swarm-operator/${method}`, { directory, data: { input } })
     .then(result => result.output);
 
+async function withModels(api, snapshots) {
+  const rows = snapshots.map(snapshot => ({
+    ...snapshot, sessions: snapshot.sessions?.map(session => ({ ...session })),
+  }));
+  await parallel(rows.flatMap(row => (row.sessions ?? []).map(session => ({
+    session, directory: row.directory,
+  }))), async ({ session, directory }) => {
+    try {
+      const { data } = await api("get", `/api/session/${encodeURIComponent(session.sessionID)}`, { directory });
+      session.agent = data.agent ?? null;
+      session.model = data.model ?? null;
+      session.modelSource = session.model ? "session" : null;
+      if (!session.model) {
+        const messages = await api("get",
+          `/api/session/${encodeURIComponent(session.sessionID)}/message?type=assistant&order=desc&limit=1`,
+          { directory });
+        session.model = messages.data[0]?.model ?? null;
+        session.modelSource = session.model ? "latest-assistant" : null;
+      }
+    } catch (error) {
+      session.model = null;
+      session.modelSource = null;
+      session.modelError = error.message;
+    }
+  });
+  return rows;
+}
+
+const modelSummary = session => {
+  const model = session.model;
+  const selected = model
+    ? `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`
+    : session.modelError ? "unavailable" : "unknown";
+  return `${session.agent ?? session.role ?? session.sessionID}: ${selected}`;
+};
+const modelUnavailable = snapshot => snapshot.sessions?.some(session => session.modelError);
+
 export async function discover(api, isRepository) {
   const [locations, active] = await Promise.all([
     api("get", "/api/debug/location"),
@@ -299,21 +337,27 @@ export async function run(argv, {
   if (options.help) { output(helpFor(options.helpAction)); return 0; }
   api ??= transport(options.timeout);
   if (options.action === "list") {
-    const rows = (await discover(api, isRepository)).filter(row => options.all || !terminal.has(row.phase));
+    const rows = await withModels(api,
+      (await discover(api, isRepository)).filter(row => options.all || !terminal.has(row.phase)));
     if (options.json) output(JSON.stringify(rows, null, 2));
     else {
-      output("RUN\tROOT SESSION\tSTATE\tACTIVE\tDIRECTORY");
+      output("RUN\tROOT SESSION\tSTATE\tACTIVE\tDIRECTORY\tMODELS");
       for (const row of rows)
-        output([row.runID ?? "unavailable", row.root ?? "unknown", row.phase, row.active ?? "?", row.directory]
+        output([row.runID ?? "unavailable", row.root ?? "unknown", row.phase, row.active ?? "?", row.directory,
+          row.sessions?.map(modelSummary).join("; ") || "unavailable"]
           .map(clean).join("\t"));
       for (const row of rows.filter(row => row.error))
         output(`Cannot inspect ${clean(row.directory)}: ${clean(row.error)}`);
       if (!rows.length) output("No active or blocked swarms in the running service's loaded checkouts.");
     }
-    return rows.some(row => row.phase === "UNAVAILABLE") ? 2 : 0;
+    return rows.some(row => row.phase === "UNAVAILABLE" || modelUnavailable(row)) ? 2 : 0;
   }
   let snapshot = await targetRun(options, api, isRepository);
-  if (options.action === "inspect") { output(JSON.stringify(snapshot, null, 2)); return 0; }
+  if (options.action === "inspect") {
+    [snapshot] = await withModels(api, [snapshot]);
+    output(JSON.stringify(snapshot, null, 2));
+    return modelUnavailable(snapshot) ? 2 : 0;
+  }
   const input = { runID: snapshot.runID, action: options.action };
   if (snapshot.runID) snapshot = await rpc(api, snapshot.directory, "control", input);
   const stopped = options.action === "resume" ? [] : await stopSessions(api, snapshot.root);

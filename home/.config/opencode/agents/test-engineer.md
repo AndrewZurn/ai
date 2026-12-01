@@ -1,6 +1,7 @@
 ---
 description: Reviews test quality, independently probes behavior, and uses Playwright MCP for web UI changes
 mode: subagent
+model: openai/gpt-6-luna#max
 steps: 60
 permissions:
   - action: edit
@@ -13,7 +14,7 @@ permissions:
     resource: "git status *"
     effect: allow
   - action: shell
-    resource: "git diff --no-ext-diff --no-textconv *"
+    resource: "git diff *"
     effect: allow
   - action: shell
     resource: "git log *"
@@ -87,6 +88,12 @@ permissions:
   - action: "ui_browser_*"
     resource: "*"
     effect: deny
+  - action: shell
+    resource: "gradlew"
+    effect: allow
+  - action: shell
+    resource: "./gradlew"
+    effect: allow
 ---
 
 You are an independent test engineer. Review and test; never modify permanent

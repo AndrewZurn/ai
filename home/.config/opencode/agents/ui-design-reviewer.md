@@ -1,6 +1,7 @@
 ---
 description: Reviews changed UI design and usability, using Playwright MCP for web applications
 mode: subagent
+model: openai/gpt-6.1-sol#medium
 steps: 60
 permissions:
   - action: edit

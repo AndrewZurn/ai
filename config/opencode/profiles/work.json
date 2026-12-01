@@ -23,7 +23,7 @@
         "model": "openai/gpt-6.1-luna#max"
       },
       "test-engineer": {
-        "model": "openai/gpt-6.1-luna#high"
+        "model": "openai/gpt-6.1-luna#max"
       },
       "ui-design-reviewer": {
         "model": "openai/gpt-6.1-sol#medium"
@@ -32,7 +32,7 @@
         "model": "openai/gpt-6.1-sol#medium"
       },
       "adversarial-reviewer": {
-        "model": "openai/gpt-6-sol#xhigh"
+        "model": "openai/gpt-6.1-sol#xhigh"
       }
     },
     "policies": [

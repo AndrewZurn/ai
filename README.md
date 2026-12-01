@@ -239,6 +239,17 @@ oc2-swarms help interrupt
 examples, options and exit codes without connecting to OpenCode.
 Listing/inspection do not start model turns. Interrupt blocks the run, cancels
 queued input, and stops its root and descendants; resume continues a blocked run.
+`list` includes a per-participant `MODELS` summary (`agent: provider/model#variant`).
+`inspect` and `list --json` include each participant's live `agent` and
+`model` (`providerID`, `id`, and optional `variant`) in `sessions`.
+An explicit session selection takes precedence (`modelSource: "session"`).
+When unset, the latest assistant message supplies the model actually used
+(`modelSource: "latest-assistant"`), not a guessed profile default.
+This fallback makes one newest-first, assistant-only message request per session.
+If neither source supplies a model, it is `unknown` (`null` in JSON).
+A failed session or message lookup is
+`unavailable`, adds `modelError` in JSON, and returns exit code 2 without hiding
+the saved swarm state.
 Cancel preserves code/history but requires an explicit new swarm afterward.
 `start` aliases resume; `kill` aliases cancel, never session deletion or shared
 server termination. Incomplete stops keep a durable operator fence; retry
