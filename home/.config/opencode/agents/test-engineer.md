@@ -89,10 +89,13 @@ permissions:
     resource: "*"
     effect: deny
   - action: shell
-    resource: "gradlew"
+    resource: "gradlew *"
     effect: allow
   - action: shell
-    resource: "./gradlew"
+    resource: "./gradlew *"
+    effect: allow
+  - action: shell
+    resource: "/usr/libexec/java_home *"
     effect: allow
 ---
 
