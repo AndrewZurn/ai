@@ -3,6 +3,7 @@ description: >-
   Adversarial reviewer launched after implementation work. Verifies the
   completed changes against the task and returns a severity-ordered list of
   real defects. Never edits files.
+mode: all
 steps: 40
 model: openai/gpt-6.1-sol#xhigh
 permissions:
