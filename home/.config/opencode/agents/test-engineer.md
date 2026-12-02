@@ -1,7 +1,6 @@
 ---
 description: Reviews test quality, independently probes behavior, and uses Playwright MCP for web UI changes
 mode: subagent
-model: openai/gpt-6-luna#max
 steps: 60
 permissions:
   - action: edit

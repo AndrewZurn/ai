@@ -17,6 +17,8 @@ fixture_root="$test_root/repo"
 export HOME="$test_root/home"
 mkdir -p "$fixture_root/scripts" "$fixture_root/home/.config/opencode" \
   "$fixture_root/home/.codex" "$HOME/.config/opencode" "$HOME/.codex"
+mkdir -p "$HOME/.config/opencode/agents"
+printf 'generated profile agent\n' > "$HOME/.config/opencode/agents/test-engineer.md"
 cp "$repo_root/scripts/link-home.sh" "$repo_root/scripts/check-links.sh" \
   "$fixture_root/scripts/"
 
@@ -51,6 +53,7 @@ if [[ -L "$HOME/.config/opencode/agent" ]]; then
 fi
 assert_equal "$(readlink "$HOME/.config/opencode-v2")" "$test_root/another-checkout"
 assert_equal "$(cat "$HOME/.local/bin/opencode2-v2")" "unmanaged wrapper"
+assert_equal "$(cat "$HOME/.config/opencode/agents/test-engineer.md")" "generated profile agent"
 
 backup_count=0
 for backup_dir in "$fixture_root"/.link-backups/*; do
@@ -72,5 +75,6 @@ done
 assert_equal "$backup_count" "1"
 assert_equal "$(readlink "$HOME/.config/opencode-v2")" "$test_root/another-checkout"
 assert_equal "$(cat "$HOME/.local/bin/opencode2-v2")" "unmanaged wrapper"
+assert_equal "$(cat "$HOME/.config/opencode/agents/test-engineer.md")" "generated profile agent"
 
 printf 'PASS link migration, backups, ownership checks, and idempotency\n'

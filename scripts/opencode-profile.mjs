@@ -11,7 +11,10 @@ const profileRoot = path.join(repoRoot, "config/opencode");
 const configDir = path.join(os.homedir(), ".config/opencode");
 const configFile = path.join(configDir, "opencode.jsonc");
 const stateFile = path.join(configDir, "oc2-profile.json");
+const agentsDir = path.join(configDir, "agents");
+const templatesDir = path.join(repoRoot, "home/.config/opencode/agents");
 const namePattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const digest = content => createHash("sha256").update(content).digest("hex");
 
 function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -39,6 +42,20 @@ function profiles() {
   return fs.readdirSync(path.join(profileRoot, "profiles"))
     .filter(file => file.endsWith(".json") && namePattern.test(file.slice(0, -5)))
     .map(file => file.slice(0, -5)).sort();
+}
+
+function renderAgents(config) {
+  return fs.readdirSync(templatesDir).filter(file => file.endsWith(".md")).sort().map(file => {
+    const id = file.slice(0, -3);
+    assert(namePattern.test(id) && fs.lstatSync(path.join(templatesDir, file)).isFile(),
+      `Expected a regular agent template with a lowercase, hyphenated name: ${file}`);
+    const template = fs.readFileSync(path.join(templatesDir, file), "utf8");
+    const frontmatter = template.match(/^---\n([\s\S]*?)^---[ \t]*$/m);
+    assert(frontmatter?.index === 0 && !/^(?:model|name)\s*:/m.test(frontmatter[1]),
+      `Agent templates need model-neutral frontmatter and path-derived IDs: ${file}`);
+    const model = config.agents?.[id]?.model ?? config.model;
+    return [file, template.replace(/^---\n/, `---\nmodel: ${JSON.stringify(model)}\n`)];
+  });
 }
 
 function render(name) {
@@ -91,15 +108,78 @@ function render(name) {
     ...allowed.map(resource => ({ action: "provider.use", resource, effect: "allow" })),
   ];
   const content = `${JSON.stringify(config, null, 2)}\n`;
-  const config_sha256 = createHash("sha256").update(content).digest("hex");
-  const state = { version: 1, profile: name, config_sha256, launcher };
-  return [[configFile, content], [stateFile, `${JSON.stringify(state, null, 2)}\n`]];
+  const agents = renderAgents(config);
+  const state = {
+    version: 2, profile: name, config_sha256: digest(content), launcher,
+    agents_sha256: Object.fromEntries(agents.map(([file, text]) => [file, digest(text)])),
+  };
+  return {
+    outputs: [[configFile, content], [stateFile, `${JSON.stringify(state, null, 2)}\n`]],
+    agents,
+  };
 }
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 
 function matches(file, content) {
   return stat(file)?.isFile() && fs.readFileSync(file, "utf8") === content;
+}
+
+function agentsMatch(agents) {
+  return stat(agentsDir)?.isDirectory() &&
+    agents.every(([file, content]) => matches(path.join(agentsDir, file), content));
+}
+
+function retiredAgents(agents) {
+  // Old manifests identify generated files, not unrelated user agents. Invalid
+  // or pre-migration state has no ownership information and is left alone.
+  let previous;
+  try {
+    if (stat(stateFile)?.isFile()) previous = readJson(stateFile);
+  } catch {
+    return [];
+  }
+  if (previous?.version !== 2 || !object(previous.agents_sha256)) return [];
+  const current = new Set(agents.map(([file]) => file));
+  return Object.keys(previous.agents_sha256).filter(file =>
+    namePattern.test(file.slice(0, -3)) && file.endsWith(".md") && !current.has(file));
+}
+
+function removeEntry(file) {
+  if (stat(file)?.isDirectory()) fs.rmSync(file, { recursive: true });
+  else fs.unlinkSync(file);
+}
+
+function copyEntry(source, destination) {
+  if (stat(source).isSymbolicLink()) {
+    fs.symlinkSync(fs.readlinkSync(source), destination);
+    return;
+  }
+  fs.cpSync(source, destination, {
+    dereference: false, verbatimSymlinks: true, preserveTimestamps: true,
+    force: false, errorOnExist: true, recursive: true,
+    // Node 22's native copy path can reject dangling symlinks. Its JavaScript
+    // directory traversal preserves them without resolving their targets.
+    filter: () => true,
+  });
+}
+
+function rebaseLinks(directory, source) {
+  for (const file of fs.readdirSync(directory)) {
+    const target = path.join(directory, file);
+    const entry = stat(target);
+    if (entry.isSymbolicLink()) {
+      const link = fs.readlinkSync(target);
+      if (!path.isAbsolute(link)) {
+        fs.unlinkSync(target);
+        // Keep ".." segments for filesystem resolution: a link before ".."
+        // can make lexical path normalization select a different referent.
+        fs.symlinkSync(`${source}${path.sep}${link}`, target);
+      }
+    } else if (entry.isDirectory()) {
+      rebaseLinks(target, path.join(source, file));
+    }
+  }
 }
 
 function moveFile(source, destination) {
@@ -109,16 +189,16 @@ function moveFile(source, destination) {
   } catch (error) {
     if (error.code !== "EXDEV") throw error;
   }
+  const previous = `${source}.${process.pid}.previous`;
+  assert(!stat(previous), `Refusing to replace temporary original: ${previous}`);
   // Preserve modes, timestamps, and raw symlink targets across volumes.
-  fs.cpSync(source, destination, {
-    dereference: false, verbatimSymlinks: true, preserveTimestamps: true,
-    force: false, errorOnExist: true,
-  });
-  try {
-    fs.unlinkSync(source);
-  } catch (error) {
-    fs.unlinkSync(destination);
-    throw error;
+  copyEntry(source, destination);
+  // Removal is not atomic for directories. First move the original aside on its
+  // own volume. Never delete the completed destination if any later step fails.
+  fs.renameSync(source, previous);
+  try { removeEntry(previous); }
+  catch (error) {
+    console.warn(`Could not fully remove ${previous}: ${error.message}. Complete copy retained at ${destination}`);
   }
 }
 
@@ -131,14 +211,18 @@ function checkDirectory() {
 
 function setup(name) {
   checkDirectory();
-  const outputs = render(name); // Validate all inputs before changing files.
+  const { outputs, agents } = render(name); // Validate all inputs before changing files.
+  const retired = retiredAgents(agents);
   const legacyFile = path.join(configDir, "opencode.json");
   const files = [...outputs, [legacyFile]].map(([file, content]) => ({ file, content }));
+  const agentEntry = { file: agentsDir, directory: true };
+  files.push(agentEntry);
   fs.mkdirSync(configDir, { recursive: true });
   const lock = path.join(configDir, ".oc2-setup.lock");
   fs.mkdirSync(lock); // Fail rather than overlap two setup transactions.
   try {
-    if (outputs.every(([file, content]) => matches(file, content)) && !stat(legacyFile)) {
+    if (outputs.every(([file, content]) => matches(file, content)) &&
+      agentsMatch(agents) && !stat(legacyFile)) {
       console.log(`Profile ${name} is already configured.`);
       return;
     }
@@ -147,12 +231,37 @@ function setup(name) {
       fs.writeFileSync(temp, entry.content, { mode: 0o600, flag: "wx" });
       entry.temp = temp;
     }
+    const temp = `${agentsDir}.${process.pid}.tmp`;
+    fs.mkdirSync(temp, { mode: 0o700 });
+    agentEntry.temp = temp;
+    // Copy into a private staging directory. Never write through the old agents
+    // directory link or any per-agent link. Keep unrelated local agents intact.
+    if (fs.existsSync(agentsDir)) {
+      assert(fs.statSync(agentsDir).isDirectory(), `Expected an agents directory: ${agentsDir}`);
+      const linked = stat(agentsDir).isSymbolicLink();
+      const source = linked ? fs.realpathSync(agentsDir) : agentsDir;
+      for (const file of fs.readdirSync(source)) {
+        copyEntry(path.join(source, file), path.join(temp, file));
+      }
+      // Rebase only when migrating a directory link. In-place links stay raw,
+      // and dangling links are preserved without trying to resolve their target.
+      if (linked) rebaseLinks(temp, source);
+    }
+    for (const file of [...agents.map(([file]) => file), ...retired]) {
+      const target = path.join(temp, file);
+      assert(!stat(target)?.isDirectory(), `Refusing to replace agent directory: ${file}`);
+      if (stat(target)) fs.unlinkSync(target);
+    }
+    for (const [file, content] of agents) {
+      fs.writeFileSync(path.join(temp, file), content, { mode: 0o600, flag: "wx" });
+    }
     const root = path.join(repoRoot, ".link-backups");
     fs.mkdirSync(root, { recursive: true });
     const backupDir = fs.mkdtempSync(path.join(root, "opencode-profile-"));
     for (const entry of files) {
       if (!stat(entry.file)) continue;
-      assert(!stat(entry.file).isDirectory(), `Refusing to replace directory: ${entry.file}`);
+      assert(entry.directory || !stat(entry.file).isDirectory(),
+        `Refusing to replace directory: ${entry.file}`);
       const backup = path.join(backupDir, path.basename(entry.file));
       moveFile(entry.file, backup);
       entry.backup = backup;
@@ -166,12 +275,12 @@ function setup(name) {
     console.log("No sign-in, download, or service restart was performed.");
   } catch (error) {
     for (const entry of files.toReversed()) {
-      if (entry.installed) fs.unlinkSync(entry.file);
+      if (entry.installed) removeEntry(entry.file);
       if (entry.backup) moveFile(entry.backup, entry.file);
     }
     throw error;
   } finally {
-    for (const { temp } of files) if (temp && stat(temp)) fs.unlinkSync(temp);
+    for (const { temp } of files) if (temp && stat(temp)) removeEntry(temp);
     fs.rmdirSync(lock);
   }
 }
@@ -180,7 +289,8 @@ function savedProfile() {
   checkDirectory();
   assert(stat(stateFile)?.isFile(), "No saved profile. Run oc2 --setup <profile> first.");
   const saved = readJson(stateFile);
-  assert(render(saved.profile ?? "").every(([file, content]) => matches(file, content)) &&
+  const { outputs, agents } = render(saved.profile ?? "");
+  assert(outputs.every(([file, content]) => matches(file, content)) && agentsMatch(agents) &&
     !stat(path.join(configDir, "opencode.json")),
     `Profile settings changed. Run oc2 --setup ${saved.profile} again.`);
   return saved;

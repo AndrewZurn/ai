@@ -5,7 +5,6 @@ description: >-
   real defects. Never edits files.
 mode: all
 steps: 40
-model: openai/gpt-6.1-sol#xhigh
 permissions:
   # Last matching rule wins: broad denies first, narrow git allows after.
   - action: edit

@@ -122,7 +122,10 @@ existing scripts and keep changes minimal.
 - OpenCode 2 uses `home/.config/opencode/`; do not restore the isolated V2 tree.
 - OpenCode's `opencode.jsonc` and `oc2-profile.json` are generated local files,
   not managed symlinks. Never add them to `scripts/links.txt` or commit them.
-- Keep shared agent files model-neutral; assign models in machine profiles.
+- `home/.config/opencode/agents/*.md` are model-neutral templates. Profile setup
+  renders local `~/.config/opencode/agents/*.md` with model frontmatter; do not
+  symlink the agents directory or add it to `scripts/links.txt`.
+- Assign models in machine profiles, not shared agent templates.
 - Keep explicit provider allowlists in each profile. Work permits only OpenAI
   and Copilot; profile policy rules must not weaken that boundary.
 - New profiles are discovered from `config/opencode/profiles/*.json`; do not

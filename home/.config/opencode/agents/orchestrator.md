@@ -1,7 +1,6 @@
 ---
 description: Coordinates a builder, mandatory reviewers, and description-selected specialists
 mode: all
-model: openai/gpt-6.1-sol#high
 permissions:
   - action: edit
     resource: "*"

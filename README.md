@@ -36,9 +36,11 @@ left untouched.
 
 ### OpenCode 2
 
-Use one saved profile per machine. Shared instructions, agent prompts and
-permissions, commands, skills, plugins, and `cli.json` stay under
-`home/.config/opencode/`. Model choices belong in profiles, not shared agent files.
+Use one saved profile per machine. Shared instructions, agent templates, commands,
+skills, plugins, and `cli.json` stay under `home/.config/opencode/`. Model choices
+belong in profiles. Setup generates local agent Markdown files with those models
+in frontmatter; shared templates contain only prompts, permissions, and other
+model-neutral options.
 
 #### Set up a machine
 
@@ -75,23 +77,34 @@ before setup or launch. This includes overrides inherited from the removed
 `opencode-v2` and `opencode2-v2` wrappers. Do not create another isolated config tree.
 
 Setup combines `config/opencode/common.json` with the selected
-`config/opencode/profiles/<name>.json`. It writes two local regular files:
+`config/opencode/profiles/<name>.json`. It writes:
 
 - `~/.config/opencode/opencode.jsonc`: the generated OpenCode config.
 - `~/.config/opencode/oc2-profile.json`: the selected profile and launcher settings.
+- `~/.config/opencode/agents/*.md`: local regular files rendered from the shared
+  templates, with the selected profile's model in each file. An agent without
+  its own profile assignment uses the profile's root model.
 
-These files must not be linked into the repository or committed. Setup backs up
-existing files and symlinks under `.link-backups/opencode-profile-*`, including
-a conflicting legacy `opencode.json`. It never writes through an old config
-symlink. Failed replacements restore the previous files. Repeating unchanged
-setup does not rewrite files or create another backup.
+These generated paths must not be linked into the repository or committed.
+The link script no longer manages the `agents` directory. Setup migrates an old
+directory symlink without writing through it, and backs up existing configuration,
+the entire old agents directory or symlink, and a conflicting legacy
+`opencode.json` under `.link-backups/opencode-profile-*`. Unrelated local agents
+are preserved; previously generated agents whose templates were removed remain
+only in the backup. Failed replacements restore the previous files and directory.
+Repeating unchanged setup does not rewrite files or create another backup.
+Directory-link migration rebases relative custom-agent symlinks to their original
+locations. Across filesystems, setup keeps a complete copy before moving the
+original aside locally; a cleanup failure reports the leftover path and retains
+the complete copy instead of deleting it.
 
 Normal launches check that the saved config still matches its source profile.
 After changing or pulling profile settings, run `oc2 --setup <name>` again.
-Edit the source files, not the generated config. A missing profile, invalid input,
-or stale generated config stops the launcher rather than selecting another profile.
+Edit the source profiles and agent templates, not generated files. A missing
+profile, invalid input, or stale generated config or agent stops the launcher
+rather than selecting another profile.
 The general link/check scripts manage shared symlinks only; use
-`oc2 --profile-status` to check the generated config.
+`oc2 --profile-status` to check the generated config and agent files.
 
 After setup, use `/connect` to sign in to the required providers and `/models` to
 check the available model IDs. Credentials stay in the local OpenCode credential
@@ -208,7 +221,9 @@ cannot be weakened by rules in `config`. Omitted optional settings inherit from
 the common file; keep machine-specific settings out of that file.
 
 For future agents: keep prompts and permissions shared, keep model assignments
-in profiles, and never restore the generated-config symlink in `scripts/links.txt`.
+in profiles, and never restore generated-config or agents-directory symlinks in
+`scripts/links.txt`. Agent templates currently use flat, lowercase/hyphenated
+filenames and path-derived IDs; do not add `model` or `name` frontmatter fields.
 When adding profile features, update this section and the profile tests.
 
 #### Mandatory review swarm

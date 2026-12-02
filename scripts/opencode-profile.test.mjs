@@ -27,6 +27,8 @@ function fixture(t) {
     "home/.config/opencode/plugins/swarm/lib/workflow.js",
     "home/.config/opencode/plugins/swarm/workflow.json",
   ]) fs.copyFileSync(path.join(repoRoot, file), path.join(repo, file));
+  fs.cpSync(path.join(repoRoot, "home/.config/opencode/agents"),
+    path.join(repo, "home/.config/opencode/agents"), { recursive: true });
   fs.mkdirSync(configDir, { recursive: true });
   const bin = path.join(home, ".local/bin");
   fs.mkdirSync(bin, { recursive: true });
@@ -55,6 +57,10 @@ function success(result) {
   assert.equal(result.status, 0, result.stderr || result.stdout);
 }
 
+function agentModel(text) {
+  return JSON.parse(text.match(/^model: (.+)$/m)[1]);
+}
+
 function crossDeviceRenames(f, failInstall = false) {
   const preload = path.join(f.root, "cross-device.mjs");
   fs.writeFileSync(preload, `
@@ -64,7 +70,7 @@ function crossDeviceRenames(f, failInstall = false) {
       if (${failInstall} && source.endsWith(".tmp") && destination.endsWith("oc2-profile.json")) {
         throw Object.assign(new Error("simulated install failure"), { code: "EACCES" });
       }
-      if (source.includes(".link-backups") || destination.includes(".link-backups")) {
+      if (source.includes(".link-backups") !== destination.includes(".link-backups")) {
         throw Object.assign(new Error("simulated cross-device rename"), { code: "EXDEV" });
       }
       return rename(source, destination);
@@ -140,6 +146,333 @@ test("personal defaults use Go with local providers, without work settings", t =
   assert.deepEqual(JSON.parse(result.stdout), {
     args: ["path with spaces", "--flag", "*.ts"], ca: null,
   });
+});
+
+test("work retains the exact OpenAI swarm models previously pinned in Markdown", t => {
+  const f = fixture(t);
+  const expected = {
+    orchestrator: "openai/gpt-6.1-sol#high",
+    builder: "openai/gpt-6-luna#max",
+    "test-engineer": "openai/gpt-6-luna#max",
+    "ui-design-reviewer": "openai/gpt-6.1-sol#medium",
+    "specification-reviewer": "openai/gpt-6.1-sol#medium",
+    "adversarial-reviewer": "openai/gpt-6.1-sol#xhigh",
+  };
+  const profile = JSON.parse(fs.readFileSync(f.profileFile("work"), "utf8"));
+  success(f.run(["--setup", "work"]));
+  for (const [id, model] of Object.entries(expected)) {
+    assert.equal(profile.config.agents[id].model, model, `${id}: work profile`);
+    const text = fs.readFileSync(path.join(f.configDir, "agents", `${id}.md`), "utf8");
+    assert.equal(agentModel(text), model, `${id}: generated Markdown`);
+    assert.equal(f.config().agents[id].model, model, `${id}: generated JSON`);
+  }
+});
+
+test("link setup never relinks generated agent files", t => {
+  const f = fixture(t);
+  const links = fs.readFileSync(path.join(repoRoot, "scripts/links.txt"), "utf8")
+    .split("\n").map(line => line.split("#")[0].trim());
+  assert(!links.some(line => line === ".config/opencode/agents" ||
+    line.startsWith(".config/opencode/agents/")));
+  success(f.run(["--setup", "personal"]));
+  for (const file of ["link-home.sh", "check-links.sh", "links.txt", "retired-links.txt"]) {
+    fs.copyFileSync(path.join(repoRoot, "scripts", file), path.join(f.repo, "scripts", file));
+  }
+  const before = fs.readFileSync(path.join(f.configDir, "agents/test-engineer.md"), "utf8");
+  const result = spawnSync("bash", [path.join(f.repo, "scripts/link-home.sh")], {
+    env: { ...process.env, HOME: f.home }, encoding: "utf8",
+  });
+  success(result);
+  assert(fs.lstatSync(path.join(f.configDir, "agents")).isDirectory());
+  assert.equal(fs.readFileSync(path.join(f.configDir, "agents/test-engineer.md"), "utf8"), before);
+  success(f.run(["--profile-status"]));
+});
+
+test("switching profiles generates regular agent files and preserves every template byte", t => {
+  const f = fixture(t);
+  const templates = path.join(f.repo, "home/.config/opencode/agents");
+  const files = fs.readdirSync(templates);
+  const original = files.map(file => fs.readFileSync(path.join(templates, file), "utf8"));
+  fs.symlinkSync(templates, path.join(f.configDir, "agents"));
+  for (const profile of ["work", "personal", "work"]) {
+    success(f.run(["--setup", profile]));
+    assert(fs.lstatSync(path.join(f.configDir, "agents")).isDirectory());
+    const config = f.config();
+    for (const [index, file] of files.entries()) {
+      const target = path.join(f.configDir, "agents", file);
+      assert(fs.lstatSync(target).isFile());
+      assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+      const text = fs.readFileSync(target, "utf8");
+      const model = config.agents[file.slice(0, -3)]?.model ?? config.model;
+      assert.equal(agentModel(text), model);
+      assert.equal(text.replace(/^model: .+\n/m, ""), original[index]);
+      assert.equal(fs.readFileSync(path.join(templates, file), "utf8"), original[index]);
+    }
+    success(f.run(["--profile-status"]));
+  }
+  const backups = path.join(f.repo, ".link-backups");
+  const oldLink = fs.readdirSync(backups).map(dir => path.join(backups, dir, "agents"))
+    .find(file => fs.lstatSync(file).isSymbolicLink());
+  assert.equal(fs.readlinkSync(oldLink), templates);
+  const before = fs.statSync(path.join(f.configDir, "agents/test-engineer.md")).mtimeMs;
+  const backupCount = fs.readdirSync(backups).length;
+  success(f.run(["--setup", "work"]));
+  assert.equal(fs.statSync(path.join(f.configDir, "agents/test-engineer.md")).mtimeMs, before);
+  assert.equal(fs.readdirSync(backups).length, backupCount);
+});
+
+test("setup preserves unrelated local agents and backs up replaced files and per-agent symlinks", t => {
+  const f = fixture(t);
+  const agents = path.join(f.configDir, "agents");
+  fs.mkdirSync(agents);
+  fs.writeFileSync(path.join(agents, "custom.md"), "custom agent\n");
+  fs.symlinkSync("custom.md", path.join(agents, "relative.md"));
+  fs.mkdirSync(path.join(agents, "team"));
+  fs.writeFileSync(path.join(agents, "team/custom.md"), "nested custom agent\n");
+  const external = path.join(f.root, "external.md");
+  fs.writeFileSync(external, "external agent\n");
+  fs.symlinkSync(external, path.join(agents, "test-engineer.md"));
+  fs.symlinkSync(external, path.join(agents, "external.md"));
+  fs.writeFileSync(path.join(agents, "builder.md"), "original builder\n");
+  success(f.run(["--setup", "personal"]));
+  assert.equal(fs.readFileSync(external, "utf8"), "external agent\n");
+  assert.equal(fs.readFileSync(path.join(agents, "custom.md"), "utf8"), "custom agent\n");
+  assert.equal(fs.readFileSync(path.join(agents, "team/custom.md"), "utf8"), "nested custom agent\n");
+  assert.equal(fs.readlinkSync(path.join(agents, "external.md")), external);
+  assert.equal(fs.readlinkSync(path.join(agents, "relative.md")), "custom.md");
+  assert.equal(fs.readFileSync(path.join(agents, "relative.md"), "utf8"), "custom agent\n");
+  assert(fs.lstatSync(path.join(agents, "test-engineer.md")).isFile());
+  const backups = path.join(f.repo, ".link-backups");
+  const backup = path.join(backups, fs.readdirSync(backups)[0], "agents");
+  assert.equal(fs.readlinkSync(path.join(backup, "test-engineer.md")), external);
+  assert.equal(fs.readFileSync(path.join(backup, "builder.md"), "utf8"), "original builder\n");
+});
+
+test("directory-link migration keeps relative custom links pointing to their original referents", t => {
+  const f = fixture(t);
+  const external = path.join(f.root, "external");
+  const source = path.join(external, "agents");
+  fs.mkdirSync(path.join(source, "team"), { recursive: true });
+  fs.writeFileSync(path.join(external, "shared.md"), "external shared agent\n");
+  // A lexical copy of ../shared.md would incorrectly select this local file.
+  fs.writeFileSync(path.join(f.configDir, "shared.md"), "wrong local agent\n");
+  fs.symlinkSync("../shared.md", path.join(source, "custom.md"));
+  fs.symlinkSync("../../shared.md", path.join(source, "team/custom.md"));
+  fs.symlinkSync("../missing.md", path.join(source, "missing.md"));
+  fs.symlinkSync("../../missing.md", path.join(source, "team/missing.md"));
+  fs.mkdirSync(path.join(external, "elsewhere/deep"), { recursive: true });
+  fs.writeFileSync(path.join(external, "elsewhere/shared.md"), "external shared agent\n");
+  fs.symlinkSync("../elsewhere/deep", path.join(source, "pivot"));
+  fs.symlinkSync("pivot/../shared.md", path.join(source, "symlink-parent.md"));
+  fs.mkdirSync(path.join(external, "custom-team"));
+  fs.writeFileSync(path.join(external, "custom-team/custom.md"), "external team agent\n");
+  fs.symlinkSync("../custom-team", path.join(source, "custom-team"));
+  fs.symlinkSync(source, path.join(f.configDir, "agents"));
+  success(f.run(["--setup", "personal"]));
+  for (const file of ["custom.md", "team/custom.md", "symlink-parent.md"]) {
+    const actual = fs.statSync(path.join(f.configDir, "agents", file));
+    const expected = fs.statSync(path.join(source, file));
+    assert.equal(actual.ino, expected.ino);
+    assert.equal(actual.dev, expected.dev);
+    assert.equal(fs.readFileSync(path.join(f.configDir, "agents", file), "utf8"), "external shared agent\n");
+  }
+  assert.equal(fs.readFileSync(path.join(f.configDir, "agents/custom-team/custom.md"), "utf8"),
+    "external team agent\n");
+  assert.equal(fs.readlinkSync(path.join(f.configDir, "agents/missing.md")), `${source}/../missing.md`);
+  assert.equal(fs.readlinkSync(path.join(f.configDir, "agents/team/missing.md")), `${source}/team/../../missing.md`);
+  assert.equal(fs.readlinkSync(path.join(source, "custom.md")), "../shared.md");
+  success(f.run(["--profile-status"]));
+});
+
+test("cross-device setup preserves dangling directory and per-agent links in backups", t => {
+  const f = fixture(t);
+  const agents = path.join(f.configDir, "agents");
+  const missing = path.join(f.root, "missing-agents");
+  fs.symlinkSync(missing, agents);
+  success(f.run(["--setup", "work"], crossDeviceRenames(f)));
+  const backups = path.join(f.repo, ".link-backups");
+  const oldLink = fs.readdirSync(backups).map(dir => path.join(backups, dir, "agents"))
+    .find(file => fs.lstatSync(file).isSymbolicLink());
+  assert.equal(fs.readlinkSync(oldLink), missing);
+  fs.mkdirSync(path.join(agents, "team"));
+  fs.symlinkSync("../../missing.md", path.join(agents, "team/custom.md"));
+  success(f.run(["--setup", "personal"], crossDeviceRenames(f)));
+  assert.equal(fs.readlinkSync(path.join(agents, "team/custom.md")), "../../missing.md");
+  const backup = fs.readdirSync(backups).map(dir => path.join(backups, dir, "agents"))
+    .find(file => fs.lstatSync(file).isDirectory());
+  assert.equal(fs.readlinkSync(path.join(backup, "team/custom.md")), "../../missing.md");
+  success(f.run(["--profile-status"]));
+});
+
+test("partial cross-device cleanup cannot delete the completed agents backup", t => {
+  const f = fixture(t);
+  success(f.run(["--setup", "work"]));
+  const agents = path.join(f.configDir, "agents");
+  fs.writeFileSync(path.join(agents, "custom.md"), "recover this original\n");
+  const before = fs.readdirSync(agents).map(file =>
+    [file, fs.readFileSync(path.join(agents, file), "utf8")]);
+  const preload = path.join(f.root, "partial-cleanup.mjs");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    import path from "node:path";
+    const rename = fs.renameSync;
+    fs.renameSync = (source, destination) => {
+      if (source.includes(".link-backups") !== destination.includes(".link-backups")) {
+        throw Object.assign(new Error("cross-device"), { code: "EXDEV" });
+      }
+      return rename(source, destination);
+    };
+    const remove = fs.rmSync;
+    fs.rmSync = (file, options) => {
+      if (file === ${JSON.stringify(agents)} + "." + process.pid + ".previous") {
+        fs.unlinkSync(path.join(file, "custom.md"));
+        throw Object.assign(new Error("simulated partial cleanup"), { code: "EACCES" });
+      }
+      return remove(file, options);
+    };
+  `);
+  const result = f.run(["--setup", "personal"], { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
+  success(result);
+  assert.match(result.stderr, /simulated partial cleanup.*Complete copy retained/);
+  assert.equal(fs.readFileSync(path.join(agents, "custom.md"), "utf8"), "recover this original\n");
+  const backups = path.join(f.repo, ".link-backups");
+  const backup = fs.readdirSync(backups).map(dir => path.join(backups, dir, "agents"))
+    .find(dir => fs.existsSync(path.join(dir, "custom.md")));
+  for (const [file, text] of before) {
+    assert.equal(fs.readFileSync(path.join(backup, file), "utf8"), text);
+  }
+  assert.equal(agentModel(fs.readFileSync(path.join(agents, "test-engineer.md"), "utf8")), "opencode-go/glm-5.3");
+  success(f.run(["--profile-status"]));
+});
+
+test("a failed same-volume displacement retains originals and the completed cross-device copy", t => {
+  const f = fixture(t);
+  success(f.run(["--setup", "work"]));
+  const agents = path.join(f.configDir, "agents");
+  fs.writeFileSync(path.join(agents, "custom.md"), "keep original\n");
+  const preload = path.join(f.root, "failed-displacement.mjs");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    const rename = fs.renameSync;
+    fs.renameSync = (source, destination) => {
+      if (source === ${JSON.stringify(agents)} && destination.endsWith(".previous")) {
+        throw Object.assign(new Error("simulated displacement failure"), { code: "EACCES" });
+      }
+      if (source.includes(".link-backups") !== destination.includes(".link-backups")) {
+        throw Object.assign(new Error("cross-device"), { code: "EXDEV" });
+      }
+      return rename(source, destination);
+    };
+  `);
+  const result = f.run(["--setup", "personal"], { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /simulated displacement failure/);
+  assert.equal(fs.readFileSync(path.join(agents, "custom.md"), "utf8"), "keep original\n");
+  const backups = path.join(f.repo, ".link-backups");
+  const backup = fs.readdirSync(backups).map(dir => path.join(backups, dir, "agents/custom.md"))
+    .find(file => fs.existsSync(file));
+  assert.equal(fs.readFileSync(backup, "utf8"), "keep original\n");
+  success(f.run(["--profile-status"]));
+  assert.equal(fs.readdirSync(f.configDir).some(file => file.endsWith(".tmp")), false);
+  assert.equal(fs.existsSync(path.join(f.configDir, ".oc2-setup.lock")), false);
+});
+
+test("launch detects changed templates, edited or missing agents, and relinked agent directories", t => {
+  const f = fixture(t);
+  success(f.run(["--setup", "work"]));
+  const target = path.join(f.configDir, "agents/test-engineer.md");
+  fs.appendFileSync(target, "\nlocal edit\n");
+  assert.match(f.run([]).stderr, /settings changed/);
+  success(f.run(["--setup", "work"]));
+  fs.unlinkSync(target);
+  assert.match(f.run(["--profile-status"]).stderr, /settings changed/);
+  success(f.run(["--setup", "work"]));
+  const templates = path.join(f.repo, "home/.config/opencode/agents");
+  fs.appendFileSync(path.join(templates, "test-engineer.md"), "\nshared prompt change\n");
+  assert.match(f.run([]).stderr, /settings changed/);
+  success(f.run(["--setup", "work"]));
+  fs.renameSync(path.join(f.configDir, "agents"), path.join(f.configDir, "old-agents"));
+  fs.symlinkSync(path.join(f.configDir, "old-agents"), path.join(f.configDir, "agents"));
+  assert.match(f.run([]).stderr, /settings changed/);
+  success(f.run(["--setup", "personal"]));
+  assert.equal(agentModel(fs.readFileSync(target, "utf8")), "opencode-go/glm-5.3");
+});
+
+test("removed templates retire old generated agents into the backup, not unrelated agents", t => {
+  const f = fixture(t);
+  success(f.run(["--setup", "work"]));
+  const agents = path.join(f.configDir, "agents");
+  const original = fs.readFileSync(path.join(agents, "researcher.md"), "utf8");
+  fs.writeFileSync(path.join(agents, "custom.md"), "keep local agent\n");
+  fs.unlinkSync(path.join(f.repo, "home/.config/opencode/agents/researcher.md"));
+  assert.match(f.run(["--profile-status"]).stderr, /settings changed/);
+  success(f.run(["--setup", "personal"]));
+  assert.equal(fs.existsSync(path.join(agents, "researcher.md")), false);
+  assert.equal(fs.readFileSync(path.join(agents, "custom.md"), "utf8"), "keep local agent\n");
+  const backups = path.join(f.repo, ".link-backups");
+  const backup = fs.readdirSync(backups).map(dir => path.join(backups, dir, "agents/researcher.md"))
+    .find(file => fs.existsSync(file));
+  assert.equal(fs.readFileSync(backup, "utf8"), original);
+  success(f.run(["--profile-status"]));
+});
+
+test("unsafe agent templates fail before changing the saved profile", t => {
+  const f = fixture(t);
+  success(f.run(["--setup", "work"]));
+  const target = path.join(f.repo, "home/.config/opencode/agents/test-engineer.md");
+  const original = fs.readFileSync(target, "utf8");
+  const config = fs.readFileSync(path.join(f.configDir, "opencode.jsonc"), "utf8");
+  for (const content of [
+    original.replace("---\n", "---\nmodel: openai/stale\n"),
+    original.replace("---\n", "---\nname: wrong-id\n"),
+    "missing frontmatter\n",
+  ]) {
+    fs.writeFileSync(target, content);
+    assert.match(f.run(["--setup", "personal"]).stderr, /model-neutral frontmatter/);
+    assert.equal(fs.readFileSync(path.join(f.configDir, "opencode.jsonc"), "utf8"), config);
+  }
+});
+
+test("failure installing the agents directory rolls back the whole profile, including across filesystems", t => {
+  for (const linked of [false, true]) {
+    const f = fixture(t);
+    const agents = path.join(f.configDir, "agents");
+    const templates = path.join(f.repo, "home/.config/opencode/agents");
+    if (linked) fs.symlinkSync(templates, agents);
+    else success(f.run(["--setup", "work"]));
+    const before = fs.readFileSync(path.join(agents, "test-engineer.md"), "utf8");
+    const config = fs.existsSync(path.join(f.configDir, "opencode.jsonc"))
+      ? fs.readFileSync(path.join(f.configDir, "opencode.jsonc"), "utf8") : null;
+    const preload = path.join(f.root, "fail-agents.mjs");
+    fs.writeFileSync(preload, `
+      import fs from "node:fs";
+      const rename = fs.renameSync;
+      fs.renameSync = (source, destination) => {
+        if (source.endsWith(".tmp") && destination.endsWith("/agents")) {
+          throw new Error("simulated agent install failure");
+        }
+        if (source.includes(".link-backups") !== destination.includes(".link-backups")) {
+          throw Object.assign(new Error("cross-device"), { code: "EXDEV" });
+        }
+        return rename(source, destination);
+      };
+    `);
+    const result = f.run(["--setup", "personal"], {
+      NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /simulated agent install failure/);
+    assert.equal(fs.readFileSync(path.join(agents, "test-engineer.md"), "utf8"), before);
+    assert.equal(fs.lstatSync(agents).isSymbolicLink(), linked);
+    if (linked) assert.equal(fs.readlinkSync(agents), templates);
+    assert.equal(fs.existsSync(path.join(f.configDir, "opencode.jsonc")), config !== null);
+    if (config !== null) {
+      assert.equal(fs.readFileSync(path.join(f.configDir, "opencode.jsonc"), "utf8"), config);
+      success(f.run(["--profile-status"]));
+    }
+    assert.equal(fs.readdirSync(f.configDir).some(file => file.endsWith(".tmp")), false);
+    assert.equal(fs.existsSync(path.join(f.configDir, ".oc2-setup.lock")), false);
+  }
 });
 
 for (const profile of ["personal", "work"]) {
