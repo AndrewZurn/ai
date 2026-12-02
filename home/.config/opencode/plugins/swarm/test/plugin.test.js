@@ -9,6 +9,7 @@ import { reviewers, reviewRounds, roundReviewers, uiReviewer } from "../lib/prot
 import { packet, statusView } from "../lib/views.js";
 import { orchestratorInstructions } from "../lib/instructions.js";
 import { SwarmController } from "../lib/controller.js";
+import { ControllerRuntime } from "../lib/runtime.js";
 
 test("plugin package, entrypoint, and directory use the swarm identity", async () => {
   const manifest = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8"));
@@ -192,6 +193,19 @@ for (const uiChanges of ["none", "web"]) {
 }
 
 async function scriptedRun(t, uiChanges) {
+  const common = JSON.parse(await fs.readFile(
+    new URL("../../../../../../config/opencode/common.json", import.meta.url), "utf8"));
+  const configured = uiChanges === "web";
+  const options = configured
+    ? common.plugins.find(entry => entry.package === "./plugins/swarm").options : {};
+  const turnTimeout = configured ? 60 * 60_000 : 30 * 60_000;
+  const operationTimeout = configured ? 300_000 : 60_000;
+  const operationTimeouts = [];
+  const wait = ControllerRuntime.prototype.wait;
+  t.mock.method(ControllerRuntime.prototype, "wait", function (...args) {
+    operationTimeouts.push(this.timeout);
+    return wait.apply(this, args);
+  });
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-plugin-test-")));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   execFileSync("git", ["init", "-q"], { cwd: directory });
@@ -221,7 +235,7 @@ async function scriptedRun(t, uiChanges) {
   const hook = domain => async (name, callback) => { hooks.set(`${domain}:${name}`, callback); };
   let subscriber;
   const ctx = {
-    location: { directory }, options: {},
+    location: { directory }, options,
     storage: {
       get: async key => structuredClone(state.get(key)),
       set: async (key, value) => { state.set(key, structuredClone(value)); },
@@ -399,6 +413,14 @@ async function scriptedRun(t, uiChanges) {
     return nextCleanup;
   };
   const run = active();
+  assert(operationTimeouts.length > 0);
+  assert(operationTimeouts.every(timeout => timeout === operationTimeout),
+    "plugin options reach the bounded controller operations in milliseconds");
+  const assertDeadline = job => {
+    assert(job.deadline >= job.created + turnTimeout);
+    assert(job.deadline <= Date.now() + turnTimeout);
+  };
+  assertDeadline(run.jobs.at(-1));
   assert.equal(run.requirements, "Implement the task", "policy must not alter task requirements");
   assert.equal(run.phase, "PLAN_REVIEW", "builder must wait for plan review");
   assert.equal(synthetics.length, 1);
@@ -431,6 +453,7 @@ async function scriptedRun(t, uiChanges) {
     summary: "The provided plan defines the implementation and regression checks.",
     questions: [], answers: [],
   }, "ses_root");
+  assertDeadline(active().jobs.findLast(job => job.role === "builder"));
   assert.equal(await fs.readFile(path.join(directory, "PLAN.md"), "utf8"),
     "Implement the task and add guard regression tests.\n", "plan review leaves the supplied file unchanged");
   const builder = run.sessions.builder;

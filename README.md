@@ -279,6 +279,31 @@ new `/swarm --plan <path>` for follow-up work. Candidate file changes can still
 invalidate approval.
 The default agent remains Plan and ordinary Build behavior is unchanged.
 
+Shared swarm limits are set in `config/opencode/common.json`, in the
+`plugins` entry for `./plugins/swarm`:
+
+```json
+{
+  "package": "./plugins/swarm",
+  "options": {
+    "timeoutMinutes": 60,
+    "operationTimeoutSeconds": 300
+  }
+}
+```
+
+Both profiles use **60 minutes per dispatched agent turn** (elapsed time, not
+inactivity) and **300 seconds per controller operation**, including permission
+approval waits. The local plugin path resolves beside the generated
+`~/.config/opencode/opencode.jsonc`. Edit the shared source, then run
+`oc2 --setup <saved-profile>`; use `/reload` if needed. Existing saved turn
+deadlines do not change. After a deadline block, `/swarm-resume` creates a new
+turn with the configured limit; it does not extend the old turn.
+A profile can replace `config.plugins`, but arrays replace the entire shared
+array, so include the swarm entry and both options to retain these limits.
+The plugin's fallback limits without options remain 30 minutes and 60 seconds;
+`maxRounds` still defaults to five.
+
 For operator recovery without an agent, use the terminal utility:
 
 ```sh

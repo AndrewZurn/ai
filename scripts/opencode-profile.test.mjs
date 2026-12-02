@@ -148,6 +148,33 @@ test("personal defaults use Go with local providers, without work settings", t =
   });
 });
 
+for (const profile of ["work", "personal"]) {
+  test(`${profile} inherits shared swarm deadlines`, t => {
+    const f = fixture(t);
+    success(f.run(["--setup", profile]));
+    assert.deepEqual(f.config().plugins, [{
+      package: "./plugins/swarm",
+      options: { timeoutMinutes: 60, operationTimeoutSeconds: 300 },
+    }]);
+    assert.equal(path.resolve(f.configDir, f.config().plugins[0].package),
+      path.join(f.configDir, "plugins/swarm"),
+      "the local plugin path resolves beside the generated config, not the source profile");
+    success(f.run(["--profile-status"]));
+  });
+}
+
+test("profile plugin overrides replace the shared plugin array", t => {
+  const f = fixture(t);
+  const plugins = [{
+    package: "./plugins/swarm",
+    options: { timeoutMinutes: 90, operationTimeoutSeconds: 180 },
+  }];
+  f.edit(f.profileFile("work"), profile => { profile.config.plugins = plugins; });
+  success(f.run(["--setup", "work"]));
+  assert.deepEqual(f.config().plugins, plugins);
+  success(f.run(["--profile-status"]));
+});
+
 test("work retains the exact OpenAI swarm models previously pinned in Markdown", t => {
   const f = fixture(t);
   const expected = {

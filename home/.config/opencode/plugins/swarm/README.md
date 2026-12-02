@@ -615,9 +615,35 @@ filter; unrelated records abort the stop before native mutations.
 No service restart, dependency installation, database edits, or session deletion
 is performed. `OPENCODE_SWARMS_BIN` overrides the default `opencode2` executable.
 
-Defaults are **five candidate rounds** and **30 minutes per dispatched turn**.
-Plugin options `maxRounds` (positive integer) and `timeoutMinutes` (positive
-number) override these limits for new runs/dispatches. A limit, unavailable
+Without plugin options, defaults are **five candidate rounds**,
+**30 minutes per dispatched turn**, and **60 seconds per controller operation**.
+This repository's `config/opencode/common.json` configures both machine profiles
+with **60 minutes per dispatched turn** and **300 seconds per controller
+operation**:
+
+```json
+{
+  "package": "./plugins/swarm",
+  "options": {
+    "timeoutMinutes": 60,
+    "operationTimeoutSeconds": 300
+  }
+}
+```
+
+This entry belongs in the shared config's `plugins` array. Its path resolves
+beside the generated `~/.config/opencode/opencode.jsonc`. Edit the source, then
+run `oc2 --setup <saved-profile>`; use `/reload` if needed. A profile's
+`config.plugins` replaces the whole shared array, so retain the swarm entry
+and both options when overriding it.
+
+Turn limits measure elapsed time, not inactivity, and include waiting time.
+Saved job deadlines do not change on reload. After a deadline block,
+`/swarm-resume` creates a new turn with the configured limit rather than
+extending the old turn.
+Plugin options `maxRounds` (positive integer), `timeoutMinutes` (positive
+number), and `operationTimeoutSeconds` (positive number) override the fallback
+limits for new runs/dispatches and controller operations. A limit, unavailable
 agent, provider/permission failure, malformed or absent report, interruption,
 or unverifiable candidate never counts as approval. Provider spend is not
 metered by this plugin; the round/deadline limits bound workflow turns, not cost.
