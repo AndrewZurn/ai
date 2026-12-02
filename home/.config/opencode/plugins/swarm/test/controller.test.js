@@ -1015,6 +1015,79 @@ test("approved legacy candidates without manifests still fail closed on fingerpr
   assert.equal((await f.tool("status", {})).phase, "BLOCKED");
 });
 
+test("candidate exclusions are pinned across recovery, resume, invalid edits and legacy runs", async t => {
+  const options = { candidateIgnore: ["**/test-results/**"] };
+  const calls = [];
+  options.snapshot = async (_directory, _artifacts, settings) => {
+    calls.push(structuredClone(settings.candidateIgnore));
+    return { digest: "stable", files: [], manifest: { head: "h", index: "i", files: [] } };
+  };
+  const f = fixture(options);
+  t.after(() => f.gate.close());
+  await reviewReady(f);
+  assert.deepEqual(f.state().candidateIgnore, ["**/test-results/**"]);
+  assert.deepEqual(contextDocument(f.state(), "workflow", "orchestrator").candidateIgnore,
+    ["**/test-results/**"]);
+  options.candidateIgnore.push("**/dist/**");
+  await f.restart().reconcile();
+  assert.deepEqual(f.state().candidateIgnore, ["**/test-results/**"]);
+  options.candidateIgnore.splice(0, options.candidateIgnore.length, "../invalid");
+  await f.restart().reconcile();
+  assert.equal((await f.tool("status", {})).phase, "REVIEWING");
+  await f.gate.externalPrompt("ses_root", "msg_clarify_ignore", { text: "Preserve compatibility" });
+  await f.gate.control("ses_root", "resume");
+  await f.approvePlan();
+  await f.tool("candidate", candidateInput(), "builder");
+  assert(calls.every(patterns => JSON.stringify(patterns) === '["**/test-results/**"]'));
+  const legacy = f.state();
+  delete legacy.candidateIgnore;
+  f.data.set(f.gate.key, legacy);
+  await f.tool("status", {});
+  assert.deepEqual(calls.at(-1), [], "legacy runs do not silently adopt exclusions");
+  await f.gate.control("ses_root", "cancel");
+  await assert.rejects(f.start(), /Invalid swarm candidateIgnore/);
+  options.candidateIgnore.splice(0, options.candidateIgnore.length, "**/dist/**");
+  f.restart();
+  await f.start();
+  assert.deepEqual(f.state().candidateIgnore, ["**/dist/**"]);
+  assert.deepEqual(calls.at(-1), ["**/dist/**"], "new enrollment uses the new config");
+});
+
+test("generated Playwright output preserves reviews and approval but source changes still block", async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-ignore-git-")));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q"], { cwd: root });
+  await fs.writeFile(path.join(root, "code.js"), "source\n");
+  const f = fixture({
+    candidateIgnore: ["**/test-results/**"],
+    snapshot: (_directory, artifacts, options) => snapshot(root, artifacts, options),
+  });
+  t.after(() => f.gate.close());
+  await reviewReady(f);
+  const candidate = f.state().candidate.id;
+  await fs.mkdir(path.join(root, "test-results"));
+  await fs.writeFile(path.join(root, "test-results/screen.png"), "generated");
+  assert.equal((await f.tool("status", {})).phase, "REVIEWING");
+  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  assert.equal(f.state().phase, "APPROVED");
+  await fs.writeFile(path.join(root, "test-results/screen.png"), "updated");
+  await f.restart().reconcile();
+  assert.equal(f.state().phase, "APPROVED");
+  assert.equal(f.state().candidate.id, candidate);
+  await fs.writeFile(path.join(root, "code.js"), "changed source\n");
+  assert.equal((await f.tool("status", {})).phase, "BLOCKED");
+  assert(f.state().candidateInvalidation.changes.some(change => change.path === "code.js"));
+});
+
+test("excluded untracked plan paths still block when their pinned content changes", async t => {
+  const f = fixture({ candidateIgnore: ["**/*.md"] });
+  t.after(() => f.gate.close());
+  await reviewReady(f);
+  f.changePlan();
+  assert.equal((await f.tool("status", {})).phase, "BLOCKED");
+  assert.match(f.state().reason, /plan/i);
+});
+
 test("approved real Git staging, commits and history changes preserve contents and detect hidden edits", async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-approved-git-")));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

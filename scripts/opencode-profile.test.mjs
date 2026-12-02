@@ -149,13 +149,16 @@ test("personal defaults use Go with local providers, without work settings", t =
 });
 
 for (const profile of ["work", "personal"]) {
-  test(`${profile} inherits shared swarm deadlines`, t => {
+  test(`${profile} inherits shared swarm deadlines and artifact exclusions`, t => {
     const f = fixture(t);
     success(f.run(["--setup", profile]));
-    assert.deepEqual(f.config().plugins, [{
-      package: "./plugins/swarm",
-      options: { timeoutMinutes: 60, operationTimeoutSeconds: 300 },
-    }]);
+    const shared = JSON.parse(fs.readFileSync(path.join(f.repo, "config/opencode/common.json"), "utf8"));
+    assert.deepEqual(f.config().plugins, shared.plugins);
+    const options = f.config().plugins[0].options;
+    assert.equal(options.timeoutMinutes, 60);
+    assert.equal(options.operationTimeoutSeconds, 300);
+    assert(options.candidateIgnore.includes("**/test-results/**"));
+    assert(options.candidateIgnore.includes("**/build/**"));
     assert.equal(path.resolve(f.configDir, f.config().plugins[0].package),
       path.join(f.configDir, "plugins/swarm"),
       "the local plugin path resolves beside the generated config, not the source profile");

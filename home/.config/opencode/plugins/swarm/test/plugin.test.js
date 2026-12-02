@@ -413,6 +413,8 @@ async function scriptedRun(t, uiChanges) {
     return nextCleanup;
   };
   const run = active();
+  assert.deepEqual(run.candidateIgnore, options.candidateIgnore ?? [],
+    "plugin options reach enrollment and are saved with the run");
   assert(operationTimeouts.length > 0);
   assert(operationTimeouts.every(timeout => timeout === operationTimeout),
     "plugin options reach the bounded controller operations in milliseconds");

@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { isReportArtifact } from "./artifact-paths.js";
+import { candidateIgnoreMatcher } from "./candidate-ignore.js";
 
 const exec = promisify(execFile);
 
@@ -26,8 +27,9 @@ export async function trackedFiles(directory) {
 // Hash contents, not only the diff: staged, unstaged, and non-ignored
 // untracked files all matter. Never follow a symlink outside the checkout.
 export async function snapshot(directory, artifacts = [], {
-  reviewedPaths = [], approved = false,
+  reviewedPaths = [], approved = false, candidateIgnore = [],
 } = {}) {
+  const ignored = candidateIgnoreMatcher(candidateIgnore);
   const hash = createHash("sha256");
   const fingerprint = value => createHash("sha256").update(value).digest("hex");
   const add = value => {
@@ -65,6 +67,8 @@ export async function snapshot(directory, artifacts = [], {
     if (path.isAbsolute(file) || file.split("/").includes("..")) {
       throw new Error(`Unsafe repository path: ${file}`);
     }
+    // Exempt only untracked output, never index entries or reviewed paths.
+    if (!tracked.has(file) && !retained.has(file) && ignored(file)) continue;
     // lstat on the final component alone would follow replaced parent links.
     const indexOnly = approved && tracked.has(file) && !retained.has(file);
     let parent = directory;

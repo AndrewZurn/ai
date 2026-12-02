@@ -142,6 +142,78 @@ agent remains `plan`; ordinary Build sessions retain optional review behavior.
 
 ## Protocol
 
+### Ignore generated candidate artifacts
+
+Set `candidateIgnore` in the swarm plugin's `options` (not `workflow.json`):
+
+```json
+{
+  "package": "./plugins/swarm",
+  "options": {
+    "timeoutMinutes": 60,
+    "operationTimeoutSeconds": 300,
+    "candidateIgnore": [
+      "**/.playwright-mcp/**",
+      "**/playwright-report/**",
+      "**/test-results/**",
+      "**/build/**",
+      "**/dist/**",
+      "**/__pycache__/**"
+    ]
+  }
+}
+```
+
+Matching **untracked** files are outside candidate identity: creating, changing,
+or deleting them does not block reviews or revoke approval. Tracked files
+(including staged additions), reviewed paths retained after approval, and the
+separately pinned plan stay protected. HEAD/index checks do not change; staging
+an excluded artifact during active review still blocks the run.
+
+Patterns are case-sensitive, anchored to the repository root, and use `/`.
+`*` matches within one path segment; `?` matches one non-`/` character.
+`**` must be a complete segment and matches zero or more directories.
+Thus `**/build/**` matches both `build/output` and `app/build/output`;
+`build/` is shorthand for root-level `build/**`. Dot paths are included.
+Use exact paths for individual files. Negation, braces, bracket expressions,
+absolute paths, `.`/`..` segments and backslashes are rejected. The list permits
+at most 256 patterns, each at most 512 characters. Missing options or `[]` mean
+no extra exclusions; Git-ignored files remain excluded as before.
+
+This repository's full shared list is in `config/opencode/common.json`. It
+covers Playwright MCP/CLI output, browser reports, test results, coverage,
+Node dependencies/package caches, TypeScript/framework build caches, Gradle/
+Kotlin caches, `build`/`dist`/`out`/`target`, Python bytecode/test/type-check
+caches and virtual environments, and conventional Go test binaries/coverage
+and explicitly named `.gocache`/`.gomodcache` directories. Rust Cargo build,
+incremental, and rustdoc output is covered by `**/target/**`; LLVM coverage
+profiles use `**/*.profraw` and `**/*.profdata`.
+It does not exclude tests, committed snapshots, lockfiles, project configuration,
+Gradle wrapper files, or Go's `pkg/` source directory.
+Rust source, `Cargo.toml`, `Cargo.lock`, `build.rs`, and `.cargo` configuration
+also stay protected. Arbitrary Go executables,
+custom artifact paths, and other unconventional outputs need explicit patterns
+or existing Git-ignore rules; there is no file-content artifact detection.
+
+Keep exclusions narrow: new untracked source inside a matching directory is
+also outside review protection. Remove broad defaults such as `**/build/**`
+in projects that use those names for source. This option does not edit
+`.gitignore`, grant write permission, or allow reviewers to change source.
+
+Each new run saves its ignore list at enrollment. The list is visible in
+`swarm_context`'s `workflow` section and the HTML report. Reload, resume, and
+later config edits cannot weaken an existing run's checks. Legacy runs without
+a saved list keep an empty list. Invalid config prevents new enrollment but
+does not disable status/recovery for saved runs. Start a new run to adopt changes;
+`/swarm-resume` alone will not apply new exclusions to an already blocked run.
+
+For shared defaults, edit `config/opencode/common.json`, run
+`oc2 --setup <saved-profile>`, then `/reload` if needed. Alternatively, set
+plugin options in project OpenCode configuration for project-specific paths.
+Plugin arrays replace rather than append: retain the full plugin entry and any
+other plugins/options you need. An explicit `candidateIgnore: []` disables the
+extra exclusions for new runs.
+
 ### Configure reviewers
 
 Edit `workflow.json` next to this README. The plugin directory is already linked
@@ -655,7 +727,8 @@ metered by this plugin; the round/deadline limits bound workflow turns, not cost
   still write premature completion text; it cannot turn that text into approval.
   There is no CI, commit, merge, or deployment gate in this first version.
 - Candidate identity hashes HEAD, index entries, and the contents/modes of
-  tracked and non-ignored untracked files throughout the checkout. Staged and
+  tracked and non-ignored untracked files throughout the checkout, except
+  untracked artifacts matching the run's enrolled `candidateIgnore`. Staged and
   unstaged changes are included. Submodules and special files fail closed.
   Symlinks are hashed as links, not as external target contents.
   Generated HTML artifacts use the narrow exception described above.
@@ -690,7 +763,8 @@ metered by this plugin; the round/deadline limits bound workflow turns, not cost
   The plugin never changes a resolved allow/ask/deny for active test-engineer
   shell checks; stricter session rules remain effective. Build tools can write
   unignored metadata and invalidate the candidate. Inspect scripts and `.gitignore`
-  first; keep outputs in approved temporary directories or existing ignored paths.
+  first; keep outputs in approved temporary directories, existing Git-ignored
+  paths, or enrolled untracked artifact exclusions.
   Do not change candidate files or ignore rules. Edit tools remain denied.
   Shell permissions are not an OS sandbox: allowed runtimes/scripts can write
   files, access credentials, or execute other commands. These uses are constrained

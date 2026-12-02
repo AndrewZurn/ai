@@ -279,7 +279,7 @@ new `/swarm --plan <path>` for follow-up work. Candidate file changes can still
 invalidate approval.
 The default agent remains Plan and ordinary Build behavior is unchanged.
 
-Shared swarm limits are set in `config/opencode/common.json`, in the
+Shared swarm options are set in `config/opencode/common.json`, in the
 `plugins` entry for `./plugins/swarm`:
 
 ```json
@@ -287,7 +287,8 @@ Shared swarm limits are set in `config/opencode/common.json`, in the
   "package": "./plugins/swarm",
   "options": {
     "timeoutMinutes": 60,
-    "operationTimeoutSeconds": 300
+    "operationTimeoutSeconds": 300,
+    "candidateIgnore": ["**/.playwright-mcp/**", "**/test-results/**", "**/build/**"]
   }
 }
 ```
@@ -300,9 +301,18 @@ approval waits. The local plugin path resolves beside the generated
 deadlines do not change. After a deadline block, `/swarm-resume` creates a new
 turn with the configured limit; it does not extend the old turn.
 A profile can replace `config.plugins`, but arrays replace the entire shared
-array, so include the swarm entry and both options to retain these limits.
+array, so include the swarm entry and its options to retain these settings.
 The plugin's fallback limits without options remain 30 minutes and 60 seconds;
 `maxRounds` still defaults to five.
+
+The example abbreviates the full `candidateIgnore` list in the shared file.
+Defaults exclude **untracked** Playwright/test output and common Node/TypeScript,
+Gradle/Java/Kotlin, Python, Go, and Rust build/cache artifacts from candidate checks.
+Tracked files, reviewed paths, and the pinned plan remain protected.
+Each run saves its list at enrollment; config edits apply only to new runs,
+not an existing blocked run on resume. Use `[]` for no extra exclusions.
+See [artifact patterns and safety rules](home/.config/opencode/plugins/swarm/README.md#ignore-generated-candidate-artifacts)
+before adding paths; untracked source under an excluded path is not protected.
 
 For operator recovery without an agent, use the terminal utility:
 

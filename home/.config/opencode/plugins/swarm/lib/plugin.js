@@ -50,6 +50,7 @@ export async function setup(ctx, dependencies = {}) {
       timeout: ctx.options.timeoutMinutes === undefined ? undefined : ctx.options.timeoutMinutes * 60_000,
       operationTimeout: ctx.options.operationTimeoutSeconds === undefined
         ? undefined : ctx.options.operationTimeoutSeconds * 1000,
+      candidateIgnore: ctx.options.candidateIgnore,
       ...dependencies,
     })
     const dispatchTargets = new Set([

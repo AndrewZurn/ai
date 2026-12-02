@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { recoverReportTemps, renderReport, writeReport } from "../lib/html-report.js";
@@ -88,13 +89,15 @@ async function fixture(t) {
 
 test("HTML summarizes authoritative verdicts, findings, triage, fixes, evidence, and limitations", () => {
   const { run, narrative } = data();
+  run.candidateIgnore = ["**/test-results/**", "**/build/**"];
   const html = renderReport(run, narrative);
   for (const text of [
     "<!doctype html>", 'lang="en"', "<title>Task review summary</title>",
     "All 3 required reviewers approved", "Repair the guard", "Required behavior",
     "Guard implemented", "Verified the original reproduction", "12 passed",
     "Original reproduction fails", "Finite testing only", "Handle empty inputs",
-    run.id, run.candidate.id,
+    run.id, run.candidate.id, "Candidate exclusions", "**/test-results/**", "**/build/**",
+    "Tracked files and previously reviewed paths remain protected",
   ]) assert(html.includes(text), text);
   for (const role of reviewers) assert(html.includes(`${role} independent evidence`));
   assert.match(html, /point-in-time record/);
@@ -517,6 +520,31 @@ test("durable publication provenance permits retry after a crash following the a
   const report = await write(run, narrative);
   assert.match(await fs.readFile(report.path, "utf8"), /Task review summary/);
   assert.equal((await snapshot(root, artifacts)).digest, before.digest);
+});
+
+test("upgrade retries preserve exact legacy HTML bytes after publication before approval persistence", async t => {
+  const { root, run, narrative, record, write } = await fixture(t);
+  assert.equal(Object.hasOwn(run, "candidateIgnore"), false);
+  // Old reports have no exclusions section, including no extra blank line.
+  const withPolicy = renderReport({ ...run, candidateIgnore: [] }, narrative);
+  assert.match(withPolicy, /Candidate exclusions/);
+  const legacyContent = withPolicy.replace(/\n<section><h2>Candidate exclusions<\/h2>.*?<\/section>/, "");
+  assert.notEqual(legacyContent, withPolicy);
+  assert.equal(renderReport(run, narrative), legacyContent);
+  await fs.mkdir(path.join(root, ".swarms"), { mode: 0o700 });
+  const file = path.join(root, ".swarms", reportFilename(run));
+  await fs.writeFile(file, legacyContent, { mode: 0o600 });
+  const stat = await fs.stat(file);
+  // Simulate durable provenance surviving a crash before APPROVED was saved.
+  const sha256 = createHash("sha256").update(legacyContent).digest("hex");
+  await record({
+    file: `.swarms/${reportFilename(run)}`, kind: "report", sha256,
+    identity: { dev: stat.dev, ino: stat.ino, birthtime: stat.birthtimeMs },
+  });
+  const report = await write(structuredClone(run), structuredClone(narrative));
+  assert.equal(report.sha256, sha256);
+  assert.equal(await fs.readFile(file, "utf8"), legacyContent);
+  assert.equal((await fs.stat(file)).ino, stat.ino, "retry must not replace the published file");
 });
 
 test("a crash after provenance persistence but before publication can retry safely", async t => {

@@ -11,6 +11,7 @@ import { readPlan } from "./plan.js";
 import { readWorkflow, validateWorkflow } from "./workflow.js";
 import { ControllerRuntime } from "./runtime.js";
 import { contextPage, contextReference, packet } from "./views.js";
+import { validateCandidateIgnore } from "./candidate-ignore.js";
 
 const id = prefix => `${prefix}_${randomUUID().replaceAll("-", "")}`;
 const maxMismatchPaths = 20;
@@ -67,6 +68,11 @@ export class SwarmController {
     } catch (error) {
       this.workflowError = error;
     }
+    try {
+      this.candidateIgnore = validateCandidateIgnore(options.candidateIgnore);
+    } catch (error) {
+      this.candidateIgnoreError = error;
+    }
     requireThat(Number.isInteger(this.maxRounds) && this.maxRounds > 0 &&
       Number.isFinite(this.timeout) && this.timeout > 0, "Invalid swarm limits.");
   }
@@ -100,7 +106,9 @@ export class SwarmController {
     }
     const artifactsNow = await this.artifacts();
     return this.runtime.wait("candidate fingerprint",
-      () => this.snapshot(directory, artifactsNow, options));
+      () => this.snapshot(directory, artifactsNow, {
+        candidateIgnore: this.run?.candidateIgnore ?? [], ...options,
+      }));
   }
 
   async artifacts() {
@@ -609,6 +617,7 @@ export class SwarmController {
       requireThat(!this.run?.operatorStop,
         "An operator stop is awaiting confirmation. Retry oc2-swarms interrupt/cancel first.");
       if (this.workflowError) throw this.workflowError;
+      if (this.candidateIgnoreError) throw this.candidateIgnoreError;
       const document = await this.readPlan(this.directory, plan, file => this.ctx.permission.assert({
         sessionID, agent: "orchestrator", action: "read", resources: [file],
       }));
@@ -624,7 +633,8 @@ export class SwarmController {
           sessionID, agent: "orchestrator", action: "subagent", resources: [agent],
         });
       }
-      await this.fingerprint(this.directory); // Require a supported Git checkout.
+      // Preflight uses the new policy, not the policy of an archived run.
+      await this.fingerprint(this.directory, { candidateIgnore: this.candidateIgnore });
       const users = (await this.messages(sessionID, "user")).reverse()
         .filter(message => !message.metadata?.reviewGateInternal);
       const context = users.map(message => ({
@@ -650,7 +660,8 @@ export class SwarmController {
         skills: uniqueSkills([...users.flatMap(user => skills(user.skills)), ...skills(attachments.skills)]),
         permissions: root.permissions ?? [],
         phase: "PLAN_REVIEW", round: 0, maxRounds: this.maxRounds,
-        workflow, selectedReviewers: [], selectionRequest: null,
+        workflow, candidateIgnore: [...this.candidateIgnore],
+        selectedReviewers: [], selectionRequest: null,
         sessions: Object.fromEntries(["builder", ...mandatory].map(role => [role, id("ses")])),
         jobs: [], findings: [], reports: {}, history: [], candidate: null,
         triageRequest: null, triage: null, reportRequest: null, htmlReport: null,

@@ -166,6 +166,7 @@ export function contextDocument(run, section, role) {
     case "candidate": return candidateView(run.candidate);
     case "workflow": return {
       workflow: run.workflow, requiredReviewers: requiredReviewers(run),
+      candidateIgnore: run.candidateIgnore ?? [],
       selectedReviewers: run.selectedReviewers, selectionRequest: requestView(run.selectionRequest),
     };
     case "findings": return (run.findings ?? [])

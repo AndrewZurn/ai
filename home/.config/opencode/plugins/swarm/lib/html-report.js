@@ -123,7 +123,9 @@ ${section("Run and candidate", fields([
     ["UI changes", run.candidate.ui?.changes ?? "Not recorded (legacy run)"],
     ["Generated", new Date(run.reportRequest.created).toISOString()],
   ]))}
-${section("Final review verdicts", verdicts)}
+${section("Final review verdicts", verdicts)}${run.candidateIgnore === undefined ? "" : "\n" +
+    section("Candidate exclusions", "<p>Only untracked generated paths matching these enrolled patterns are excluded. Tracked files and previously reviewed paths remain protected.</p>" +
+      pre(JSON.stringify(run.candidateIgnore, null, 2)))}
 ${run.workflow ? section("Reviewer selection", details("Saved configuration and agent descriptions", pre(JSON.stringify(run.workflow, null, 2))) +
     run.history.filter(entry => entry.phase === "REVIEWERS_SELECTED").map(entry =>
       `<article><h3>${escape(entry.candidate)}</h3><p>Mandatory reviewers were included automatically.</p>${
