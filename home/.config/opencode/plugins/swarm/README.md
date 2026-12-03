@@ -189,18 +189,27 @@ suite skips this test unless explicitly enabled.
   changes-requested feedback return to orchestrator triage before the builder
   restarts. It does not bypass triage or the round limit.
 - Cancel stops participants and leaves the task incomplete.
+- Start a message with `btw:` or `question:` for a side question, for example
+  `btw: Why was this approach selected?`. Prefixes are case-insensitive and allow
+  leading whitespace. In every phase these messages remain in chat and leave the
+  plan, requirements, approvals, and workflow state unchanged. Their attached files
+  and skills are not added to the run. They do not answer pending plan questions
+  or request implementation changes; send those without a prefix. Existing
+  blockers remain blocked, and plan/candidate file changes still invalidate
+  approval through the normal checks.
 - In `PLAN_REVIEW`/`CLARIFYING`, ordinary answers are recorded for the orchestrator
   and do not require resume. After implementation starts and before completion,
   new user prompts become clarifications and block the run,
   invalidating approvals. After clarifying requirements, use `/swarm-resume`.
-  Even a conversational status question during active work conservatively counts
-  as new input; use `/swarm-status` instead. After `APPROVED`, ordinary messages
-  leave the completed run, requirements, and report unchanged. Start a new
+  Even an unprefixed conversational status question during active work
+  conservatively counts as new input; use `/swarm-status` instead.
+  After `APPROVED`, ordinary messages leave the completed run, requirements,
+  and report unchanged. Start a new
   `/swarm --plan <path>` for follow-up work. After `APPROVED`, staging, unstaging,
   commits, and history changes preserve approval when reviewed file contents and
   modes are unchanged. Candidate file changes can still invalidate approval.
-  Messages received before approval still invalidate the run if their handling
-  waits for report generation to finish.
+  Unprefixed messages received before approval still invalidate the run if their
+  handling waits for report generation to finish.
 - Start a new `/swarm` explicitly after cancellation, approval, or a blocker if
   a new run/budget is needed. The old run is archived in plugin storage.
 

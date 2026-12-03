@@ -134,7 +134,7 @@ export async function setup(ctx, dependencies = {}) {
           }
           await ctx.session.synthetic({
             sessionID,
-            text: "Swarm plan enrolled for orchestrator review; implementation has not started. Answer any targeted clarification questions; the builder starts when the plan is clear. /swarm-status checks progress. After implementation starts and before completion, ordinary messages pause the workflow as requirement changes and /swarm-resume continues after clarification. After APPROVED, ordinary messages leave the completed run unchanged. /swarm-cancel stops the run. Successful completion saves the HTML summary in <repository-root>/.swarms/ and attempts to open it in the browser.",
+            text: "Swarm plan enrolled for orchestrator review; implementation has not started. Answer any targeted clarification questions; the builder starts when the plan is clear. /swarm-status checks progress. Start a side question with btw: or question: (case-insensitive, allowing leading whitespace) to leave the plan and workflow state unchanged; attachments are not added to the run. After implementation starts and before completion, ordinary messages pause the workflow as requirement changes and /swarm-resume continues after clarification. After APPROVED, ordinary messages leave the completed run unchanged. /swarm-cancel stops the run. Successful completion saves the HTML summary in <repository-root>/.swarms/ and attempts to open it in the browser.",
           })
         },
       })

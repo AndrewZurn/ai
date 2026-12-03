@@ -964,6 +964,8 @@ export class SwarmController {
 
   async externalPrompt(sessionID, messageID, prompt, metadata) {
     if (metadata?.reviewGateInternal) return;
+    // Explicit side questions stay in chat, not in the workflow requirements.
+    if (/^\s*(?:btw|question):/i.test(prompt.text ?? "")) return;
     // Bind input before waiting for the lock: reporting can finish or a new run
     // can start while it waits. Only messages received after completion are ignored.
     const admitted = await this.ctx.storage.get(this.key);

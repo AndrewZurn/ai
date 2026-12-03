@@ -1598,6 +1598,87 @@ test("a blocked reviewer and the round limit cannot become implicit approval", a
   await assert.rejects(g.gate.control("ses_root", "resume"), /Round limit/);
 });
 
+for (const phase of [
+  "PLAN_REVIEW", "CLARIFYING", "BUILDING", "REVIEWING", "REPORTING", "BLOCKED", "APPROVED", "CANCELLED",
+]) {
+  test(`prefixed side questions leave ${phase} unchanged`, async t => {
+    const f = fixture({
+      autoPlan: !["PLAN_REVIEW", "CLARIFYING"].includes(phase),
+      autoReport: phase !== "REPORTING",
+    });
+    t.after(() => f.gate.close());
+    if (["REVIEWING", "REPORTING", "APPROVED"].includes(phase)) {
+      await reviewReady(f);
+      if (phase === "REVIEWING") await f.tool("report", reportInput(f), reviewers[0]);
+      else for (const role of reviewers) await f.tool("report", reportInput(f), role);
+    } else {
+      await f.start();
+      if (phase === "CLARIFYING") {
+        await f.tool("plan", planInput(f, {
+          decision: "clarify", questions: ["How should empty input behave?"],
+        }));
+      } else if (phase === "BLOCKED") await f.gate.control("ses_root", "interrupt");
+      else if (phase === "CANCELLED") await f.gate.control("ses_root", "cancel");
+    }
+    assert.equal(f.state().phase, phase);
+    const before = f.state();
+    const sessions = structuredClone([...f.sessions]);
+    const deliveries = structuredClone([...f.deliveries]);
+    for (const [index, text] of [
+      "btw: Why this approach?", "question: What happens next?",
+      "BTW:Why this approach?", "QuEsTiOn:What happens next?",
+      " \tbtw: Why this approach?", "\n question: What happens next?",
+      "btw:", "question:",
+    ].entries()) {
+      const prompt = {
+        text,
+        files: [{ uri: "file:///repo/side-question.md", name: "side-question.md" }],
+        skills: [{ id: "side-question-skill" }],
+      };
+      await f.gate.externalPrompt("ses_root", `msg_side_${index}`, prompt);
+      await f.gate.externalPrompt("ses_root", `msg_side_${index}`, prompt);
+      assert.deepEqual(f.state(), before, text);
+      assert.deepEqual([...f.sessions], sessions, "side questions must not interrupt participants");
+      assert.deepEqual([...f.deliveries], deliveries, "side questions must not enqueue workflow prompts");
+    }
+    if (phase === "REVIEWING") {
+      await f.restart().reconcile();
+      assert.deepEqual(f.state(), before, "existing approvals and requirements must survive reload");
+    }
+  });
+}
+
+test("only exact leading side-question prefixes bypass requirement invalidation", async t => {
+  for (const [index, text] of [
+    "Can you answer this question: why?", "A note btw: support empty inputs.",
+    "btw support empty inputs", "question about empty inputs",
+    "btw : support empty inputs", "question : support empty inputs",
+    "btw-extra: support empty inputs", "questionnaire: support empty inputs",
+  ].entries()) {
+    const f = fixture();
+    t.after(() => f.gate.close());
+    await reviewReady(f);
+    await f.gate.externalPrompt("ses_root", `msg_requirement_${index}`, { text });
+    assert.equal(f.state().phase, "BLOCKED", text);
+    assert(f.state().requirements.includes(text));
+  }
+});
+
+test("side questions do not suppress plan or candidate file invalidation", async t => {
+  for (const prefix of ["btw:", "question:"]) {
+    for (const change of ["change", "changePlan"]) {
+      const f = fixture();
+      t.after(() => f.gate.close());
+      await reviewReady(f);
+      f[change]();
+      await f.gate.externalPrompt("ses_root", "msg_side_file_change", {
+        text: `${prefix} Why this approach?`,
+      });
+      assert.equal((await f.tool("status", {})).phase, "BLOCKED", `${prefix} ${change}`);
+    }
+  }
+});
+
 test("new user requirements revoke approvals, deduplicate retries, and survive resume", async () => {
   const f = fixture();
   await reviewReady(f);

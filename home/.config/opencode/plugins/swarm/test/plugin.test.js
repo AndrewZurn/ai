@@ -63,6 +63,9 @@ test("standard instructions include reusable workflow policy without seeded-eval
     /final response must link htmlReport\.path.*candidate ID, review rounds, test evidence.*limitations/,
     /Do not claim checks that were not run/,
     /use \/swarm-status rather than a conversational status question/,
+    /Messages starting with btw: or question:.*case-insensitive.*leading whitespace.*side questions in every phase/,
+    /answer without changing the plan, requirements, approvals, or workflow state/,
+    /Do not treat them as implementation requests or clarification answers/,
     /After implementation starts and before completion, new ordinary messages.*invalidate current approvals.*block the workflow/,
     /After APPROVED, ordinary messages leave the completed run unchanged/,
     /start a new \/swarm --plan <path> for follow-up work/,
@@ -445,6 +448,7 @@ async function scriptedRun(t, uiChanges) {
   assert.equal(synthetics.length, 1);
   assert.equal(synthetics[0].sessionID, "ses_root");
   assert.match(synthetics[0].text, /\/swarm-status checks progress/);
+  assert.match(synthetics[0].text, /btw: or question:/);
   assert.match(synthetics[0].text, /ordinary messages pause the workflow/);
   assert.match(synthetics[0].text, /After APPROVED, ordinary messages leave the completed run unchanged/);
   assert.match(synthetics[0].text, /\/swarm-resume.*\/swarm-cancel/);
@@ -479,6 +483,17 @@ async function scriptedRun(t, uiChanges) {
   assert.equal(sessions.get(builder).title, "builder: Implement the task");
   assert.equal(prompts.length, 2);
   assert.equal(sessions.get("ses_root").agent, "orchestrator");
+  const beforeSideQuestions = structuredClone(active());
+  for (const [index, text] of ["btw: Why this approach?", " \tQUESTION: What happens next?"].entries()) {
+    const event = {
+      sessionID: "ses_root", messageID: `msg_side_question_${index}`,
+      prompt: { text },
+    };
+    await hooks.get("session:prompt")(event);
+    assert.equal(event.prompt.text, text, "side questions must remain available to the chat");
+    assert.deepEqual(active(), beforeSideQuestions, "side questions must not change the active run");
+    assert.equal(prompts.length, 2, "side questions must not dispatch blocker notifications");
+  }
   const denied = { sessionID: builder, action: "edit", effect: "allow" };
   await hooks.get("permission:evaluate")(denied);
   assert.equal(denied.effect, "allow");

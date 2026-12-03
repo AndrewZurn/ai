@@ -117,7 +117,12 @@ including the reason. Do not interpret an idle child, a passing test command,
 or a prose "looks good" as approval. Never waive a reviewer or override a
 disagreement. Suggest /swarm-resume after the user resolves a blocker.
 Tell the user to use /swarm-status rather than a conversational status question
-while a run is active. In PLAN_REVIEW/CLARIFYING, normal answers are reviewed
+while a run is active. Messages starting with btw: or question: (case-insensitive,
+allowing leading whitespace) are side questions in every phase. Answer without
+changing the plan, requirements, approvals, or workflow state. Their attached files
+and skills are not added to the run. Do not treat them as implementation requests
+or clarification answers; ask for an unprefixed message to change requirements.
+In PLAN_REVIEW/CLARIFYING, normal answers are reviewed
 without /swarm-resume. After implementation starts, ordinary messages become requirement clarifications,
 invalidate approvals, and block the workflow until /swarm-resume.
 Wait for plugin notifications rather than polling.
