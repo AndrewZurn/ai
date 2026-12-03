@@ -17,6 +17,28 @@ test("bounded calls pass cancellation to the SDK and release the queue on timeou
   assert.equal(await runtime.locked(async () => "queue released"), "queue released");
 });
 
+test("per-request signals bound a title update even if the SDK ignores cancellation", async () => {
+  const runtime = new ControllerRuntime("runtime-title-update", 1000);
+  const entered = Promise.withResolvers();
+  let sdkSignal;
+  const ctx = runtime.context({ session: {
+    update: async (_, { signal }) => {
+      sdkSignal = signal;
+      entered.resolve();
+      return new Promise(() => {});
+    },
+  } });
+  const abort = new AbortController();
+  const updating = runtime.locked(() => ctx.session.update({ sessionID: "ses_root", title: "Swarm: Task" },
+    { signal: abort.signal }));
+  const rejected = assert.rejects(updating, /title deadline/);
+  await entered.promise;
+  abort.abort(new Error("title deadline"));
+  await rejected;
+  assert.equal(sdkSignal.aborted, true);
+  assert.equal(await runtime.locked(async () => "released"), "released");
+});
+
 test("reload shares the queue, preempts old work and prevents late controller writes", async () => {
   const old = new ControllerRuntime("runtime-reload", 1000);
   const entered = Promise.withResolvers();

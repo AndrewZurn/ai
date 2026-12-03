@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
 import {
   candidate, inputs, report, requireThat, requiredReviewers, requirementsDigest,
   terminal, triage, uiReviewer, validate, validateExecutiveSummary,
@@ -12,6 +13,10 @@ import { readWorkflow, validateWorkflow } from "./workflow.js";
 import { ControllerRuntime } from "./runtime.js";
 import { contextPage, contextReference, packet } from "./views.js";
 import { validateCandidateIgnore } from "./candidate-ignore.js";
+import { runTitle } from "./titles.js";
+import {
+  diagnosticText, errorEvidence, failureKind, PlanReadError, planFailureSummary, policyEvidence,
+} from "./plan-diagnostics.js";
 
 const id = prefix => `${prefix}_${randomUUID().replaceAll("-", "")}`;
 const maxMismatchPaths = 20;
@@ -61,6 +66,7 @@ export class SwarmController {
     this.writeReport = options.writeReport ?? writeReport;
     this.openReport = options.openReport ?? openReport;
     this.readPlan = options.readPlan ?? readPlan;
+    this.planAuthorizations = new Map();
     // Invalid edits must reject new enrollment, not disable recovery/status for
     // an existing run whose workflow is already saved in durable storage.
     try {
@@ -77,11 +83,12 @@ export class SwarmController {
       Number.isFinite(this.timeout) && this.timeout > 0, "Invalid swarm limits.");
   }
 
-  async locked(action, signal, enrollment = false) {
+  async locked(action, signal, enrollment = false, trigger = "transition") {
     return this.runtime.locked(async () => {
       const stored = await this.ctx.storage.get(this.key);
       this.run = stored ? structuredClone(stored) : null;
       this.runtime.bind(enrollment ? null : this.run?.id);
+      this.planTrigger = trigger;
       return action();
     }, signal);
   }
@@ -267,11 +274,102 @@ export class SwarmController {
     return requirementsDigest(this.run);
   }
 
-  async loadPlan(reference) {
-    return this.readPlan(this.directory, reference, file => this.ctx.permission.assert({
-      sessionID: this.run.root, agent: "orchestrator",
-      action: "read", resources: [file],
-    }));
+  observePlanPermission(event) {
+    const pending = this.planAuthorizations.get(event.metadata?.swarmPlanRead);
+    if (!pending || event.sessionID !== pending.sessionID || event.action !== "read" ||
+      event.resources.length !== 1 || event.resources[0] !== pending.path) return;
+    // This is only the decision seen at entry to this plugin's hook. Configured
+    // denies bypass hooks, and later hooks/policies can still change the result.
+    pending.hook = { observed: true, point: "swarm-hook-entry", effect: event.effect };
+  }
+
+  async loadPlan(reference, { sessionID = this.run.root, enrollment = false } = {}) {
+    const diagnostic = {
+      id: id("plan_read"), at: this.now(), trigger: this.planTrigger ?? "transition",
+      run: enrollment ? null : this.run?.id ?? null, phase: enrollment ? "ENROLLMENT" : this.run?.phase,
+      sessionID, agent: "orchestrator", action: "read",
+      reference: path.resolve(this.directory, reference), path: null,
+      hook: { observed: false }, attribution: "unknown",
+    };
+    let stage = "resolve";
+    this.planAuthorizations.set(diagnostic.id, diagnostic);
+    try {
+      return await this.readPlan(this.directory, reference, async file => {
+        diagnostic.path = file;
+        stage = "authorize";
+        await this.ctx.permission.assert({
+          sessionID, agent: "orchestrator", action: "read", resources: [file],
+          metadata: { swarmPlanRead: diagnostic.id, operation: diagnostic.trigger,
+            run: diagnostic.run, phase: diagnostic.phase },
+        });
+        stage = "read";
+      });
+    } catch (error) {
+      // Do not commit from a cancelled/unloaded transaction, even if the SDK
+      // reports a generic error or ignores its cancellation signal.
+      this.runtime.guard();
+      const cause = error instanceof PlanReadError ? error.cause : error;
+      diagnostic.stage = error instanceof PlanReadError ? error.stage : stage;
+      diagnostic.kind = failureKind(cause, diagnostic.stage);
+      diagnostic.error = errorEvidence(cause) ?? { name: "UnknownThrownValue" };
+      try {
+        if (diagnostic.stage === "authorize") {
+          const signal = AbortSignal.timeout(1000);
+          const evidence = await Promise.allSettled([
+            this.ctx.session.get({ sessionID }, { signal }),
+            this.ctx.agent.get({ agentID: "orchestrator" }, { signal }),
+          ]);
+          this.runtime.guard();
+          diagnostic.policy = {
+            capturedAfterFailure: true,
+            session: evidence[0].status === "fulfilled"
+              ? policyEvidence(evidence[0].value.permissions) : { available: false },
+            agent: evidence[1].status === "fulfilled"
+              ? policyEvidence(evidence[1].value.permissions) : { available: false },
+            savedApprovals: "Not exposed by the documented plugin inspection API.",
+            limitation: "Policy snapshots are not proof of the winning rule; final hook/policy attribution is unavailable.",
+          };
+        }
+      } catch {
+        this.runtime.guard();
+        diagnostic.policy = { available: false };
+      }
+      // The error evidence is an allowlist, never the original error/config.
+      // Canonical and requested paths are useful but must be bounded as well.
+      diagnostic.reference = diagnosticText(diagnostic.reference, 1024);
+      diagnostic.path = diagnosticText(diagnostic.path, 1024) ?? null;
+      this.lastPlanFailure = diagnostic;
+      try {
+        if (enrollment) {
+          await this.ctx.storage.set(`${this.key}/planFailure`, diagnostic);
+        } else {
+          this.run.planReadFailure = diagnostic;
+          this.run.history.push({ at: diagnostic.at, phase: "PLAN_READ_FAILED", diagnostic });
+          await this.save();
+        }
+      } catch {
+        this.runtime.guard();
+      }
+      // Keep typed permission rejection/interruption semantics at the SDK
+      // boundary. The persisted record supplies detail without mutating errors.
+      throw error;
+    } finally {
+      this.planAuthorizations.delete(diagnostic.id);
+    }
+  }
+
+  async enrollmentDiagnostic(sessionID, signal) {
+    return this.locked(async () => {
+      const diagnostic = await this.ctx.storage.get(`${this.key}/planFailure`);
+      // Enrollment restores the prior agent on failure, so ownership is the
+      // recorded caller and location, not an orchestrator role or active run.
+      requireThat(diagnostic?.sessionID === sessionID,
+        "No failed enrollment diagnostic belongs to this session.");
+      const session = await this.ctx.session.get({ sessionID });
+      requireThat(session.location?.directory === this.directory,
+        "The enrollment session moved to another location.");
+      return diagnostic;
+    }, signal, false, "diagnostic");
   }
 
   async requestPlan(dispatch = true) {
@@ -297,7 +395,9 @@ export class SwarmController {
     try {
       current = await this.loadPlan(this.run.plan.reference ?? this.run.plan.path);
     } catch (error) {
-      await this.block(`Plan cannot be read: ${error.message}`);
+      this.runtime.guard();
+      await this.block(this.run.planReadFailure
+        ? planFailureSummary(this.run.planReadFailure) : "Plan cannot be read (unknown failure).");
       return;
     }
     if (current.sha256 === this.run.plan.sha256 && current.path === this.run.plan.path) return;
@@ -563,7 +663,7 @@ export class SwarmController {
       if (job.role !== "orchestrator") {
         await this.ctx.session.create({
           id: job.sessionID, parentID: this.run.root, agent: job.role,
-          title: `${job.role}: ${this.run.id}`,
+          title: `${job.role}: ${this.run.title ?? this.run.id}`,
           // Preserve user session restrictions. The orchestrator's agent-only
           // read-only rules are not copied; child rules and gate hooks apply.
           permissions: this.run.permissions,
@@ -618,9 +718,7 @@ export class SwarmController {
         "An operator stop is awaiting confirmation. Retry oc2-swarms interrupt/cancel first.");
       if (this.workflowError) throw this.workflowError;
       if (this.candidateIgnoreError) throw this.candidateIgnoreError;
-      const document = await this.readPlan(this.directory, plan, file => this.ctx.permission.assert({
-        sessionID, agent: "orchestrator", action: "read", resources: [file],
-      }));
+      const document = await this.loadPlan(plan, { sessionID, enrollment: true });
       const workflow = structuredClone(this.workflow);
       for (const role of Object.keys(workflow.reviewers))
         await this.ctx.agent.get({ agentID: role });
@@ -654,6 +752,7 @@ export class SwarmController {
       }
       this.run = {
         version: 2, id: id("run"), root: sessionID, directory: this.directory,
+        title: runTitle(task, document), titleError: null,
         location: root.location.directory,
         requirements: task, context, plan: document,
         files: uniqueFiles([...users.flatMap(user => files(user.files)), ...files(attachments.files)]),
@@ -671,9 +770,20 @@ export class SwarmController {
       this.runtime.bind(this.run.id);
       await this.requestPlan();
       await this.save();
+      // Cosmetic, once per enrollment. Recovery/resume must not overwrite a
+      // later manual rename or retry an uncertain title update after reload.
+      try {
+        await this.ctx.session.update({ sessionID, title: `Swarm: ${this.run.title}` }, {
+          signal: AbortSignal.timeout(5_000),
+        });
+      } catch (error) {
+        this.runtime.guard();
+        this.run.titleError = error.message;
+        await this.save();
+      }
       await this.flush();
       return this.run;
-    }, signal, true);
+    }, signal, true, "enrollment");
   }
 
   async tool(name, input, sessionID, signal) {
@@ -685,7 +795,8 @@ export class SwarmController {
       ? (await this.ctx.storage.get(this.key))?.jobs.findLast(job => job.sessionID === sessionID)?.id
       : null;
     return this.locked(async () => {
-      requireThat(this.run, "No swarm run exists in this checkout.");
+      requireThat(this.run,
+        "No swarm run exists in this checkout. Use /swarm-plan-diagnostic for failed enrollment evidence.");
       const role = await this.authorize(sessionID, name === "candidate" ? ["builder"]
         : name === "report" ? requiredReviewers(this.run) : ["triage", "report_html", "plan", "select"].includes(name) ? ["orchestrator"]
         : ["orchestrator", "builder", ...requiredReviewers(this.run)], ["status", "context"].includes(name));
@@ -769,7 +880,7 @@ export class SwarmController {
       await this.save();
       await this.flush();
       return this.run;
-    }, signal);
+    }, signal, false, name === "status" ? "status" : `transition:${name}`);
   }
 
   async control(sessionID, command, { runID, signal, operatorID } = {}) {
@@ -809,7 +920,14 @@ export class SwarmController {
           "An operator stop is awaiting confirmation. Retry oc2-swarms interrupt/cancel first.");
         requireThat(this.run.phase === "BLOCKED", "Only a blocked run can resume.");
         requireThat(this.run.plan, "This legacy run has no plan. Start a new /swarm --plan <path> run.");
-        this.run.plan = await this.loadPlan(this.run.plan.reference ?? this.run.plan.path);
+        try {
+          this.run.plan = await this.loadPlan(this.run.plan.reference ?? this.run.plan.path);
+        } catch (error) {
+          this.runtime.guard();
+          this.run.reason = planFailureSummary(this.run.planReadFailure);
+          try { await this.save(); } catch { this.runtime.guard(); }
+          throw error;
+        }
         const reportResume = this.run.reportRequest && this.approvedReviews() &&
           this.run.reportRequest.candidate === this.run.candidate.id &&
           this.run.reportRequest.requirements === this.requirementsDigest() &&
@@ -822,6 +940,7 @@ export class SwarmController {
           "Cannot resume: prior child turns could not be confirmed stopped. Retry after resolving stopFailures.");
         this.run.reason = null;
         this.run.blockCause = null;
+        this.run.planReadFailure = null;
         this.run.rootIdleID = (await this.messages(sessionID, "idle"))[0]?.id ?? null;
         if (this.run.plan && this.run.planReview?.approved !== this.requirementsDigest()) {
           await this.requestPlan();
@@ -840,7 +959,7 @@ export class SwarmController {
       await this.save();
       await this.flush();
       return this.run;
-    }, signal);
+    }, signal, false, command);
   }
 
   async externalPrompt(sessionID, messageID, prompt, metadata) {
@@ -958,7 +1077,7 @@ export class SwarmController {
       }
       await this.save();
       await this.flush();
-    });
+    }, undefined, false, "recovery");
   }
 
   async inspect(sessionID) {

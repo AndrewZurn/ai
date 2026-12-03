@@ -276,6 +276,7 @@ async function scriptedRun(t, uiChanges) {
       hook: hook("session"),
       get: async ({ sessionID }) => structuredClone(sessions.get(sessionID)),
       context: async ({ sessionID }) => structuredClone(messages.get(sessionID) ?? []),
+      update: async ({ sessionID, title }) => { sessions.get(sessionID).title = title; },
       create: async input => {
         if (!sessions.has(input.id)) sessions.set(input.id, {
           ...input, location: { directory }, time: {},
@@ -314,7 +315,7 @@ async function scriptedRun(t, uiChanges) {
   const cleanup = await configure();
   t.after(cleanup);
   assert.equal(tools.size, 9);
-  assert.deepEqual([...commands.keys()], ["swarm", "swarm-status", "swarm-resume", "swarm-cancel"]);
+  assert.deepEqual([...commands.keys()], ["swarm", "swarm-plan-diagnostic", "swarm-status", "swarm-resume", "swarm-cancel"]);
   assert.equal(agents.get("builder").system, undefined);
   assert.equal(agents.get("builder").model, "profile-specific");
   assert.equal(agents.get("builder").instructions, "Build instructions");
@@ -332,7 +333,9 @@ async function scriptedRun(t, uiChanges) {
     sessionID: "ses_root", prompt: { text: "--plan missing.md" },
   }), { code: "ENOENT" });
   assert.equal(sessions.get("ses_root").agent, "build", "a missing plan must restore the previous agent");
-  assert.equal(state.size, 0);
+  assert.equal(state.size, 1, "failed preflight saves only its diagnostic, not a run");
+  assert.equal([...state.values()][0].kind, "filesystem");
+  assert([...state.keys()][0].endsWith("/planFailure"));
   assert.equal(prompts.length, 0);
   const authorize = ctx.permission.assert;
   ctx.permission.assert = async () => { throw new Error("read denied"); };
@@ -341,8 +344,20 @@ async function scriptedRun(t, uiChanges) {
   }), /read denied/);
   ctx.permission.assert = authorize;
   assert.equal(sessions.get("ses_root").agent, "build", "read denial must restore the previous agent");
-  assert.equal(state.size, 0);
-  assert.equal(synthetics.length, 0);
+  assert.equal(state.size, 1);
+  assert.equal([...state.values()][0].kind, "authorization");
+  assert.equal(synthetics.length, 2, "preflight failures explain the attempted read without starting a model");
+  assert.match(synthetics[1].text, /authorization.*PLAN.md/);
+  await cleanup();
+  const diagnosticReloadCleanup = await configure();
+  t.after(diagnosticReloadCleanup);
+  await commands.get("swarm-plan-diagnostic").execute({ sessionID: "ses_root" });
+  const diagnostic = JSON.parse(synthetics.at(-1).text);
+  assert.equal(diagnostic.phase, "ENROLLMENT_FAILED");
+  assert.equal(diagnostic.planReadFailure.error.message, "read denied");
+  assert.equal(diagnostic.planReadFailure.policy.session.available, true);
+  assert.equal(prompts.length, 0, "inspection does not create a model turn or run");
+  synthetics.length = 0;
   await commands.get("swarm").execute({
     sessionID: "ses_root", prompt: { text: "--plan PLAN.md Implement the task", files: [], skills: [] },
   });
@@ -424,6 +439,8 @@ async function scriptedRun(t, uiChanges) {
   };
   assertDeadline(run.jobs.at(-1));
   assert.equal(run.requirements, "Implement the task", "policy must not alter task requirements");
+  assert.equal(sessions.get("ses_root").title, "Swarm: Implement the task",
+    "the slash command names the main swarm session without an agent-generated title");
   assert.equal(run.phase, "PLAN_REVIEW", "builder must wait for plan review");
   assert.equal(synthetics.length, 1);
   assert.equal(synthetics[0].sessionID, "ses_root");
@@ -459,6 +476,7 @@ async function scriptedRun(t, uiChanges) {
   assert.equal(await fs.readFile(path.join(directory, "PLAN.md"), "utf8"),
     "Implement the task and add guard regression tests.\n", "plan review leaves the supplied file unchanged");
   const builder = run.sessions.builder;
+  assert.equal(sessions.get(builder).title, "builder: Implement the task");
   assert.equal(prompts.length, 2);
   assert.equal(sessions.get("ses_root").agent, "orchestrator");
   const denied = { sessionID: builder, action: "edit", effect: "allow" };
@@ -483,7 +501,7 @@ async function scriptedRun(t, uiChanges) {
     type: "idle", id: "msg_builder_idle", outcome: "succeeded", time: { created: Date.now() },
   });
   // Recovery in a freshly loaded adapter is the same path used by the event consumer.
-  await cleanup();
+  await diagnosticReloadCleanup();
   const reloadedCleanup = await configure();
   t.after(reloadedCleanup);
   assert(subscriber.signal);

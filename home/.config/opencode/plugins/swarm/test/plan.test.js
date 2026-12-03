@@ -58,3 +58,43 @@ test("plan integrity hashes raw bytes and rejects lossy UTF-8 decoding", async t
   assert.notEqual(bom.sha256, plain.sha256, "byte changes must still invalidate the recorded plan");
   assert.equal(bom.sha256, createHash("sha256").update(withBom).digest("hex"));
 });
+
+test("authorization uses the symlink target and denial never opens the file", async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-plan-denial-")));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const target = path.join(directory, "target.md");
+  await fs.writeFile(target, "Synthetic plan");
+  await fs.symlink(target, path.join(directory, "plan.md"));
+  let opens = 0;
+  t.mock.method(fs, "open", async () => { opens++; throw new Error("must not open"); });
+  const denial = Object.assign(new Error("Synthetic denial"), { _tag: "ToolError" });
+  await assert.rejects(readPlan(directory, "plan.md", async file => {
+    assert.equal(file, target);
+    throw denial;
+  }), error => error === denial);
+  assert.equal(opens, 0);
+});
+
+test("filesystem and validation errors preserve stage and original cause", async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-plan-stages-")));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  await assert.rejects(readPlan(directory, "missing.md", async () => {}), error => {
+    assert.equal(error.stage, "resolve");
+    assert.equal(error.cause.code, "ENOENT");
+    return true;
+  });
+  const file = path.join(directory, "invalid.md");
+  await fs.writeFile(file, "\0binary");
+  await assert.rejects(readPlan(directory, file, async () => {}), error => {
+    assert.equal(error.stage, "validate");
+    assert.match(error.cause.message, /nonempty text/);
+    return true;
+  });
+  const denied = Object.assign(new Error("OS access failure"), { code: "EACCES" });
+  t.mock.method(fs, "open", async () => { throw denied; });
+  await assert.rejects(readPlan(directory, file, async () => {}), error => {
+    assert.equal(error.stage, "open");
+    assert.equal(error.cause, denied);
+    return true;
+  });
+});

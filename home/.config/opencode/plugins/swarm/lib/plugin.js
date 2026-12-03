@@ -1,10 +1,11 @@
 import { SwarmController } from "./controller.js"
 import { inputs } from "./protocol.js"
-import { acknowledgment, participantRole, statusView } from "./views.js"
+import { acknowledgment, enrollmentFailureView, participantRole, statusView } from "./views.js"
 import { repository } from "./snapshot.js"
 import { orchestratorInstructions } from "./instructions.js"
 import { planCommand } from "./plan.js"
 import { registerOperator } from "./operator.js"
+import { planFailureSummary } from "./plan-diagnostics.js"
 
 function readOnlyGit(command) {
   if (!/^[A-Za-z0-9_./:@^~+= -]+$/.test(command)) return false
@@ -108,6 +109,7 @@ export async function setup(ctx, dependencies = {}) {
           const input = planCommand(prompt.text)
           const previous = await ctx.session.get({ sessionID })
           const priorRun = await ctx.storage.get(gate.key)
+          const priorFailure = gate.lastPlanFailure?.id
           try {
             await ctx.session.switchAgent({ sessionID, agent: "orchestrator" })
             await gate.start(sessionID, input.task, prompt, input.plan)
@@ -120,12 +122,28 @@ export async function setup(ctx, dependencies = {}) {
               session.location.directory === previous.location.directory) {
               await ctx.session.switchAgent({ sessionID, agent: previous.agent })
             }
+            const failure = gate.lastPlanFailure
+            if (failure?.id !== priorFailure && failure?.sessionID === sessionID &&
+              failure?.trigger === "enrollment") {
+              // Explain the attempted read without replacing the SDK rejection.
+              await ctx.session.synthetic({ sessionID,
+                text: `${planFailureSummary(failure)} Use /swarm-plan-diagnostic for detailed evidence.`,
+              }).catch(() => {})
+            }
             throw error
           }
           await ctx.session.synthetic({
             sessionID,
             text: "Swarm plan enrolled for orchestrator review; implementation has not started. Answer any targeted clarification questions; the builder starts when the plan is clear. /swarm-status checks progress. After implementation starts and before completion, ordinary messages pause the workflow as requirement changes and /swarm-resume continues after clarification. After APPROVED, ordinary messages leave the completed run unchanged. /swarm-cancel stops the run. Successful completion saves the HTML summary in <repository-root>/.swarms/ and attempts to open it in the browser.",
           })
+        },
+      })
+      editor.add({
+        name: "swarm-plan-diagnostic",
+        description: "Read this session's latest failed-enrollment diagnostic, including after reload",
+        execute: async ({ sessionID }) => {
+          const diagnostic = await gate.enrollmentDiagnostic(sessionID)
+          await ctx.session.synthetic({ sessionID, text: JSON.stringify(enrollmentFailureView(diagnostic)) })
         },
       })
       for (const command of ["status", "resume", "cancel"]) {
@@ -168,6 +186,7 @@ export async function setup(ctx, dependencies = {}) {
       }
     })
     await ctx.permission.hook("evaluate", async event => {
+      gate.observePlanPermission(event)
       const state = await gate.inspect(event.sessionID)
       if (event.action === "subagent") {
         const session = await ctx.session.get({ sessionID: event.sessionID })

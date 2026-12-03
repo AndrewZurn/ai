@@ -62,6 +62,29 @@ function largeRun() {
   };
 }
 
+test("plan diagnostics are compact in status and detailed only in owner history", () => {
+  const run = largeRun();
+  const diagnostic = {
+    id: "plan_read_test", kind: "authorization", stage: "authorize", trigger: "recovery",
+    path: "/repo/PLAN.md", reference: "/repo/plan-link.md", agent: "orchestrator", action: "read",
+    sessionID: "ses_root", attribution: "unknown", privateField: "private-value",
+    error: { name: "Error", message: "Denied", data: "private-value" },
+    policy: { session: { available: true, rules: [{ action: "read", resource: "*", effect: "deny" }] } },
+  };
+  run.planReadFailure = diagnostic;
+  run.history.push({ at: 5, phase: "PLAN_READ_FAILED", diagnostic });
+  assert.equal(statusView(run).planReadFailure.id, diagnostic.id);
+  assert.equal(statusView(run).planReadFailure.policy, undefined);
+  assert.equal(acknowledgment(run, "status", "orchestrator").planReadFailure.id, diagnostic.id);
+  const detailed = contextDocument(run, "history", "orchestrator").events.at(-1).diagnostic;
+  assert.deepEqual(detailed.policy.session.rules, diagnostic.policy.session.rules);
+  assert.equal(detailed.reference, "/repo/plan-link.md");
+  assert.doesNotMatch(JSON.stringify(detailed), /private-value/);
+  assert.equal(contextDocument(run, "history", reviewers[0]).events.at(-1).diagnostic.policy, undefined);
+  delete run.planReadFailure;
+  assert.equal(statusView(run).planReadFailure, null);
+});
+
 function readAll(run, section, role = "orchestrator") {
   const pages = [];
   let cursor = "";

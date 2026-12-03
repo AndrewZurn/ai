@@ -3,6 +3,7 @@ import {
   requiredReviewers, requirementsDigest, requireThat, reviewRounds, roundReviewers,
 } from "./protocol.js";
 import { executiveSummaryInstructions } from "./instructions.js";
+import { diagnosticText, errorEvidence } from "./plan-diagnostics.js";
 
 export const contextPageLimit = 16_000;
 const preview = (value, limit = 240) => {
@@ -34,6 +35,34 @@ const reportView = value => ({
   findings: (value.findings ?? []).map(findingView),
 });
 const ownsAll = role => ["orchestrator", "builder"].includes(role);
+function planFailureView(value, detail = false) {
+  if (!value) return null;
+  const result = Object.fromEntries([
+    "id", "kind", "stage", "trigger", "agent", "action", "attribution",
+  ].filter(key => value[key] !== undefined).map(key => [key, diagnosticText(value[key], 128)]));
+  result.path = diagnosticText(value.path ?? value.reference, detail ? 1024 : 240);
+  if (!detail) return result;
+  return {
+    ...result, ...pick(value, ["at", "run", "phase", "sessionID"]),
+    reference: diagnosticText(value.reference, 1024), error: errorEvidence(value.error),
+    hook: value.hook ? pick(value.hook, ["observed", "point", "effect"]) : null,
+    policy: value.policy ? {
+      ...pick(value.policy, ["available", "capturedAfterFailure", "savedApprovals", "limitation"]),
+      ...Object.fromEntries(["session", "agent"].map(source => [source, value.policy[source] ? {
+        ...pick(value.policy[source], ["available", "total", "truncated"]),
+        rules: (value.policy[source].rules ?? []).slice(-32)
+          .map(rule => pick(rule, ["action", "resource", "effect"])),
+      } : null])),
+    } : null,
+  };
+}
+
+export function enrollmentFailureView(diagnostic) {
+  return {
+    phase: "ENROLLMENT_FAILED", planReadFailure: planFailureView(diagnostic, true),
+    nextAction: "No run was enrolled by this attempt. Inspect the read evidence before retrying /swarm.",
+  };
+}
 const reportsView = (reports, role) => Object.fromEntries(Object.entries(reports ?? {})
   .filter(([owner]) => ownsAll(role) || owner === role)
   .map(([owner, value]) => [owner, reportView(value)]));
@@ -82,6 +111,8 @@ export function statusView(run, role = "orchestrator", assignment = false) {
   const owned = findings.filter(finding => ownsAll(role) || finding.reviewer === role);
   return {
     id: run.id, phase: run.phase, round: run.round, maxRounds: run.maxRounds,
+    title: run.title ? preview(run.title, 240) : null,
+    titleError: run.titleError ? preview(run.titleError, 240) : null,
     contextRef: contextReference(run),
     candidate: run.candidate ? {
       ...pick(run.candidate, ["id", "digest"]),
@@ -121,6 +152,7 @@ export function statusView(run, role = "orchestrator", assignment = false) {
     reportRequest: requestView(run.reportRequest),
     reason: run.reason ? preview(run.reason, 600) : null,
     reportError: run.reportError ? preview(run.reportError, 600) : null,
+    planReadFailure: planFailureView(run.planReadFailure),
     rootStopRequired: Boolean(run.rootStopRequired),
     operatorStop: run.operatorStop ? pick(run.operatorStop, ["id", "action", "created"]) : null,
     stopFailures: {
@@ -152,6 +184,7 @@ export function acknowledgment(run, operation, role) {
     ...pick(statusView(run, role), [
       "id", "phase", "round", "contextRef", "requiredReviewers", "reviewerCount", "moreReviewers",
       "reason", "reportError", "blockCause", "htmlReport", "nextAction",
+      "planReadFailure",
     ]),
     candidate: run.candidate ? { id: run.candidate.id } : null,
   };
@@ -189,6 +222,7 @@ export function contextDocument(run, section, role) {
         ...pick(entry, [
           "at", "phase", "summary", "reason", "decision", "questions", "answers", "clarification",
         ]),
+        ...(entry.diagnostic ? { diagnostic: planFailureView(entry.diagnostic, ownsAll(role)) } : {}),
         ...(ownsAll(role) ? pick(entry, ["decisions"]) : {}),
         ...(entry.candidate ? {
           candidate: typeof entry.candidate === "string" ? entry.candidate : entry.candidate.id,

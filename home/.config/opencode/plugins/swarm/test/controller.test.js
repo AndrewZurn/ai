@@ -47,6 +47,7 @@ export function fixture(options = {}) {
         return structuredClone(sessions.get(sessionID));
       },
       context: async ({ sessionID }) => structuredClone(messages.get(sessionID) ?? []),
+      update: async ({ sessionID, title }) => { sessions.get(sessionID).title = title; },
       create: async input => {
         if (!sessions.has(input.id)) sessions.set(input.id, {
           ...input, location: { directory: "/repo" }, time: {},
@@ -154,6 +155,254 @@ export function fixture(options = {}) {
 export const candidateInput = responses => ({
   summary: "Implemented the task", evidence: "node --test: passed", responses: responses ?? [],
   ui: { changes: "none", evidence: "Only parser behavior changed; no UI surfaces." },
+});
+
+test("plan read context covers enrollment, transitions, status, recovery and resume", async () => {
+  const f = fixture({ autoPlan: false });
+  const calls = [];
+  f.ctx.permission.assert = async input => { if (input.action === "read") calls.push(input); };
+  await f.start();
+  await f.tool("status", {});
+  await f.tool("plan", planInput(f, { decision: "clarify", questions: ["Which fixtures?"] }));
+  await f.restart().reconcile();
+  await f.gate.control("ses_root", "interrupt");
+  await f.gate.control("ses_root", "resume");
+  for (const trigger of ["enrollment", "status", "transition:plan", "recovery", "resume"]) {
+    const call = calls.find(call => call.metadata.operation === trigger);
+    assert(call, trigger);
+    assert.equal(call.sessionID, "ses_root");
+    assert.equal(call.agent, "orchestrator");
+    assert.deepEqual(call.resources, ["/repo/PLAN.md"]);
+    assert.match(call.metadata.swarmPlanRead, /^plan_read_/);
+  }
+  assert.equal(new Set(calls.map(call => call.metadata.swarmPlanRead)).size, calls.length);
+  assert.equal(f.gate.planAuthorizations.size, 0);
+});
+
+test("reauthorization failures save current policy and survive recovery without repeated notices", async () => {
+  const f = fixture({ autoPlan: false });
+  await f.start();
+  const initialDeliveries = f.deliveries.size;
+  const currentRules = [{ action: "read", resource: "/repo/PLAN.md", effect: "deny" }];
+  f.sessions.get("ses_root").permissions = currentRules;
+  const denied = Object.assign(new Error("Synthetic policy denial token=synthetic-secret"), {
+    _tag: "ToolError", code: "DENIED", data: { secret: "private-error-body" },
+  });
+  f.ctx.permission.assert = async input => {
+    if (input.action === "read") throw denied;
+  };
+  await f.tool("status", {});
+  const blocked = f.state();
+  assert.equal(blocked.phase, "BLOCKED");
+  assert.equal(blocked.planReadFailure.kind, "authorization");
+  assert.equal(blocked.planReadFailure.stage, "authorize");
+  assert.equal(blocked.planReadFailure.attribution, "unknown");
+  assert.deepEqual(blocked.planReadFailure.policy.session.rules, currentRules);
+  assert.deepEqual(blocked.permissions, [{ action: "shell", resource: "git push*", effect: "deny" }]);
+  assert.equal(blocked.planReadFailure.hook.observed, false);
+  assert.doesNotMatch(JSON.stringify(blocked.planReadFailure), /synthetic-secret|private-error-body/);
+  assert.match(blocked.reason, /denying rule\/hook is not exposed/);
+  assert.equal(f.deliveries.size, initialDeliveries + 1);
+  await f.restart().reconcile();
+  await f.tool("status", {});
+  assert.deepEqual(f.state().planReadFailure, blocked.planReadFailure);
+  assert.deepEqual(f.state().blockCause, blocked.blockCause);
+  assert.equal(f.deliveries.size, initialDeliveries + 1);
+  await assert.rejects(f.gate.control("ses_root", "resume"), error => error === denied);
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.equal(f.state().planReadFailure.trigger, "resume");
+  assert.deepEqual(f.state().blockCause, blocked.blockCause);
+  assert.equal(f.deliveries.size, initialDeliveries + 1);
+  f.ctx.permission.assert = async () => {};
+  await f.gate.control("ses_root", "resume");
+  assert.equal(f.state().planReadFailure, null);
+  assert.equal(f.state().phase, "PLAN_REVIEW");
+  assert(f.state().history.some(entry => entry.diagnostic?.id === blocked.planReadFailure.id));
+});
+
+test("permission hook observations are correlated evidence, not final attribution", async () => {
+  const f = fixture({ autoPlan: false });
+  await f.start();
+  f.ctx.permission.assert = async input => {
+    if (input.action !== "read") return;
+    f.gate.observePlanPermission({ ...input, sessionID: "ses_unrelated", effect: "deny" });
+    f.gate.observePlanPermission({ ...input, effect: "allow" });
+    throw new Error("A later hook rejected the request");
+  };
+  await f.tool("status", {});
+  const diagnostic = f.state().planReadFailure;
+  assert.deepEqual(diagnostic.hook, { observed: true, point: "swarm-hook-entry", effect: "allow" });
+  assert.equal(diagnostic.attribution, "unknown");
+  assert.equal(f.gate.planAuthorizations.size, 0);
+});
+
+test("diagnostic inspection is bounded and cannot mask the permission error", async () => {
+  const f = fixture({ autoPlan: false, operationTimeout: 20 });
+  await f.start();
+  const denied = new Error("Original assertion failure");
+  f.ctx.permission.assert = async () => { throw denied; };
+  f.ctx.agent.get = async () => new Promise(() => {});
+  f.ctx.storage.set = async () => { throw new Error("Diagnostic storage unavailable"); };
+  await assert.rejects(f.gate.locked(() => f.gate.loadPlan("PLAN.md")), error => error === denied);
+  assert.equal(f.gate.lastPlanFailure.policy.agent.available, false);
+  assert.equal(f.gate.planAuthorizations.size, 0);
+});
+
+test("permission assertion timeouts have typed diagnostics and cannot dispatch work", async () => {
+  const f = fixture({ autoPlan: false, operationTimeout: 20 });
+  await f.start();
+  f.ctx.permission.assert = async () => new Promise(() => {});
+  await f.tool("status", {});
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.equal(f.state().planReadFailure.kind, "timeout");
+  assert.equal(f.state().planReadFailure.error.code, "SWARM_TIMEOUT");
+  assert.equal(f.sessions.size, 1);
+});
+
+test("enrollment evidence survives reload and is restricted to its caller and location", async () => {
+  const f = fixture({ autoPlan: false });
+  const denied = Object.assign(new Error("Synthetic denial"), { _tag: "Tool.Error" });
+  f.ctx.permission.assert = async () => { throw denied; };
+  await assert.rejects(f.start(), error => error === denied);
+  assert.equal(f.state(), undefined, "failed enrollment does not create a run");
+  const gate = f.restart();
+  f.sessions.get("ses_root").agent = "build";
+  const diagnostic = await gate.enrollmentDiagnostic("ses_root");
+  assert.equal(diagnostic.kind, "authorization");
+  assert.equal(diagnostic.error._tag, "Tool.Error");
+  assert.equal(diagnostic.policy.session.available, true);
+  assert.equal(f.deliveries.size, 0);
+  await assert.rejects(gate.enrollmentDiagnostic("ses_unrelated"), /No failed enrollment diagnostic/);
+  f.sessions.get("ses_root").location.directory = "/elsewhere";
+  await assert.rejects(gate.enrollmentDiagnostic("ses_root"), /moved to another location/);
+});
+
+test("a resume diagnostic-write failure cannot mask the original typed denial", async () => {
+  const f = fixture({ autoPlan: false });
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  const previous = f.state();
+  const denied = Object.assign(new Error("Original permission denial"), { _tag: "Tool.Error" });
+  f.ctx.permission.assert = async () => { throw denied; };
+  f.ctx.storage.set = async () => { throw new Error("Diagnostic storage failed"); };
+  await assert.rejects(f.gate.control("ses_root", "resume"), error => error === denied);
+  assert.deepEqual(f.state(), previous, "failed persistence leaves the run durably blocked");
+  assert.equal(f.gate.lastPlanFailure.kind, "authorization");
+});
+
+for (const interruption of ["reload", "cancel"]) {
+  test(`${interruption} during plan authorization cannot persist a false denial or dispatch`, async () => {
+    const f = fixture({ autoPlan: false });
+    await f.start();
+    const previous = f.state();
+    const entered = Promise.withResolvers();
+    f.ctx.permission.assert = async () => { entered.resolve(); return new Promise(() => {}); };
+    const checking = f.tool("status", {});
+    const rejected = assert.rejects(checking, error => {
+      assert.equal(error.code, interruption === "reload" ? "SWARM_RELOAD" : "SWARM_CANCELLED");
+      return true;
+    });
+    await entered.promise;
+    if (interruption === "reload") f.gate.close();
+    else f.gate.runtime.interrupt(previous.id);
+    await rejected;
+    assert.deepEqual(f.state(), previous);
+    assert.equal(f.gate.planAuthorizations.size, 0);
+  });
+}
+
+test("enrollment gives the main session, builder and reviewers descriptive task titles", async () => {
+  const f = fixture();
+  await f.start();
+  assert.equal(f.state().title, "Implement the feature");
+  assert.equal(f.sessions.get("ses_root").title, "Swarm: Implement the feature");
+  assert.equal(f.sessions.get(f.state().sessions.builder).title, "builder: Implement the feature");
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  for (const reviewer of reviewers)
+    assert.equal(f.sessions.get(f.state().sessions[reviewer]).title, `${reviewer}: Implement the feature`);
+});
+
+test("tool enrollment without task details names the run from its plan heading", async () => {
+  const f = fixture({ autoPlan: false, readPlan: async () => ({
+    content: "# Partner pipeline\n\nImplement the feature.",
+    path: "/repo/PLAN.md", sha256: "plan-title-hash",
+  }) });
+  await f.gate.tool("start", { task: "Implement the referenced plan.", plan: "PLAN.md" }, "ses_root");
+  assert.equal(f.sessions.get("ses_root").title, "Swarm: Partner pipeline");
+  assert.equal(f.state().title, "Partner pipeline");
+});
+
+test("resume, reused children and reload preserve later manual session titles", async () => {
+  const f = fixture();
+  const update = f.ctx.session.update;
+  let updates = 0;
+  f.ctx.session.update = async input => { updates++; return update(input); };
+  await f.start();
+  const builder = f.state().sessions.builder;
+  f.sessions.get("ses_root").title = "My partner pipeline notes";
+  f.sessions.get(builder).title = "Builder investigation";
+  await f.gate.externalPrompt("ses_root", "msg_title_clarification", { text: "Preserve the existing interface." });
+  await f.gate.control("ses_root", "resume");
+  await f.approvePlan();
+  await f.restart().reconcile();
+  assert.equal(f.sessions.get("ses_root").title, "My partner pipeline notes");
+  assert.equal(f.sessions.get(builder).title, "Builder investigation");
+  assert.equal(updates, 1);
+});
+
+test("rejected enrollment does not rename a session", async () => {
+  const f = fixture();
+  f.sessions.get("ses_root").title = "Existing custom title";
+  f.ctx.permission.assert = async () => { throw new Error("permission denied"); };
+  f.ctx.session.update = async () => { assert.fail("failed enrollment must not rename"); };
+  await assert.rejects(f.start(), /permission denied/);
+  assert.equal(f.sessions.get("ses_root").title, "Existing custom title");
+  assert.equal(f.state(), undefined);
+});
+
+for (const hanging of [false, true]) {
+  test(`${hanging ? "timed-out" : "failed"} title updates do not block enrollment or retry after reload`, async () => {
+    const f = fixture({ autoPlan: false, operationTimeout: 15 });
+    let updates = 0;
+    let updateSignal;
+    f.ctx.session.update = async (_, { signal }) => {
+      updates++;
+      updateSignal = signal;
+      if (hanging) return new Promise(() => {});
+      throw new Error("rename unavailable");
+    };
+    await f.start();
+    assert.equal(f.state().phase, "PLAN_REVIEW");
+    assert.match(f.state().titleError, hanging ? /session.update timed out/ : /rename unavailable/);
+    assert.equal(f.deliveries.size, 1, "plan review is dispatched despite a cosmetic failure");
+    if (hanging) assert.equal(updateSignal.aborted, true);
+    await f.restart().reconcile();
+    assert.equal(updates, 1);
+  });
+}
+
+test("cancellation during a title update is not swallowed as a cosmetic failure", async () => {
+  const f = fixture({ autoPlan: false });
+  const entered = Promise.withResolvers();
+  f.ctx.session.update = async () => { entered.resolve(); return new Promise(() => {}); };
+  const abort = new AbortController();
+  const enrolling = f.gate.start("ses_root", "Implement the feature", {}, "PLAN.md", abort.signal);
+  const rejected = assert.rejects(enrolling, /enrollment cancelled/);
+  await entered.promise;
+  abort.abort(new Error("enrollment cancelled"));
+  await rejected;
+  assert.equal(f.deliveries.size, 0);
+});
+
+test("legacy runs without a saved title retain the existing child naming fallback", async () => {
+  const f = fixture({ autoPlan: false });
+  await f.start();
+  const run = f.state();
+  delete run.title;
+  f.data.set(f.gate.key, run);
+  await f.tool("plan", planInput(f));
+  assert.equal(f.sessions.get(run.sessions.builder).title, `builder: ${run.id}`);
 });
 export const reportInput = (f, overrides = {}) => ({
   candidate: f.state().candidate.id, verdict: "approve", summary: "No findings",

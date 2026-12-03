@@ -59,12 +59,22 @@
   ],
   "lsp": {
     "kotlin-ls": {
-      "command": ["kotlin-lsp", "--stdio"],
-      "extensions": [".kt", ".kts"]
+      "command": [
+        "kotlin-lsp",
+        "--stdio"
+      ],
+      "extensions": [
+        ".kt",
+        ".kts"
+      ]
     },
     "jdtls": {
-      "command": ["jdtls"],
-      "extensions": [".java"]
+      "command": [
+        "jdtls"
+      ],
+      "extensions": [
+        ".java"
+      ]
     }
   },
   "mcp": {
@@ -84,7 +94,9 @@
           "npx",
           "-y",
           "@playwright/mcp@latest",
-          "--isolated"
+          "--isolated",
+          "--output-dir",
+          "/Users/andrewzurn/Library/Caches/opencode/browser-evidence"
         ],
         "disabled": false
       }

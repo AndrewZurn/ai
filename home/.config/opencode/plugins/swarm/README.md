@@ -65,6 +65,13 @@ The plan must be a readable nonempty UTF-8 text file no larger than 1 MiB.
 Plan identity hashes the original bytes, not normalized text. Plan reads
 respect the orchestrator's read permissions. Optional task details default to
 "Implement the referenced plan."
+New runs name the main session `Swarm: <task>` and child sessions `<role>: <task>`.
+The short label comes from the task's first line, or the first Markdown heading
+in the plan (then its filename) when task details are omitted. Labels are limited
+to 80 characters. Main-session naming has a five-second limit and is attempted
+once after durable enrollment;
+recovery/resume and reused child sessions preserve later manual renames. A failed
+or timed-out rename does not block the run; `swarm_status` exposes `titleError`.
 Enrollment failures before a new run is created restore the session's previous
 agent; failures after durable enrollment keep the orchestrator for recovery.
 It also supplies standard orchestrator system instructions: plugin-owned
@@ -101,6 +108,68 @@ report. New preflight input or changed plan content invalidates the review
 request. Changed/unreadable plans after implementation block the run; resume
 requires renewed plan review when requirements changed. Preflight consumes no
 candidate rounds. Legacy runs without a plan must be restarted with `--plan`.
+
+### Diagnose plan-read failures
+
+`swarm_status` includes a compact `planReadFailure`: a correlation ID, failure
+kind and stage, triggering operation, authorization agent/action, and plan path.
+The orchestrator and builder can read the detailed `PLAN_READ_FAILED` event in
+`swarm_context`'s paginated `history` section. It records the root session,
+requested/canonical paths, bounded error type/code/message/cause evidence, and
+available current agent/session read rules captured **after** the failure.
+Rules retain their order; snapshots retain at most 32 relevant rules per source
+and explicitly report truncation. They do not replace the host's evaluator.
+
+Failure kinds distinguish authorization, filesystem, validation, timeout,
+cancellation/reload, and unknown failures. Cancellation or unload of the owning
+transaction propagates without writing a false authorization blocker. A timeout
+can block the run, but is labeled as a timeout, not a denial. Enrollment failures
+save the latest diagnostic separately from any run and the `/swarm` command adds
+a short explanatory notice without starting a model turn. Use
+`/swarm-plan-diagnostic` in the failed enrollment's session to read its detailed
+error, policy and hook evidence, including after reload and restoration of the
+previous agent. Inspection checks the recorded session and its current location;
+other sessions and moved sessions cannot read it. It does not enroll a run,
+reauthorize a plan read, or wake a model. SDK permission errors
+are rethrown unchanged. No failed read dispatches a builder or reviewer.
+
+The diagnostic also notes whether the request reached the swarm permission hook
+and the effect seen **at that hook's entry**. Explicit configured denies skip
+hooks; later hooks and host policies can still change an observed allow/ask.
+The documented plugin inspection API does not expose the winning rule, a final
+hook trace, or saved-approval inspection. Attribution therefore remains
+`unknown`; captured rules or a missing hook observation are not proof of a cause.
+Inspect the recorded evidence and current host policy rather than changing file
+permissions based only on `Permission denied: read`.
+
+Diagnostics omit stacks, arbitrary error/configuration fields, and plan contents.
+Common credential forms in text are redacted. Treat diagnostics as local private
+data: free-form messages and paths still need inspection before sharing.
+Inspection is best-effort and bounded; its failure does not replace the original
+read error. Status/recovery preserve the first blocking cause and do not repeat
+the failed read while blocked. A failed explicit resume records fresh evidence
+without dispatching; a successful resume clears the current diagnostic while
+retaining its history. Read authorization, plan pinning and approvals are never
+bypassed. Existing saved runs need no migration.
+
+Run the provider-free unit/scripted suite with:
+
+```sh
+node --test home/.config/opencode/plugins/swarm/test/*.test.js
+```
+
+The opt-in real-permission test needs an already installed OpenCode V2 executable:
+
+```sh
+SWARM_PERMISSION_INTEGRATION=1 node --test home/.config/opencode/plugins/swarm/test/permission-integration.test.js
+```
+
+It creates temporary HOME/config/data directories, copies the local loader into
+a fixture plugin, and starts/restarts only its own loopback servers. It exercises
+real session policy and permission hooks against a persisted synthetic plan,
+without model calls, real credentials, package installs, or shared-service
+changes. `SWARM_OPENCODE_BIN` can select an installed executable. The normal
+suite skips this test unless explicitly enabled.
 
 ```text
 /swarm-status

@@ -6,6 +6,10 @@ const state = globalThis[Symbol.for("opencode.swarm.runtime")] ??= {
   queues: new Map(), admissions: new Set(), scope: new AsyncLocalStorage(),
 };
 
+function operationError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
 export class ControllerRuntime {
   constructor(key, timeout = 60_000) {
     if (!Number.isFinite(timeout) || timeout <= 0) throw new Error("Invalid operation timeout.");
@@ -25,7 +29,7 @@ export class ControllerRuntime {
   }
 
   close() {
-    this.lifetime.abort(new Error("Swarm plugin unloaded; retry after reload."));
+    this.lifetime.abort(operationError("SWARM_RELOAD", "Swarm plugin unloaded; retry after reload."));
   }
 
   bind(runID) {
@@ -36,7 +40,7 @@ export class ControllerRuntime {
   interrupt(runID) {
     const active = state.queues.get(this.key)?.active;
     if (!runID || active?.runID !== runID) return false;
-    active.controller.abort(new Error("Swarm operation cancelled by the user."));
+    active.controller.abort(operationError("SWARM_CANCELLED", "Swarm operation cancelled by the user."));
     return true;
   }
 
@@ -72,7 +76,7 @@ export class ControllerRuntime {
       this.signal(), deadline.signal, ...(callerSignal ? [callerSignal] : []),
     ]);
     const timer = setTimeout(() => deadline.abort(
-      new Error(`Swarm ${label} timed out after ${this.timeout}ms.`),
+      operationError("SWARM_TIMEOUT", `Swarm ${label} timed out after ${this.timeout}ms.`),
     ), this.timeout);
     let onAbort;
     try {
@@ -105,7 +109,7 @@ export class ControllerRuntime {
 
   context(ctx) {
     const bounded = {
-      session: new Set(["get", "context", "create", "prompt", "interrupt"]),
+      session: new Set(["get", "context", "create", "prompt", "interrupt", "update"]),
       agent: new Set(["get"]),
       permission: new Set(["assert"]),
       storage: new Set(["get"]),
@@ -130,7 +134,7 @@ export class ControllerRuntime {
                     ? AbortSignal.any([signal, options.signal]) : signal,
                 }),
               domain === "session" && ["create", "prompt"].includes(method)
-                ? input.sessionID ?? input.id : undefined);
+                ? input.sessionID ?? input.id : undefined, options.signal);
           },
         });
       },
