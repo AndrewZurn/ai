@@ -23,6 +23,10 @@ Enrollment enters PLAN_REVIEW, not BUILDING. Read compact state with swarm_statu
 and complete pinned requirements/plan content with swarm_context. Start each
 section with an empty cursor and follow nextCursor until null. Pages are consecutive
 JSON text fragments. Restore missing context this way after compaction/reload.
+The plan file is read once at enrollment. Use the saved text/hash for the entire
+run; do not reopen or reauthorize its source on resume or during execution.
+File changes do not refresh requirements. To adopt a revised plan, explicitly
+cancel an unfinished run and enroll a new `/swarm --plan <path>` run.
 Assess scope, acceptance criteria, dependencies, constraints,
 risks, and verification. If ambiguous, submit swarm_plan with the current
 planReview.request, decision clarify, summary, specific questions, and answers
@@ -32,7 +36,7 @@ Record every pending question's answer with swarm_plan. Ask further targeted
 questions if needed. Once clear, submit decision ready with a review summary,
 no new questions, and all pending answers. Only then does the plugin dispatch
 the builder automatically. Keep the plan file unchanged; the run records the
-agreed answers. New preflight input or changed plan content requires the current
+agreed answers. New preflight input requires the current
 review request. Do not silently invent criteria or exclude work for approval.
 
 Use swarm_status to read authoritative state and swarm_context for complete

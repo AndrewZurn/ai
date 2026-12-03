@@ -63,6 +63,8 @@ test("standard instructions include reusable workflow policy without seeded-eval
     /final response must link htmlReport\.path.*candidate ID, review rounds, test evidence.*limitations/,
     /Do not claim checks that were not run/,
     /use \/swarm-status rather than a conversational status question/,
+    /plan file is read once at enrollment/,
+    /do not reopen or reauthorize the source file/,
     /Messages starting with btw: or question:.*case-insensitive.*leading whitespace.*side questions in every phase/,
     /answer without changing the plan, requirements, approvals, or workflow state/,
     /Do not treat them as implementation requests or clarification answers/,

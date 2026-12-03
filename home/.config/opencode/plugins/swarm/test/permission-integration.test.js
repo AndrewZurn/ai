@@ -14,7 +14,7 @@ const exec = promisify(execFile);
 
 // Opt-in: this starts only test-owned servers, never the managed/shared service.
 // The executable must already be installed. No providers or packages are used.
-test("real permission evaluation reauthorizes a persisted plan after service restart", {
+test("a real host pins the plan across restart and resume while enforcing initial read permissions", {
   skip: process.env.SWARM_PERMISSION_INTEGRATION !== "1", timeout: 90_000,
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-permission-live-")));
@@ -38,7 +38,17 @@ import { SwarmController } from "./lib/controller.js";
 export default Plugin.define({
   id: "swarm-permission-probe",
   async setup(ctx) {
-    const gate = new SwarmController(ctx, ctx.location.directory, { operationTimeout: 3000 });
+    // Suppress only model prompt admission. Sessions, storage, authorization,
+    // hooks and the production enrollment/recovery/resume paths remain real.
+    const gate = new SwarmController({
+      ...ctx, session: { ...ctx.session, prompt: async input => input },
+    }, ctx.location.directory, {
+      operationTimeout: 3000,
+      workflow: { version: 1, reviewers: { reviewer: { required: true, description: "Synthetic reviewer." } } },
+    });
+    let reads = 0;
+    const readPlan = gate.readPlan;
+    gate.readPlan = (...args) => { reads++; return readPlan(...args); };
     await ctx.permission.hook("evaluate", event => {
       gate.observePlanPermission(event);
       if (event.action === "read" && mode === "hook") {
@@ -52,26 +62,29 @@ export default Plugin.define({
       async execute({ sessionID, prompt }) {
         mode = prompt.text;
         let result;
-        // The fixture only calls the production loader. Authorization, hooks,
-        // session rules and durable storage are the real installed host APIs.
-        await gate.locked(async () => {
-          const previous = await ctx.storage.get("pinned");
-          try {
-            const plan = await gate.loadPlan("PLAN.md", { sessionID, enrollment: true });
-            if (previous && previous.sha256 !== plan.sha256) throw new Error("Pinned plan changed");
-            await ctx.storage.set("pinned", { sha256: plan.sha256, sessionID });
-            result = { allowed: true, recovered: Boolean(previous), sha256: plan.sha256 };
-          } catch {
-            result = { allowed: false, recovered: Boolean(previous), diagnostic: gate.lastPlanFailure };
+        try {
+          let run;
+          if (mode === "recover") {
+            await gate.reconcile();
+            run = await gate.tool("status", {}, sessionID);
+          } else if (mode === "resume") {
+            await gate.control(sessionID, "interrupt");
+            run = await gate.control(sessionID, "resume");
+          } else if (mode === "cancel") {
+            run = await gate.control(sessionID, "cancel");
+          } else {
+            run = await gate.start(sessionID, "Synthetic pinned-plan test", {}, "PLAN.md");
           }
-        }, undefined, true, previousTrigger(mode));
+          result = { allowed: true, plan: run.plan, phase: run.phase, reads };
+        } catch {
+          result = { allowed: false, diagnostic: gate.lastPlanFailure, reads };
+        }
         await fs.writeFile(path.join(ctx.location.directory, "result.json"), JSON.stringify(result));
       },
     }));
     return () => gate.close();
   },
 });
-function previousTrigger(mode) { return mode === "allow" ? "enrollment" : "resume"; }
 `);
   const config = path.join(home, ".config", "opencode");
   await fs.mkdir(config, { recursive: true });
@@ -79,7 +92,10 @@ function previousTrigger(mode) { return mode === "allow" ? "enrollment" : "resum
   await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify({
     plugins: ["./probe"], snapshots: false,
     policies: [{ action: "provider.use", resource: "*", effect: "deny" }],
-    agents: { orchestrator: { mode: "primary", permissions: [{ action: "read", resource: "*", effect: "allow" }] } },
+    agents: {
+      orchestrator: { mode: "primary", permissions: [{ action: "read", resource: "*", effect: "allow" }] },
+      builder: { mode: "subagent" }, reviewer: { mode: "subagent" },
+    },
   }));
   // Do not inherit API keys, auth state, service registration, or user config.
   const env = {
@@ -153,13 +169,25 @@ function previousTrigger(mode) { return mode === "allow" ? "enrollment" : "resum
   const session = (await api("POST", "/api/session", { agent: "orchestrator" })).data;
   const initial = await probe(session.id, "allow");
   assert.equal(initial.allowed, true);
-  assert.equal(initial.recovered, false);
+  assert.equal(initial.reads, 1);
+  assert.equal(initial.phase, "PLAN_REVIEW");
+  await api("PATCH", `/api/session/${session.id}`, {
+    permissions: [{ action: "read", resource: "*", effect: "deny" }],
+  });
+  await fs.unlink(path.join(project, "PLAN.md"));
   await stop();
   await start();
-  const recovered = await probe(session.id, "allow");
+  const recovered = await probe(session.id, "recover");
   assert.equal(recovered.allowed, true);
-  assert.equal(recovered.recovered, true);
-  assert.equal(recovered.sha256, initial.sha256);
+  assert.equal(recovered.reads, 0);
+  assert.deepEqual(recovered.plan, initial.plan);
+  const resumed = await probe(session.id, "resume");
+  assert.equal(resumed.allowed, true);
+  assert.equal(resumed.reads, 0);
+  assert.deepEqual(resumed.plan, initial.plan);
+  assert.equal((await probe(session.id, "cancel")).phase, "CANCELLED");
+  await fs.writeFile(path.join(project, "PLAN.md"), "# New plan requires fresh authorization");
+  await api("PATCH", `/api/session/${session.id}`, { permissions: [] });
   const hooked = await probe(session.id, "hook");
   assert.equal(hooked.allowed, false);
   assert.equal(hooked.diagnostic.kind, "authorization");
@@ -178,7 +206,7 @@ function previousTrigger(mode) { return mode === "allow" ? "enrollment" : "resum
     if (!request) await delay(100);
   }
   assert(request, "the real evaluator must publish an ask request");
-  assert.equal(request.metadata.operation, "resume");
+  assert.equal(request.metadata.operation, "enrollment");
   await api("POST", `/api/session/${session.id}/permission/${request.id}/reply`, {
     decision: "reject", message: "Synthetic user rejection",
   });
@@ -193,7 +221,7 @@ function previousTrigger(mode) { return mode === "allow" ? "enrollment" : "resum
   await start();
   const denied = await probe(session.id, "deny");
   assert.equal(denied.allowed, false);
-  assert.equal(denied.recovered, true);
+  assert.equal(denied.reads, 1, "new enrollment still attempts its one initial read");
   assert.equal(denied.diagnostic.hook.observed, false, "configured deny skips hooks");
   assert.equal(denied.diagnostic.kind, "authorization");
   assert.equal(denied.diagnostic.policy.session.rules.at(-1).effect, "deny");

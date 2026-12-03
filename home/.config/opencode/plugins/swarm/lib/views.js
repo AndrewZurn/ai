@@ -281,6 +281,7 @@ export function packet(run, role) {
   return [
     `Swarm run ${run.id}. Role: ${role}. Phase: ${run.phase}.`,
     "Use the shared durable ledger through swarm_status (compact state) and swarm_context (bounded detail pages). Do not launch agents yourself.",
+    "The plan is pinned to its enrollment snapshot for this entire run. Read its saved text through swarm_context; do not reopen or reauthorize the source file, including after resume or reload. A revised plan requires explicit new enrollment, not automatic refresh.",
     "Only the controller can declare APPROVED. End your turn after a ready plan review, reviewer selection, candidate, triage, review report, or HTML submission. After a clarify submission, ask the recorded questions using the question tool.",
     `Working directory: ${run.directory}`,
     "Current assignment and reusable context reference:",

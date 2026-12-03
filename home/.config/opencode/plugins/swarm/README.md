@@ -62,8 +62,10 @@ conversation and command attachments, persists the task and complete plan text,
 and dispatches the orchestrator for plan review. The plan path is required,
 relative to the repository root or absolute; quote paths containing spaces.
 The plan must be a readable nonempty UTF-8 text file no larger than 1 MiB.
-Plan identity hashes the original bytes, not normalized text. Plan reads
-respect the orchestrator's read permissions. Optional task details default to
+Plan identity hashes the original bytes, not normalized text. The plan file is
+read and authorized once, at enrollment, under the orchestrator's permissions.
+All later work uses the saved snapshot; resume, reload, recovery and reporting
+do not reopen or reauthorize the source file. Optional task details default to
 "Implement the referenced plan."
 New runs name the main session `Swarm: <task>` and child sessions `<role>: <task>`.
 The short label comes from the task's first line, or the first Markdown heading
@@ -104,17 +106,20 @@ work. Further clarification rounds are allowed.
 Once clear, the orchestrator records its review summary and answers and the
 plugin automatically releases the builder. The plan is not edited. Its pinned
 path/content/hash and clarification history go to participants and the HTML
-report. New preflight input or changed plan content invalidates the review
-request. Changed/unreadable plans after implementation block the run; resume
-requires renewed plan review when requirements changed. Preflight consumes no
-candidate rounds. Legacy runs without a plan must be restarted with `--plan`.
+report. The snapshot stays pinned for the entire run, including when its source
+is edited, removed, retargeted or becomes unreadable. To adopt revised plan text,
+cancel an unfinished run and explicitly enroll a new `/swarm --plan <path>` run;
+there is no implicit refresh. New preflight user input still invalidates the
+review request, and changed user requirements require renewed plan review.
+Preflight consumes no candidate rounds. Legacy runs with a saved snapshot reuse
+it, including after old plan-read blockers; runs without one must be restarted.
+Normal repository candidate checks remain unchanged: a plan file included in a
+candidate is still protected as a repository file, not reloaded as requirements.
 
 ### Diagnose plan-read failures
 
-`swarm_status` includes a compact `planReadFailure`: a correlation ID, failure
-kind and stage, triggering operation, authorization agent/action, and plan path.
-The orchestrator and builder can read the detailed `PLAN_READ_FAILED` event in
-`swarm_context`'s paginated `history` section. It records the root session,
+Initial enrollment failures record a correlation ID, failure kind/stage,
+authorization agent/action and plan path. The diagnostic records the root session,
 requested/canonical paths, bounded error type/code/message/cause evidence, and
 available current agent/session read rules captured **after** the failure.
 Rules retain their order; snapshots retain at most 32 relevant rules per source
@@ -123,7 +128,7 @@ and explicitly report truncation. They do not replace the host's evaluator.
 Failure kinds distinguish authorization, filesystem, validation, timeout,
 cancellation/reload, and unknown failures. Cancellation or unload of the owning
 transaction propagates without writing a false authorization blocker. A timeout
-can block the run, but is labeled as a timeout, not a denial. Enrollment failures
+prevents enrollment and is labeled as a timeout, not a denial. Enrollment failures
 save the latest diagnostic separately from any run and the `/swarm` command adds
 a short explanatory notice without starting a model turn. Use
 `/swarm-plan-diagnostic` in the failed enrollment's session to read its detailed
@@ -146,11 +151,11 @@ Diagnostics omit stacks, arbitrary error/configuration fields, and plan contents
 Common credential forms in text are redacted. Treat diagnostics as local private
 data: free-form messages and paths still need inspection before sharing.
 Inspection is best-effort and bounded; its failure does not replace the original
-read error. Status/recovery preserve the first blocking cause and do not repeat
-the failed read while blocked. A failed explicit resume records fresh evidence
-without dispatching; a successful resume clears the current diagnostic while
-retaining its history. Read authorization, plan pinning and approvals are never
-bypassed. Existing saved runs need no migration.
+read error. Existing runs can still expose legacy `planReadFailure` summaries in
+status and `PLAN_READ_FAILED` history events. They remain blocked until explicit
+resume, which uses the saved plan without another read and clears the current
+diagnostic while retaining history. Initial read authorization, candidate checks
+and reviewer approvals remain enforced. Existing saved runs need no migration.
 
 Run the provider-free unit/scripted suite with:
 
@@ -164,10 +169,12 @@ The opt-in real-permission test needs an already installed OpenCode V2 executabl
 SWARM_PERMISSION_INTEGRATION=1 node --test home/.config/opencode/plugins/swarm/test/permission-integration.test.js
 ```
 
-It creates temporary HOME/config/data directories, copies the local loader into
-a fixture plugin, and starts/restarts only its own loopback servers. It exercises
-real session policy and permission hooks against a persisted synthetic plan,
-without model calls, real credentials, package installs, or shared-service
+It creates temporary HOME/config/data directories, copies the local controller
+into a fixture plugin, and starts/restarts only its own loopback servers. It
+checks initial read authorization with real session policy and permission hooks,
+then recovers/resumes a saved plan after deleting its source and denying reads.
+Only model prompt admission is stubbed. There are no model calls, real
+credentials, package installs, or shared-service
 changes. `SWARM_OPENCODE_BIN` can select an installed executable. The normal
 suite skips this test unless explicitly enabled.
 
@@ -195,8 +202,8 @@ suite skips this test unless explicitly enabled.
   plan, requirements, approvals, and workflow state unchanged. Their attached files
   and skills are not added to the run. They do not answer pending plan questions
   or request implementation changes; send those without a prefix. Existing
-  blockers remain blocked, and plan/candidate file changes still invalidate
-  approval through the normal checks.
+  blockers remain blocked, and candidate file changes still invalidate approval
+  through the normal checks. The saved plan is not refreshed from disk.
 - In `PLAN_REVIEW`/`CLARIFYING`, ordinary answers are recorded for the orchestrator
   and do not require resume. After implementation starts and before completion,
   new user prompts become clarifications and block the run,

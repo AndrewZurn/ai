@@ -273,6 +273,10 @@ root and use `/swarm --plan docs/plan.md [task and acceptance criteria]`.
 The plan file is required. The orchestrator reviews it and asks targeted
 questions before any builder starts. Answers are recorded without editing the
 plan; implementation starts automatically once the plan is clear.
+The plugin reads and authorizes the plan file once at enrollment, then uses its
+saved text/hash throughout execution, recovery and resume. Source-file changes
+do not refresh requirements. To adopt a revised plan, cancel an unfinished run
+and explicitly start a new `/swarm --plan <path>` run.
 Use `/swarm-status`, `/swarm-resume`, and `/swarm-cancel` to inspect or control
 the run. Status, resume, and handoffs reuse compact views of one durable ledger;
 agents retrieve full requirements and evidence in bounded `swarm_context` pages.
