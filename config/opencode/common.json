@@ -84,7 +84,9 @@
         "command": [
           "npx",
           "-y",
-          "@playwright/mcp@latest"
+          "@playwright/mcp@latest",
+          "--output-dir",
+          "{env:HOME}/.cache/opencode/browser-evidence/playwright"
         ],
         "disabled": false
       },
@@ -96,7 +98,7 @@
           "@playwright/mcp@latest",
           "--isolated",
           "--output-dir",
-          "/Users/andrewzurn/Library/Caches/opencode/browser-evidence"
+          "{env:HOME}/.cache/opencode/browser-evidence/ui-browser"
         ],
         "disabled": false
       }

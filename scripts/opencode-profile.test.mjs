@@ -526,11 +526,19 @@ for (const profile of ["personal", "work"]) {
     success(f.run(["--setup", profile]));
     assert.deepEqual(f.config().mcp.servers.playwright, {
       type: "local",
-      command: ["npx", "-y", "@playwright/mcp@latest"],
+      command: [
+        "npx", "-y", "@playwright/mcp@latest",
+        "--output-dir", "{env:HOME}/.cache/opencode/browser-evidence/playwright",
+      ],
       disabled: false,
     });
     assert.deepEqual(f.config().mcp.servers["ui-browser"], {
-      type: "local", command: ["npx", "-y", "@playwright/mcp@latest", "--isolated"], disabled: false,
+      type: "local",
+      command: [
+        "npx", "-y", "@playwright/mcp@latest", "--isolated",
+        "--output-dir", "{env:HOME}/.cache/opencode/browser-evidence/ui-browser",
+      ],
+      disabled: false,
     });
   });
 }

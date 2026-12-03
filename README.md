@@ -126,6 +126,11 @@ download the package on first use; setup itself does not install or start it.
 The `playwright` server uses a separate persistent browser profile, not your
 regular browser session. The `ui-browser` server adds `--isolated` for independent
 UI-specialist checks while the test engineer uses `playwright` in parallel.
+Both servers use separate `--output-dir` paths under
+`{env:HOME}/.cache/opencode/browser-evidence/`, with a subdirectory named for each
+server. OpenCode expands `HOME` on each machine, without requiring a shared
+system directory or elevated permissions. Screenshots without an explicit
+filename stay outside the project checkout.
 Use `/mcps` to check their connections.
 
 Work keeps the Snyk (`synk`), Lucid, and Datadog MCP servers disabled and blocks the Go usage plugin.
