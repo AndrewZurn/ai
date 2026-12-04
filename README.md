@@ -117,7 +117,12 @@ entitlements, live model availability, or the complete OpenCode schema.
 | Profile | Defaults | Allowed providers |
 | --- | --- | --- |
 | `personal` | Current Go build/plan models; Go reviewer | `opencode-go`, `mlx`, `local-llama`, `ollama`, `lmstudio`, `vllm` |
-| `work` | OpenAI build/plan; existing OpenAI reviewer | `openai`, `github-copilot` |
+| `work` | GPT-6.2 Astra/Sol; GPT-6 Luna build/test | `openai`, `github-copilot` |
+
+Work uses GPT-6.2 Astra for `plan`, `orchestrator`, and `adversarial-reviewer`.
+GPT-6.2 Sol is the default and serves `ui-design-reviewer` and
+`specification-reviewer`. `build`, `builder`, and `test-engineer` retain
+GPT-6 Luna. Existing reasoning levels are unchanged.
 
 Both profiles enable local [Playwright MCP](https://github.com/microsoft/playwright-mcp)
 servers through `npx -y @playwright/mcp@latest`. OpenCode starts them automatically

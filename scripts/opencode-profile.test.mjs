@@ -179,23 +179,31 @@ test("profile plugin overrides replace the shared plugin array", t => {
   success(f.run(["--profile-status"]));
 });
 
-test("work retains the exact OpenAI swarm models previously pinned in Markdown", t => {
+test("work renders GPT-6.2 Astra and Sol assignments while retaining Luna models", t => {
   const f = fixture(t);
   const expected = {
-    orchestrator: "openai/gpt-6.1-sol#high",
+    build: "openai/gpt-6-luna#max",
+    plan: "openai/gpt-6.2-astra#xhigh",
+    orchestrator: "openai/gpt-6.2-astra#high",
     builder: "openai/gpt-6-luna#max",
     "test-engineer": "openai/gpt-6-luna#max",
-    "ui-design-reviewer": "openai/gpt-6.1-sol#medium",
-    "specification-reviewer": "openai/gpt-6.1-sol#medium",
-    "adversarial-reviewer": "openai/gpt-6.1-sol#xhigh",
+    "ui-design-reviewer": "openai/gpt-6.2-sol#medium",
+    "specification-reviewer": "openai/gpt-6.2-sol#medium",
+    "adversarial-reviewer": "openai/gpt-6.2-astra#xhigh",
   };
   const profile = JSON.parse(fs.readFileSync(f.profileFile("work"), "utf8"));
   success(f.run(["--setup", "work"]));
+  assert.equal(profile.config.model, "openai/gpt-6.2-sol");
+  assert.equal(f.config().model, "openai/gpt-6.2-sol");
   for (const [id, model] of Object.entries(expected)) {
     assert.equal(profile.config.agents[id].model, model, `${id}: work profile`);
-    const text = fs.readFileSync(path.join(f.configDir, "agents", `${id}.md`), "utf8");
-    assert.equal(agentModel(text), model, `${id}: generated Markdown`);
     assert.equal(f.config().agents[id].model, model, `${id}: generated JSON`);
+  }
+  for (const file of fs.readdirSync(path.join(f.repo, "home/.config/opencode/agents"))) {
+    const id = path.basename(file, ".md");
+    const text = fs.readFileSync(path.join(f.configDir, "agents", file), "utf8");
+    assert.equal(agentModel(text), expected[id] ?? "openai/gpt-6.2-sol",
+      `${id}: generated Markdown`);
   }
 });
 
