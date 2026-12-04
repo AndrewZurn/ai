@@ -8,6 +8,7 @@
       "options": {
         "timeoutMinutes": 60,
         "operationTimeoutSeconds": 300,
+        "maxSubagentRetries": 3,
         "candidateIgnore": [
           "**/.playwright-mcp/**",
           "**/.playwright-cli/**",

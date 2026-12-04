@@ -62,6 +62,7 @@ export class SwarmController {
     this.snapshot = options.snapshot ?? snapshot;
     this.now = options.now ?? Date.now;
     this.maxRounds = options.maxRounds ?? 5;
+    this.maxSubagentRetries = options.maxSubagentRetries === undefined ? 3 : options.maxSubagentRetries;
     this.timeout = options.timeout ?? 30 * 60 * 1000;
     this.writeReport = options.writeReport ?? writeReport;
     this.openReport = options.openReport ?? openReport;
@@ -80,6 +81,7 @@ export class SwarmController {
       this.candidateIgnoreError = error;
     }
     requireThat(Number.isInteger(this.maxRounds) && this.maxRounds > 0 &&
+      Number.isSafeInteger(this.maxSubagentRetries) && this.maxSubagentRetries >= 0 &&
       Number.isFinite(this.timeout) && this.timeout > 0, "Invalid swarm limits.");
   }
 
@@ -163,6 +165,51 @@ export class SwarmController {
     // belongs to this turn even if compaction removed the original prompt.
     const idle = (await this.messages(job.sessionID, "idle"))[0];
     if (job.sent && idle?.id !== job.priorIdleID) return idle;
+  }
+
+  async retryParticipant(job, completion) {
+    // Never repeat committed submissions or mistake a user stop for an error.
+    const error = completion.error;
+    const transientStatus = error?.status === 408 || error?.status === 429 ||
+      (error?.status >= 500 && error?.status <= 599);
+    const stopped = /abort|cancel|interrupt|permission|denied|auth/i.test(error?.type ?? "");
+    const permanentStatus = error?.status >= 400 && error?.status < 500 && !transientStatus;
+    if (job.done || stopped || permanentStatus ||
+      (completion.outcome === "interrupted" && !transientStatus)) return false;
+    // Legacy runs keep their original fail-closed behavior. Limits are frozen
+    // at enrollment and resume never replenishes the shared budget.
+    const used = this.run.subagentRetriesUsed ?? 0;
+    if (used >= (this.run.maxSubagentRetries ?? 0)) return false;
+    if (this.runtime.pending(job.sessionID).length) return false;
+    await this.authorize(job.sessionID, [job.role]);
+    await this.authorizeReviewers([job.role]);
+    await this.checkCandidate();
+    if (terminal(this.run.phase) || this.now() >= job.deadline) return false;
+    const session = await this.ctx.session.get({ sessionID: job.sessionID });
+    if (session.time.busy > (session.time.idle ?? 0) ||
+      this.runtime.pending(job.sessionID).length) return false;
+    job.finished = true;
+    job.cancelled = true;
+    job.completionID = completion.id;
+    job.failure = {
+      outcome: completion.outcome,
+      ...(error ? { type: diagnosticText(error.type, 128),
+        message: diagnosticText(error.message, 600), status: error.status } : {}),
+    };
+    this.run.subagentRetriesUsed = used + 1;
+    await this.enqueue(job.role);
+    const retry = this.job(job.role);
+    retry.retryOf = job.id;
+    retry.deadline = job.deadline;
+    retry.text += `\nExecution retry ${used + 1}/${this.run.maxSubagentRetries}: the previous turn ${completion.outcome}. Continue from the saved ledger and current files; preserve partial work and do not repeat external side effects.`;
+    this.run.history.push({
+      at: this.now(), phase: "SUBAGENT_RETRY", role: job.role,
+      dispatch: job.id, retryDispatch: retry.id, attempt: used + 1,
+      reason: `${job.role} ${completion.outcome}.`, error: job.failure,
+    });
+    // Reserve budget and the replacement prompt together before any dispatch.
+    await this.save();
+    return true;
   }
 
   async enqueue(role, kind = role === "orchestrator" ? "notification" : "work") {
@@ -640,6 +687,34 @@ export class SwarmController {
 
   async flush() {
     await this.ensureBlockNotification();
+    // Retry reservations survive reload. Revalidate before admitting new work;
+    // a saved reservation is not proof that permission or session state is current.
+    for (const job of this.run.jobs.filter(job => job.retryOf && !job.sent && !job.done)) {
+      try {
+        requireThat(this.runtime.pending(job.sessionID).length === 0,
+          `${job.role} has an unsettled admission; stop it before retry dispatch.`);
+        await this.authorize(job.sessionID, [job.role]);
+        if ((await this.messages(job.sessionID, "user")).some(message => message.id === job.id)) {
+          // Admission succeeded before the sent-flag write. Observe the existing
+          // execution instead of queuing its prompt again, even if it is busy.
+          job.sent = true;
+          continue;
+        }
+        await this.authorizeReviewers([job.role]);
+        await this.checkCandidate();
+        if (terminal(this.run.phase)) return;
+        const session = await this.ctx.session.get({ sessionID: job.sessionID });
+        requireThat(!(session.time.busy > (session.time.idle ?? 0)) &&
+          this.runtime.pending(job.sessionID).length === 0,
+        `${job.role} is busy or has an unsettled admission; stop it before retry dispatch.`);
+        requireThat(this.now() < job.deadline,
+          `${job.role} exceeded its deadline before retry dispatch.`);
+      } catch (error) {
+        this.runtime.guard();
+        await this.block(`Retry dispatch failed: ${error.message}`);
+        return;
+      }
+    }
     // Session IDs and prompt IDs are saved before dispatch. Both create and
     // prompt are idempotent in V2, including after a crash between send/save.
     const pending = this.run.jobs.filter(job => !job.sent && !job.done);
@@ -666,6 +741,14 @@ export class SwarmController {
           "The orchestrator has an unsettled admission; stop it before another dispatch.");
       }
       try {
+        if (job.retryOf) {
+          const session = await this.ctx.session.get({ sessionID: job.sessionID });
+          requireThat(!(session.time.busy > (session.time.idle ?? 0)) &&
+            this.runtime.pending(job.sessionID).length === 0,
+          `${job.role} is busy or has an unsettled admission; stop it before retry prompt admission.`);
+        }
+        requireThat(!job.retryOf || this.now() < job.deadline,
+          `${job.role} exceeded its deadline before retry prompt admission.`);
         await this.ctx.session.prompt({
           sessionID: job.sessionID, id: job.id, text: job.text,
             ...(job.role === "orchestrator" && job.kind !== "plan_review" ? {} : {
@@ -743,6 +826,7 @@ export class SwarmController {
         skills: uniqueSkills([...users.flatMap(user => skills(user.skills)), ...skills(attachments.skills)]),
         permissions: root.permissions ?? [],
         phase: "PLAN_REVIEW", round: 0, maxRounds: this.maxRounds,
+        maxSubagentRetries: this.maxSubagentRetries, subagentRetriesUsed: 0,
         workflow, candidateIgnore: [...this.candidateIgnore],
         selectedReviewers: [], selectionRequest: null,
         sessions: Object.fromEntries(["builder", ...mandatory].map(role => [role, id("ses")])),
@@ -1018,7 +1102,11 @@ export class SwarmController {
         }
         const outcome = completion?.outcome;
         if (outcome === "failed" || outcome === "interrupted") {
-          await this.block(`${job.role} ${outcome}.`);
+          if (await this.retryParticipant(job, completion)) continue;
+          if (terminal(this.run.phase)) break;
+          const exhausted = (this.run.maxSubagentRetries ?? 0) > 0 &&
+            this.run.subagentRetriesUsed >= this.run.maxSubagentRetries;
+          await this.block(`${job.role} ${outcome}.${exhausted ? " Subagent retry budget exhausted." : ""}`);
           break;
         }
         if (outcome === "succeeded") {

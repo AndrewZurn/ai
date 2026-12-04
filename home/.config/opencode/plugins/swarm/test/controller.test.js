@@ -152,7 +152,7 @@ export function fixture(options = {}) {
     setSnapshot: value => { digest = value.digest; manifest = structuredClone(value.manifest); },
     changePlan: () => { planContent = "Revised plan: validate all inputs and add regression tests."; },
     advance: duration => { clock += duration; },
-    restart: () => { gate = controller(); return gate; },
+    restart: (overrides = {}) => { Object.assign(dependencies, overrides); gate = controller(); return gate; },
     start: async () => {
       await gate.start("ses_root", "Implement the feature", {}, "PLAN.md");
       await approvePlan();
@@ -165,6 +165,441 @@ export const candidateInput = responses => ({
   summary: "Implemented the task", evidence: "node --test: passed", responses: responses ?? [],
   ui: { changes: "none", evidence: "Only parser behavior changed; no UI surfaces." },
 });
+
+async function failParticipant(f, role, outcome = "failed", error) {
+  const sessionID = f.state().sessions[role];
+  await f.ctx.session.interrupt({ sessionID });
+  f.sessions.get(sessionID).outcome = outcome;
+  Object.assign(f.messages.get(sessionID).at(-1), { outcome, ...(error ? { error } : {}) });
+}
+
+test("subagent retry limits default to three and reject invalid values", async () => {
+  const f = fixture();
+  await f.start();
+  assert.equal(f.state().maxSubagentRetries, 3);
+  for (const maxSubagentRetries of [-1, 1.5, "3", null, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => fixture({ maxSubagentRetries }), /Invalid swarm limits/);
+  }
+});
+
+test("builder execution retries preserve context, work, round and the original deadline", async () => {
+  const f = fixture();
+  await f.start();
+  const first = f.state().jobs.at(-1);
+  f.change(); // Partial implementation remains in the working tree.
+  await failParticipant(f, "builder", "failed", { type: "ProviderError", message: "Unavailable", status: 503 });
+  await f.gate.reconcile();
+  const run = f.state();
+  const retry = run.jobs.at(-1);
+  assert.equal(run.phase, "BUILDING");
+  assert.equal(run.round, 0);
+  assert.equal(run.subagentRetriesUsed, 1);
+  assert.equal(retry.retryOf, first.id);
+  assert.notEqual(retry.id, first.id);
+  assert.equal(retry.sessionID, first.sessionID);
+  assert.equal(retry.deadline, first.deadline);
+  assert.equal(retry.priorIdleID, run.jobs.find(job => job.id === first.id).completionID);
+  assert.match(retry.text, /preserve partial work/);
+  assert(f.deliveries.has(retry.id));
+  assert.equal(run.history.at(-1).error.status, 503);
+  const status = await f.tool("status", {});
+  assert.equal(status.subagentRetriesUsed, 1);
+  const history = contextDocument(run, "history", "orchestrator").events.at(-1);
+  assert.equal(history.retryDispatch, retry.id);
+  assert.equal(history.error.message, "Unavailable");
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  assert.equal(f.state().phase, "REVIEWING");
+});
+
+test("the shared budget survives duplicate recovery, changed configuration and explicit resume", async () => {
+  const f = fixture({ maxSubagentRetries: 2 });
+  await f.start();
+  await failParticipant(f, "builder");
+  await f.gate.reconcile();
+  const retry = f.state().jobs.at(-1).id;
+  await f.restart({ maxSubagentRetries: 99 }).reconcile();
+  await f.gate.reconcile();
+  assert.equal(f.state().jobs.at(-1).id, retry);
+  assert.equal(f.state().maxSubagentRetries, 2);
+  assert.equal(f.state().subagentRetriesUsed, 1);
+  await failParticipant(f, "builder");
+  await f.gate.reconcile();
+  await failParticipant(f, "builder");
+  await f.gate.reconcile();
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.match(f.state().reason, /budget exhausted/);
+  assert.equal(f.state().subagentRetriesUsed, 2);
+  await f.gate.control("ses_root", "resume");
+  await failParticipant(f, "builder");
+  await f.gate.reconcile();
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.equal(f.state().subagentRetriesUsed, 2);
+});
+
+test("parallel reviewer failures share the builder retry budget and retain peer reports", async () => {
+  const f = fixture({ maxSubagentRetries: 3, autoFinish: false });
+  await f.start();
+  await failParticipant(f, "builder");
+  await f.gate.reconcile();
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  const [first, second, peer] = reviewers;
+  await f.tool("report", reportInput(f), peer);
+  await f.finish(peer);
+  const saved = f.state().reports[peer];
+  await failParticipant(f, first);
+  await failParticipant(f, second);
+  await f.gate.reconcile();
+  assert.equal(f.state().phase, "REVIEWING");
+  assert.equal(f.state().subagentRetriesUsed, 3);
+  assert.deepEqual(f.state().reports[peer], saved);
+  assert.equal(f.state().jobs.filter(job => job.retryOf).length, 3);
+  await f.tool("report", reportInput(f), first);
+  await f.finish(first);
+  await f.tool("report", reportInput(f), second);
+  await f.finish(second);
+  assert.equal(f.state().phase, "APPROVED");
+});
+
+test("reviewer retries do not release dependent reviewers before a successful submission and finish", async () => {
+  const f = fixture({ autoFinish: false, workflow: { version: 1, reviewers: {
+    checks: { required: true, description: "Collect evidence." },
+    final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
+  } } });
+  await f.start();
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  await failParticipant(f, "checks");
+  await f.gate.reconcile();
+  assert(!f.state().jobs.some(job => job.role === "final"));
+  await f.tool("report", reportInput(f), "checks");
+  assert(!f.state().jobs.some(job => job.role === "final"));
+  await f.finish("checks");
+  assert(f.state().jobs.some(job => job.role === "final"));
+});
+
+for (const [outcome, error, retries] of [
+  ["interrupted", undefined, 0],
+  ["interrupted", { type: "AbortError", message: "User stopped", status: 503 }, 0],
+  ["interrupted", { type: "UnknownError", message: "Unknown cause" }, 0],
+  ["interrupted", { type: "ProviderError", message: "Unavailable", status: 503 }, 1],
+  ["interrupted", { type: "ProviderError", message: "Rate limited", status: 429 }, 1],
+  ["interrupted", { type: "ProviderError", message: "Request timed out", status: 408 }, 1],
+  ["failed", { type: "PermissionDenied", message: "Denied" }, 0],
+  ["failed", { type: "AuthenticationError", message: "Sign in" }, 0],
+  ["failed", { type: "ProviderError", message: "Bad request", status: 400 }, 0],
+  ["failed", { type: "ProviderError", message: "Sign in", status: 401 }, 0],
+]) {
+  test(`${outcome} with ${error?.type ?? "no error"}/${error?.status ?? "no status"} uses ${retries} retries`, async () => {
+    const f = fixture();
+    await f.start();
+    await failParticipant(f, "builder", outcome, error);
+    await f.gate.reconcile();
+    assert.equal(f.state().subagentRetriesUsed, retries);
+    assert.equal(f.state().phase, retries ? "BUILDING" : "BLOCKED");
+  });
+}
+
+for (const legacy of [false, true]) {
+  test(`${legacy ? "legacy runs" : "zero retry limits"} retain fail-closed behavior`, async () => {
+    const f = fixture({ maxSubagentRetries: 0 });
+    await f.start();
+    if (legacy) {
+      const run = f.state();
+      delete run.maxSubagentRetries;
+      delete run.subagentRetriesUsed;
+      f.data.set(f.gate.key, run);
+    }
+    await failParticipant(f, "builder");
+    await f.restart().reconcile();
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.equal(f.state().subagentRetriesUsed ?? 0, 0);
+  });
+}
+
+for (const role of ["builder", reviewers[0]]) {
+  test(`a ${role} failure after submission cannot retry committed state`, async () => {
+    const f = fixture({ autoFinish: false });
+    await f.start();
+    await f.tool("candidate", candidateInput(), "builder");
+    if (role !== "builder") {
+      await f.finish("builder");
+      await f.tool("report", reportInput(f), role);
+    }
+    await failParticipant(f, role);
+    await f.gate.reconcile();
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.equal(f.state().subagentRetriesUsed, 0);
+  });
+}
+
+for (const command of ["cancel", "interrupt"]) {
+  test(`user ${command} prevents relaunch of a failed participant`, async () => {
+    const f = fixture();
+    await f.start();
+    await failParticipant(f, "builder");
+    await f.gate.control("ses_root", command);
+    const deliveries = f.deliveries.size;
+    await f.restart().reconcile();
+    assert.equal(f.state().phase, command === "cancel" ? "CANCELLED" : "BLOCKED");
+    assert.equal(f.state().subagentRetriesUsed, 0);
+    assert.equal(f.deliveries.size, deliveries);
+  });
+}
+
+test("execution retries do not extend deadlines or retry missing submissions", async () => {
+  for (const late of [false, true]) {
+    const f = fixture();
+    await f.start();
+    if (late) {
+      await failParticipant(f, "builder");
+      await f.gate.reconcile();
+      f.advance(31 * 60 * 1000);
+      await failParticipant(f, "builder");
+      await f.gate.reconcile();
+    } else await f.finish("builder");
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.equal(f.state().subagentRetriesUsed, late ? 1 : 0);
+  }
+});
+
+test("a saved retry survives an uncertain sent-flag write without consuming more budget", async () => {
+  const f = fixture();
+  await f.start();
+  await failParticipant(f, "builder");
+  const save = f.ctx.storage.set;
+  let fail = true;
+  f.ctx.storage.set = async (key, run) => {
+    if (fail && run.jobs?.some(job => job.retryOf && job.sent)) {
+      fail = false;
+      throw new Error("sent flag unavailable");
+    }
+    return save(key, run);
+  };
+  await assert.rejects(f.gate.reconcile(), /sent flag unavailable/);
+  const retry = f.state().jobs.at(-1);
+  assert.equal(retry.sent, false);
+  assert(f.deliveries.has(retry.id));
+  const prompt = f.ctx.session.prompt;
+  f.ctx.session.prompt = async input => {
+    assert.notEqual(input.id, retry.id, "an admitted retry must be observed, not resent");
+    return prompt(input);
+  };
+  const count = f.deliveries.size;
+  await f.restart().reconcile();
+  assert.equal(f.deliveries.size, count);
+  assert.equal(f.state().subagentRetriesUsed, 1);
+  assert.equal(f.state().jobs.at(-1).id, retry.id);
+  assert.equal(f.state().jobs.at(-1).sent, true);
+});
+
+test("reload refuses a saved retry when dispatch permission was revoked", async () => {
+  const f = fixture();
+  await f.start();
+  await failParticipant(f, "builder");
+  const save = f.ctx.storage.set;
+  let retryID;
+  f.ctx.storage.set = async (key, run) => {
+    await save(key, run);
+    if (!retryID && run.jobs?.some(job => job.retryOf)) {
+      retryID = run.jobs.at(-1).id;
+      throw new Error("crash after retry reservation");
+    }
+  };
+  await assert.rejects(f.gate.reconcile(), /crash after retry reservation/);
+  f.ctx.storage.set = save;
+  f.ctx.permission.assert = async () => { throw new Error("Dispatch permission revoked"); };
+  await f.restart().reconcile();
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.match(f.state().reason, /permission revoked/);
+  assert(!f.deliveries.has(retryID));
+  assert.equal(f.state().subagentRetriesUsed, 1);
+});
+
+for (const admitted of [false, true]) {
+  test(`reload fences an unresolved retry prompt admission (${admitted ? "visible" : "not yet visible"} in history)`, async () => {
+    const f = fixture();
+    await f.start();
+    await failParticipant(f, "builder");
+    const prompt = f.ctx.session.prompt;
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const settled = Promise.withResolvers();
+    let retryID;
+    let attempts = 0;
+    f.ctx.session.prompt = async input => {
+      if (input.sessionID === "ses_root") return prompt(input);
+      attempts++;
+      retryID = input.id;
+      if (admitted) await prompt(input);
+      entered.resolve();
+      try {
+        await release.promise; // Ignore the SDK cancellation signal.
+        if (!admitted) await prompt(input);
+        return input;
+      } finally { settled.resolve(); }
+    };
+    const retrying = f.gate.reconcile();
+    const rejected = assert.rejects(retrying, /plugin unloaded/);
+    await entered.promise;
+    f.gate.close();
+    await rejected;
+    const sessionID = f.state().sessions.builder;
+    assert.deepEqual(f.gate.runtime.pending(sessionID), ["session.prompt"]);
+    try {
+      await f.restart().reconcile();
+      assert.equal(attempts, 1, "recovery must not resubmit an unresolved admission");
+      assert.equal(f.state().phase, "BLOCKED");
+      assert.match(f.state().reason, /unsettled admission/);
+      assert(f.state().stopFailures.some(failure => failure.sessionID === sessionID));
+      assert.equal(f.state().subagentRetriesUsed, 1);
+    } finally {
+      release.resolve();
+      await settled.promise;
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    assert(f.deliveries.has(retryID));
+    assert.deepEqual(f.gate.runtime.pending(sessionID), []);
+    f.ctx.session.prompt = prompt;
+    await f.gate.reconcile();
+    assert.equal(attempts, 1);
+    await f.gate.control("ses_root", "resume");
+    assert.deepEqual(f.state().stopFailures, []);
+    assert.equal(f.state().subagentRetriesUsed, 1);
+  });
+}
+
+test("reload refuses to queue an unsent retry behind unrelated busy work", async () => {
+  const f = fixture();
+  await f.start();
+  await failParticipant(f, "builder");
+  const save = f.ctx.storage.set;
+  let retryID;
+  f.ctx.storage.set = async (key, run) => {
+    await save(key, run);
+    if (!retryID && run.jobs?.some(job => job.retryOf)) {
+      retryID = run.jobs.at(-1).id;
+      throw new Error("crash after retry reservation");
+    }
+  };
+  await assert.rejects(f.gate.reconcile(), /crash after retry reservation/);
+  f.ctx.storage.set = save;
+  f.sessions.get(f.state().sessions.builder).time.busy = 1_000_000;
+  await f.restart().reconcile();
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.match(f.state().reason, /busy/);
+  assert(!f.deliveries.has(retryID));
+});
+
+test("an expired durable retry is never admitted after reload", async () => {
+  const f = fixture();
+  await f.start();
+  await failParticipant(f, "builder");
+  const save = f.ctx.storage.set;
+  let saved;
+  f.ctx.storage.set = async (key, run) => {
+    await save(key, run);
+    if (!saved && run.jobs?.some(job => job.retryOf)) {
+      saved = run.jobs.at(-1).id;
+      throw new Error("crash after retry reservation");
+    }
+  };
+  await assert.rejects(f.gate.reconcile(), /crash after retry reservation/);
+  assert(!f.deliveries.has(saved));
+  f.ctx.storage.set = save;
+  f.advance(31 * 60 * 1000);
+  await f.restart().reconcile();
+  assert.equal(f.state().phase, "BLOCKED");
+  assert(!f.deliveries.has(saved));
+});
+
+test("a slow session-create check cannot admit a retry past its deadline", async () => {
+  const f = fixture();
+  await f.start();
+  await failParticipant(f, "builder");
+  const create = f.ctx.session.create;
+  f.ctx.session.create = async input => {
+    f.advance(31 * 60 * 1000);
+    return create(input);
+  };
+  await f.gate.reconcile();
+  assert.equal(f.state().phase, "BLOCKED");
+  const retry = f.state().jobs.find(job => job.retryOf);
+  assert(retry);
+  assert(!f.deliveries.has(retry.id));
+});
+
+test("only enrollment of a new run replenishes the retry budget", async () => {
+  const f = fixture();
+  await f.start();
+  const first = f.state().id;
+  await failParticipant(f, "builder");
+  await f.gate.reconcile();
+  assert.equal(f.state().subagentRetriesUsed, 1);
+  await f.gate.control("ses_root", "cancel");
+  await f.start();
+  assert.notEqual(f.state().id, first);
+  assert.equal(f.state().subagentRetriesUsed, 0);
+});
+
+test("an old candidate call queued behind retry cannot submit into its replacement turn", async () => {
+  const f = fixture();
+  await f.start();
+  await failParticipant(f, "builder");
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.ctx.permission.assert = async () => { entered.resolve(); await release.promise; };
+  const retrying = f.gate.reconcile();
+  await entered.promise;
+  const stale = f.tool("candidate", candidateInput(), "builder");
+  release.resolve();
+  await retrying;
+  await assert.rejects(stale, /Stale dispatch/);
+  assert.equal(f.state().candidate, null);
+  assert.equal(f.state().subagentRetriesUsed, 1);
+});
+
+test("cancellation preempts retry permission waits without reserving or launching a retry", async () => {
+  const f = fixture();
+  await f.start();
+  await failParticipant(f, "builder");
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.ctx.permission.assert = async () => { entered.resolve(); await release.promise; };
+  const retrying = f.gate.reconcile();
+  const rejected = assert.rejects(retrying, /cancelled by the user/);
+  await entered.promise;
+  await f.gate.control("ses_root", "cancel");
+  release.resolve();
+  await rejected;
+  await f.restart().reconcile();
+  assert.equal(f.state().phase, "CANCELLED");
+  assert.equal(f.state().subagentRetriesUsed, 0);
+  assert(!f.state().jobs.some(job => job.retryOf));
+});
+
+for (const hazard of ["busy", "unsettled", "candidate-change", "deadline"]) {
+  test(`${hazard} discovered during retry authorization prevents relaunch`, async () => {
+    const f = fixture({ autoFinish: false });
+    await f.start();
+    await f.tool("candidate", candidateInput(), "builder");
+    await f.finish("builder");
+    const role = reviewers[0];
+    await failParticipant(f, role);
+    f.ctx.permission.assert = async () => {
+      if (hazard === "busy") f.sessions.get(f.state().sessions[role]).time.busy = 1_000_000;
+      if (hazard === "unsettled") f.gate.runtime.pending = () => ["session.prompt"];
+      if (hazard === "candidate-change") f.change();
+      if (hazard === "deadline") f.advance(31 * 60 * 1000);
+    };
+    await f.gate.reconcile();
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.equal(f.state().subagentRetriesUsed, 0);
+    assert(!f.state().jobs.some(job => job.retryOf));
+  });
+}
 
 test("the plan is read and authorized once across transitions, recovery, resume and approval", async () => {
   const f = fixture({ autoPlan: false });
@@ -562,7 +997,7 @@ test("graph runs fresh on repairs and rejects downstream reports from prior disp
 
 for (const failure of ["blocked", "failed", "missing-report", "timeout", "changed-candidate"]) {
   test(`dependency ${failure} prevents downstream dispatch`, async () => {
-    const f = fixture({ autoFinish: false, workflow: { version: 1, reviewers: {
+    const f = fixture({ maxSubagentRetries: 0, autoFinish: false, workflow: { version: 1, reviewers: {
       checks: { required: true, description: "Collect evidence." },
       final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
     } } });

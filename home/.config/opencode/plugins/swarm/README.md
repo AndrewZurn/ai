@@ -692,9 +692,47 @@ than `0600`, even when their contents match.
 
 ## Recovery and limits
 
+### Automatic subagent retries
+
+`maxSubagentRetries` is a nonnegative integer plugin option, default **3**.
+It is one shared budget for builder and reviewer execution retries across the
+whole run, not a separate allowance per participant or review round. Set **0**
+to disable retries. Enrollment saves the limit and used count; configuration
+changes, reloads, and `/swarm-resume` do not reset them. Older saved runs without
+this setting keep their previous no-automatic-retry behavior.
+
+The controller retries a `failed` child execution only before its candidate or
+report submission. An `interrupted` child additionally needs a structured error
+with status **408**, **429**, or **500–599**. Error types indicating abort,
+cancellation, interruption, permission denial, or authentication never qualify;
+other 4xx statuses do not qualify either. Unknown interruption causes, explicit
+user/operator stops, root orchestrator failures, dispatch/admission errors,
+missing submissions, deadlines, reviewer blockers, and candidate changes still
+block rather than trigger retries.
+
+Before retrying, the controller checks permissions and confirms that the child
+is idle with no unsettled admission. Recovery rechecks these safeguards before
+dispatching a saved retry. A retry prompt already present in the child history
+is observed, not resent; unresolved admissions block until explicitly stopped.
+It continues the same session with a new,
+durably saved dispatch ID, retains partial edits and conversation context, and
+keeps the original turn deadline. A retry does not replay the old prompt ID or
+create a new candidate round. Other reviewers' reports remain intact and graph
+dependencies still require submission plus successful turn completion. Once
+the shared budget is exhausted, the next failure blocks for manual action.
+Retries cannot guarantee exactly-once external side effects; the continuation
+instructs the child to inspect existing work and not repeat those effects.
+
+`/swarm-status` and `swarm_status` show `subagentRetries: { used, max }`.
+Read `SUBAGENT_RETRY` events through the history context for role, original and
+replacement dispatch IDs, attempt number, outcome, and bounded error evidence.
+
+### Durable recovery
+
 Durable plugin storage contains the active run, requirements, findings,
 decisions, review reports, history, and dispatch outbox. Session and prompt IDs
-are saved before dispatch and reused on retries. Startup recovery reconciles
+are saved before dispatch and reused on admission recovery (execution retries
+use new prompt IDs). Startup recovery reconciles
 saved session outcomes; live events are an optimization, not the only record.
 A 30-second recovery sweep checks deadlines and catches missed events.
 Recovery starts **after plugin setup returns**; it cannot hold agent/plugin
@@ -800,7 +838,8 @@ filter; unrelated records abort the stop before native mutations.
 No service restart, dependency installation, database edits, or session deletion
 is performed. `OPENCODE_SWARMS_BIN` overrides the default `opencode2` executable.
 
-Without plugin options, defaults are **five candidate rounds**,
+Without plugin options, defaults are **five candidate rounds**, **three shared
+subagent retries per run**,
 **30 minutes per dispatched turn**, and **60 seconds per controller operation**.
 This repository's `config/opencode/common.json` configures both machine profiles
 with **60 minutes per dispatched turn** and **300 seconds per controller
@@ -811,7 +850,8 @@ operation**:
   "package": "./plugins/swarm",
   "options": {
     "timeoutMinutes": 60,
-    "operationTimeoutSeconds": 300
+    "operationTimeoutSeconds": 300,
+    "maxSubagentRetries": 3
   }
 }
 ```
@@ -820,14 +860,15 @@ This entry belongs in the shared config's `plugins` array. Its path resolves
 beside the generated `~/.config/opencode/opencode.jsonc`. Edit the source, then
 run `oc2 --setup <saved-profile>`; use `/reload` if needed. A profile's
 `config.plugins` replaces the whole shared array, so retain the swarm entry
-and both options when overriding it.
+and its options when overriding it.
 
 Turn limits measure elapsed time, not inactivity, and include waiting time.
 Saved job deadlines do not change on reload. After a deadline block,
 `/swarm-resume` creates a new turn with the configured limit rather than
 extending the old turn.
-Plugin options `maxRounds` (positive integer), `timeoutMinutes` (positive
-number), and `operationTimeoutSeconds` (positive number) override the fallback
+Plugin options `maxRounds` (positive integer), `maxSubagentRetries` (nonnegative
+integer), `timeoutMinutes` (positive number), and `operationTimeoutSeconds`
+(positive number) override the fallback
 limits for new runs/dispatches and controller operations. A limit, unavailable
 agent, provider/permission failure, malformed or absent report, interruption,
 or unverifiable candidate never counts as approval. Provider spend is not

@@ -115,6 +115,9 @@ export function statusView(run, role = "orchestrator", assignment = false) {
   const owned = findings.filter(finding => ownsAll(role) || finding.reviewer === role);
   return {
     id: run.id, phase: run.phase, round: run.round, maxRounds: run.maxRounds,
+    subagentRetries: {
+      used: run.subagentRetriesUsed ?? 0, max: run.maxSubagentRetries ?? 0,
+    },
     title: run.title ? preview(run.title, 240) : null,
     titleError: run.titleError ? preview(run.titleError, 240) : null,
     contextRef: contextReference(run),
@@ -188,7 +191,7 @@ export function acknowledgment(run, operation, role) {
     ...pick(statusView(run, role), [
       "id", "phase", "round", "contextRef", "requiredReviewers", "reviewerCount", "moreReviewers",
       "reason", "reportError", "blockCause", "htmlReport", "nextAction",
-      "planReadFailure",
+      "planReadFailure", "subagentRetries",
     ]),
     candidate: run.candidate ? { id: run.candidate.id } : null,
   };
@@ -204,6 +207,7 @@ export function contextDocument(run, section, role) {
     case "workflow": return {
       workflow: run.workflow, requiredReviewers: requiredReviewers(run),
       candidateIgnore: run.candidateIgnore ?? [],
+      maxSubagentRetries: run.maxSubagentRetries ?? 0,
       selectedReviewers: run.selectedReviewers, selectionRequest: requestView(run.selectionRequest),
     };
     case "findings": return (run.findings ?? [])
@@ -225,7 +229,10 @@ export function contextDocument(run, section, role) {
       events: (run.history ?? []).map(entry => ({
         ...pick(entry, [
           "at", "phase", "summary", "reason", "decision", "questions", "answers", "clarification",
+          "role", "dispatch", "retryDispatch", "attempt",
         ]),
+        ...(entry.phase === "SUBAGENT_RETRY"
+          ? { error: pick(entry.error, ["outcome", "type", "message", "status"]) } : {}),
         ...(entry.diagnostic ? { diagnostic: planFailureView(entry.diagnostic, ownsAll(role)) } : {}),
         ...(ownsAll(role) ? pick(entry, ["decisions"]) : {}),
         ...(entry.candidate ? {

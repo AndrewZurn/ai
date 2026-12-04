@@ -157,6 +157,7 @@ for (const profile of ["work", "personal"]) {
     const options = f.config().plugins[0].options;
     assert.equal(options.timeoutMinutes, 60);
     assert.equal(options.operationTimeoutSeconds, 300);
+    assert.equal(options.maxSubagentRetries, 3);
     assert(options.candidateIgnore.includes("**/test-results/**"));
     assert(options.candidateIgnore.includes("**/build/**"));
     assert.equal(path.resolve(f.configDir, f.config().plugins[0].package),

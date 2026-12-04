@@ -103,6 +103,24 @@ function readAll(run, section, role = "orchestrator") {
   return { pages, document: JSON.parse(text) };
 }
 
+test("retry usage and dispatch evidence are available without exposing private outbox text", () => {
+  const run = largeRun();
+  run.maxSubagentRetries = 3;
+  run.subagentRetriesUsed = 2;
+  run.history.push({
+    phase: "SUBAGENT_RETRY", role: "builder", dispatch: "msg_old",
+    retryDispatch: "msg_new", attempt: 2, reason: "builder failed.",
+    error: { outcome: "failed", type: "ProviderError", message: "Unavailable", status: 503 },
+  });
+  assert.deepEqual(statusView(run).subagentRetries, { used: 2, max: 3 });
+  assert.deepEqual(acknowledgment(run, "status", "orchestrator").subagentRetries, { used: 2, max: 3 });
+  assert.equal(contextDocument(run, "workflow", "builder").maxSubagentRetries, 3);
+  const event = contextDocument(run, "history", "orchestrator").events.at(-1);
+  assert.equal(event.retryDispatch, "msg_new");
+  assert.equal(event.error.status, 503);
+  assert.doesNotMatch(JSON.stringify(event), /PRIVATE OUTBOX/);
+});
+
 test("large multi-round ledgers produce small reusable status, receipts and role handoffs", t => {
   const run = largeRun();
   const before = structuredClone(run);

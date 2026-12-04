@@ -202,7 +202,7 @@ async function scriptedRun(t, uiChanges) {
     new URL("../../../../../../config/opencode/common.json", import.meta.url), "utf8"));
   const configured = uiChanges === "web";
   const options = configured
-    ? common.plugins.find(entry => entry.package === "./plugins/swarm").options : {};
+    ? { ...common.plugins.find(entry => entry.package === "./plugins/swarm").options, maxSubagentRetries: 1 } : {};
   const turnTimeout = configured ? 60 * 60_000 : 30 * 60_000;
   const operationTimeout = configured ? 300_000 : 60_000;
   const operationTimeouts = [];
@@ -367,6 +367,7 @@ async function scriptedRun(t, uiChanges) {
     sessionID: "ses_root", prompt: { text: "--plan PLAN.md Implement the task", files: [], skills: [] },
   });
   const active = () => [...state.entries()].find(([key]) => key.endsWith("/active"))[1];
+  assert.equal(active().maxSubagentRetries, configured ? 1 : 3);
    const invoke = async (name, input, sessionID) => {
      const output = (await tools.get(`swarm_${name}`).execute(input, { sessionID })).content;
      const result = JSON.parse(output);

@@ -261,6 +261,13 @@ Only a finding's owner can verify its fix or accept dismissal.
 Findings first return to the orchestrator for mandatory fix/dismiss triage.
 The builder must follow those decisions; proposed dismissals still need the
 owning reviewer's agreement.
+
+The controller can retry failed builder/reviewer executions before submission.
+`maxSubagentRetries` in the swarm plugin options defaults to `3`, shared across
+the whole run; `0` disables retries. The saved budget survives reload/resume.
+Explicit cancellation and ambiguous interruptions never trigger a relaunch.
+Retries preserve the original turn deadline; status shows usage and history
+records each attempt. See the plugin README's **Automatic subagent retries**.
 To add a reviewer, add its agent definition with a nonempty description, a model
 assignment in each profile, and a workflow entry with a nonempty `description`.
 No controller-code or orchestrator-allowlist edit is needed.
