@@ -707,7 +707,7 @@ with status **408**, **429**, or **500–599**. Error types indicating abort,
 cancellation, interruption, permission denial, or authentication never qualify;
 other 4xx statuses do not qualify either. Unknown interruption causes, explicit
 user/operator stops, root orchestrator failures, dispatch/admission errors,
-missing submissions, deadlines, reviewer blockers, and candidate changes still
+missing builder submissions, deadlines, reviewer blockers, and candidate changes still
 block rather than trigger retries.
 
 Before retrying, the controller checks permissions and confirms that the child
@@ -726,6 +726,43 @@ instructs the child to inspect existing work and not repeat those effects.
 `/swarm-status` and `swarm_status` show `subagentRetries: { used, max }`.
 Read `SUBAGENT_RETRY` events through the history context for role, original and
 replacement dispatch IDs, attempt number, outcome, and bounded error evidence.
+
+### Report-only reviewer recovery
+
+New runs save a separate report-recovery allowance at enrollment. If a dispatched
+reviewer becomes idle with outcome `succeeded` but has not submitted
+`swarm_report`, the controller allows **one report-only continuation per reviewer
+per candidate**. It uses execution state, not prose matching for a step-limit
+message. Existing runs without this saved allowance keep their previous behavior;
+reload and resume do not enable it retroactively.
+
+The continuation uses the same reviewer session, candidate, requirements, round,
+and original deadline. It also works in the final allowed review round. Other
+reports remain intact; dependent reviewers still wait for a saved report **and**
+successful turn completion. It does not spend `maxSubagentRetries`, and neither
+that budget nor explicit resume grants another continuation for the same
+reviewer/candidate.
+
+The reviewer must use its existing conversation and ledger evidence to submit
+its own verdict, findings, decisions, and limitations. Only `swarm_status`,
+`swarm_context`, and `swarm_report` are available; execution hooks reject other
+tools, including shell, browser, and Code Mode execution. No more exploratory
+checks run. The controller never converts a prose summary to approval or submits
+on the reviewer's behalf. Missing required evidence still prevents approval.
+
+Before reservation and dispatch, the controller rechecks candidate integrity,
+requirements, reviewer identity, dispatch permission, idle state, pending
+admissions, and the deadline. Operator stops and cancellation remain authoritative.
+Reservations and prompt IDs are durable: reload observes an already admitted
+prompt instead of sending it twice. A failed, interrupted, late, or reportless
+continuation blocks; it cannot fall back to an ordinary execution retry.
+
+Status marks the participant `reportOnly: true` and explains that no operator
+action is needed while recovery is active. The history context records
+`REPORT_RECOVERY` with original/recovery dispatch IDs, `REPORT_RECOVERY_REPORT`
+with the saved verdict, and `REPORT_RECOVERY_FINISHED` with execution outcome
+and submission state when completion is observed. Ordinary block reasons and
+saved reports retain the evidence when recovery cannot finish.
 
 ### Durable recovery
 

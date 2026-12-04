@@ -2,10 +2,12 @@ import { SwarmController } from "./controller.js"
 import { inputs } from "./protocol.js"
 import { acknowledgment, enrollmentFailureView, participantRole, statusView } from "./views.js"
 import { repository } from "./snapshot.js"
-import { orchestratorInstructions } from "./instructions.js"
+import { orchestratorInstructions, reportOnlyInstructions } from "./instructions.js"
 import { planCommand } from "./plan.js"
 import { registerOperator } from "./operator.js"
 import { planFailureSummary } from "./plan-diagnostics.js"
+
+const reportOnlyTools = new Set(["swarm_status", "swarm_context", "swarm_report"])
 
 function readOnlyGit(command) {
   if (!/^[A-Za-z0-9_./:@^~+= -]+$/.test(command)) return false
@@ -32,6 +34,10 @@ export async function setup(ctx, dependencies = {}) {
     // The globally available orchestrator must fail closed even outside Git,
     // where controller tools and repository-specific hooks are not installed.
     await ctx.tool.hook("execute.before", async event => {
+      const state = gate && await gate.inspect(event.sessionID)
+      if (state?.reportOnly && !reportOnlyTools.has(event.tool)) {
+        throw new Error("Swarm: report-only recovery permits only swarm_status, swarm_context, and swarm_report.")
+      }
       if (event.tool !== "subagent") return
       const session = await ctx.session.get({ sessionID: event.sessionID })
       if (session.agent === "orchestrator" || (gate && (await gate.inspect(event.sessionID)).role)) {
@@ -177,6 +183,12 @@ export async function setup(ctx, dependencies = {}) {
         type: "text",
         text: `Mandatory review gate: role=${state.role}, phase=${state.phase}. Use swarm_status for compact state and swarm_context for complete detail pages, including after compaction/reload. Context reference: ${JSON.stringify(state.contextRef)}. Orchestrator: own triage through swarm_triage; never close findings or override reviewers. Builder: implement only during BUILDING and follow orchestrator fix/dismiss decisions; submit swarm_candidate then stop. Reviewer: submit swarm_report then stop; only you may resolve or accept dismissal of your findings. All participants: never launch subagents. The normal optional adversarial-review prompt does not apply to this enrolled workflow.`,
       })
+      if (state.reportOnly) {
+        event.system.push({ type: "text", text: reportOnlyInstructions })
+        for (const name of Object.keys(event.tools)) {
+          if (!reportOnlyTools.has(name)) delete event.tools[name]
+        }
+      }
       // Limit tools as guidance, not as the authentication boundary. Executors
       // and the permission hook below recheck state at execution time.
       if (state.role !== "orchestrator" && (state.submitted ||
@@ -210,8 +222,9 @@ export async function setup(ctx, dependencies = {}) {
       }
       if (["edit", "shell"].includes(event.action)) {
         const build = state.role === "builder" && state.phase === "BUILDING" && !state.submitted
-        const test = state.role === "test-engineer" && state.phase === "REVIEWING" && !state.submitted
-        const readOnlyReview = !["builder", "orchestrator"].includes(state.role) && !test &&
+        const test = !state.reportOnly && state.role === "test-engineer" &&
+          state.phase === "REVIEWING" && !state.submitted
+        const readOnlyReview = !state.reportOnly && !["builder", "orchestrator"].includes(state.role) && !test &&
           state.phase === "REVIEWING" && !state.submitted && event.action === "shell" &&
           event.resources.length > 0 && event.resources.every(readOnlyGit)
         if (!(build || readOnlyReview || (test && event.action === "shell"))) {

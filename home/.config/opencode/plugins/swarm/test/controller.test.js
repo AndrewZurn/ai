@@ -8,7 +8,7 @@ import { SwarmController } from "../lib/controller.js";
 import { snapshot } from "../lib/snapshot.js";
 import { requiredReviewers, reviewers, reviewRounds, roundReviewers, uiReviewer } from "../lib/protocol.js";
 import { operatorDefinition, registerOperator } from "../lib/operator.js";
-import { contextDocument } from "../lib/views.js";
+import { contextDocument, statusView } from "../lib/views.js";
 import { readPlan } from "../lib/plan.js";
 import { readWorkflow } from "../lib/workflow.js";
 
@@ -362,6 +362,297 @@ test("execution retries do not extend deadlines or retry missing submissions", a
     assert.equal(f.state().phase, "BLOCKED");
     assert.equal(f.state().subagentRetriesUsed, late ? 1 : 0);
   }
+});
+
+test("report-only recovery on the final round preserves reviews and gates dependent dispatch", async () => {
+  const f = fixture({ maxRounds: 1, workflow: readWorkflow(), autoFinish: false });
+  await reviewReady(f);
+  const role = "test-engineer";
+  await f.tool("report", reportInput(f), reviewers[0]);
+  await f.finish(reviewers[0]);
+  const before = f.state();
+  const original = before.jobs.findLast(job => job.role === role);
+  await f.finish(role); // Simulates a step-capped turn: succeeded, but only prose was produced.
+  const run = f.state();
+  const recovery = run.jobs.at(-1);
+  assert.equal(run.phase, "REVIEWING");
+  assert.equal(run.round, run.maxRounds);
+  assert.equal(recovery.kind, "report_only");
+  assert.equal(recovery.reportRecoveryOf, original.id);
+  assert.equal(recovery.sessionID, original.sessionID);
+  assert.equal(recovery.deadline, original.deadline);
+  assert.equal(recovery.candidate, before.candidate.id);
+  assert.equal(recovery.requirements, original.requirements);
+  assert.equal(run.subagentRetriesUsed, 0);
+  assert.deepEqual(run.reports, before.reports);
+  assert(!run.jobs.some(job => job.role === "specification-reviewer"));
+  assert.match(recovery.text, /Do not restart review/);
+  assert.match(recovery.text, /submit blocked/);
+  assert.doesNotMatch(recovery.text, /repeat applicable UI/);
+  assert.match(statusView(run).nextAction, /no operator action/);
+  assert.equal(statusView(run).participants.find(p => p.reviewer === role).reportOnly, true);
+  assert.match(statusView(run, role).nextAction, /existing evidence/);
+  const event = contextDocument(run, "history", "orchestrator").events.at(-1);
+  assert.equal(event.recoveryDispatch, recovery.id);
+  const count = f.deliveries.size;
+  await f.restart().reconcile();
+  await f.gate.reconcile();
+  assert.equal(f.deliveries.size, count);
+  assert.equal(f.state().jobs.at(-1).id, recovery.id);
+  await f.tool("report", reportInput(f), role);
+  assert(!f.state().jobs.some(job => job.role === "specification-reviewer"),
+    "a saved report alone does not satisfy the dependency");
+  await f.finish(role);
+  assert.equal(f.state().jobs.at(-1).role, "specification-reviewer");
+  await f.tool("report", reportInput(f), "specification-reviewer");
+  await f.finish("specification-reviewer");
+  assert.equal(f.state().phase, "APPROVED");
+  assert(f.state().htmlReport.path);
+  const history = contextDocument(f.state(), "history", "orchestrator").events;
+  assert(history.some(entry => entry.phase === "REPORT_RECOVERY_REPORT" && entry.verdict === "approve"));
+  assert(history.some(entry => entry.phase === "REPORT_RECOVERY_FINISHED" &&
+    entry.outcome === "succeeded" && entry.submitted));
+});
+
+for (const verdict of ["changes_requested", "blocked"]) {
+  test(`report-only recovery preserves the reviewer's ${verdict} verdict`, async () => {
+    const f = fixture();
+    await reviewReady(f);
+    await f.finish("test-engineer");
+    await f.tool("report", reportInput(f, {
+      verdict, findings: verdict === "changes_requested" ? [finding] : [],
+      summary: "Existing evidence identifies a defect or a missing required check.",
+    }), "test-engineer");
+    assert.equal(f.state().reports["test-engineer"].verdict, verdict);
+    if (verdict === "changes_requested") {
+      for (const role of reviewers.filter(role => role !== "test-engineer")) {
+        await f.tool("report", reportInput(f), role);
+      }
+      assert.equal(f.state().phase, "TRIAGING");
+      assert.equal(f.state().findings[0].reviewer, "test-engineer");
+    } else assert.equal(f.state().phase, "BLOCKED");
+    assert.equal(f.state().htmlReport, null);
+  });
+}
+
+for (const outcome of ["succeeded", "failed", "interrupted"]) {
+  test(`a report-only turn that ${outcome} without a report never gets another retry`, async () => {
+    const f = fixture({ maxSubagentRetries: 10 });
+    await reviewReady(f);
+    await f.finish("test-engineer");
+    assert.equal(f.state().jobs.at(-1).kind, "report_only");
+    const count = f.state().jobs.filter(job => job.role === "test-engineer").length;
+    if (outcome === "succeeded") await f.finish("test-engineer");
+    else {
+      await failParticipant(f, "test-engineer", outcome, { type: "ProviderError", status: 503 });
+      await f.gate.reconcile();
+    }
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.match(f.state().reason, /report-only recovery/);
+    assert.equal(f.state().jobs.filter(job => job.role === "test-engineer").length, count);
+    assert.equal(f.state().subagentRetriesUsed, 0);
+    assert.equal(f.state().reports["test-engineer"], undefined);
+    const deliveries = f.deliveries.size;
+    await f.restart().reconcile();
+    assert.equal(f.deliveries.size, deliveries);
+  });
+}
+
+test("legacy runs do not acquire report recovery on reload or resume", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  const run = f.state();
+  delete run.reportRecoveryEnabled;
+  f.data.set(f.gate.key, run);
+  await f.finish("test-engineer");
+  assert.equal(f.state().phase, "BLOCKED");
+  assert(!f.state().jobs.some(job => job.kind === "report_only"));
+  await f.restart().control("ses_root", "resume");
+  assert.equal(f.state().reportRecoveryEnabled, undefined);
+});
+
+test("report-only recovery survives an uncertain sent-flag write without duplicate admission", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  const save = f.ctx.storage.set;
+  let fail = true;
+  f.ctx.storage.set = async (key, run) => {
+    if (fail && run.jobs?.some(job => job.kind === "report_only" && job.sent)) {
+      fail = false;
+      throw new Error("sent flag unavailable");
+    }
+    return save(key, run);
+  };
+  await assert.rejects(f.finish("test-engineer"), /sent flag unavailable/);
+  const recovery = f.state().jobs.at(-1);
+  assert.equal(recovery.sent, false);
+  assert(f.deliveries.has(recovery.id));
+  const prompt = f.ctx.session.prompt;
+  f.ctx.session.prompt = async input => {
+    assert.notEqual(input.id, recovery.id, "observe an admitted prompt rather than sending it again");
+    return prompt(input);
+  };
+  const count = f.deliveries.size;
+  await f.restart().reconcile();
+  assert.equal(f.deliveries.size, count);
+  assert.equal(f.state().jobs.at(-1).sent, true);
+  assert.equal(f.state().history.filter(entry => entry.phase === "REPORT_RECOVERY").length, 1);
+});
+
+for (const stage of ["permission", "session-create"]) {
+  for (const identity of ["agent", "parent", "location"]) {
+    test(`report-only admission rechecks ${identity} after a ${stage} wait`, async () => {
+      const f = fixture();
+      await reviewReady(f);
+      const sessionID = f.state().sessions["test-engineer"];
+      const changeIdentity = () => {
+        const session = f.sessions.get(sessionID);
+        if (identity === "agent") session.agent = "build";
+        if (identity === "parent") session.parentID = "ses_unrelated";
+        if (identity === "location") session.location.directory = "/elsewhere";
+      };
+      if (stage === "permission") {
+        let assertions = 0;
+        f.ctx.permission.assert = async () => {
+          if (++assertions === 2) changeIdentity();
+        };
+      } else {
+        const create = f.ctx.session.create;
+        f.ctx.session.create = async input => {
+          const result = await create(input);
+          if (input.id === sessionID) changeIdentity();
+          return result;
+        };
+      }
+      await f.finish("test-engineer");
+      assert.equal(f.state().phase, "BLOCKED");
+      const recovery = f.state().jobs.find(job => job.kind === "report_only");
+      assert(recovery);
+      assert(!f.deliveries.has(recovery.id), "do not admit work into a changed session");
+    });
+  }
+}
+
+for (const peersFinished of [false, true]) {
+  test(`report recovery reconciles a saved report before the lost sent marker (${peersFinished ? "handoff" : "reviewing"})`, async () => {
+    const f = fixture({ maxRounds: 1, autoFinish: false });
+    await reviewReady(f);
+    if (peersFinished) {
+      for (const role of reviewers.filter(role => role !== "test-engineer")) {
+        await f.tool("report", reportInput(f), role);
+        await f.finish(role);
+      }
+    }
+    const save = f.ctx.storage.set;
+    let fail = true;
+    f.ctx.storage.set = async (key, run) => {
+      if (fail && run.jobs?.some(job => job.kind === "report_only" && job.sent)) {
+        fail = false;
+        throw new Error("sent flag unavailable");
+      }
+      return save(key, run);
+    };
+    await assert.rejects(f.finish("test-engineer"), /sent flag unavailable/);
+    const recovery = f.state().jobs.find(job => job.kind === "report_only");
+    const prompt = f.ctx.session.prompt;
+    f.ctx.session.prompt = async input => {
+      assert.notEqual(input.id, recovery.id, "never resend a submitted recovery prompt");
+      return prompt(input);
+    };
+    // Crash after saving the report, before its flush can recover admission evidence.
+    f.gate.flush = async () => { throw new Error("crash after report persistence"); };
+    await assert.rejects(f.tool("report", reportInput(f), "test-engineer"), /crash after report persistence/);
+    const saved = f.state().jobs.find(job => job.id === recovery.id);
+    assert(saved.done);
+    assert.equal(saved.sent, false);
+    const session = f.sessions.get(recovery.sessionID);
+    session.time.idle = session.time.busy + 1;
+    f.messages.get(session.id).push({
+      type: "idle", id: "msg_recovery_finished", outcome: "succeeded",
+      time: { created: session.time.idle },
+    });
+    await f.restart().reconcile();
+    const finished = f.state().jobs.find(job => job.id === recovery.id);
+    assert.equal(finished.sent, true);
+    assert.equal(finished.finished, true);
+    assert.equal(finished.completionID, "msg_recovery_finished");
+    if (!peersFinished) {
+      for (const role of reviewers.filter(role => role !== "test-engineer")) {
+        await f.tool("report", reportInput(f), role);
+        await f.finish(role);
+      }
+    } else if (f.state().phase === "REPORTING") await f.tool("report_html", htmlInput(f));
+    assert.equal(f.state().phase, "APPROVED");
+    assert.equal(f.state().round, f.state().maxRounds);
+  });
+}
+
+for (const cause of ["candidate", "requirements", "deadline", "permission", "identity", "cancel", "interrupt"]) {
+  test(`report-only recovery cannot proceed after ${cause} changes`, async () => {
+    const f = fixture();
+    await reviewReady(f);
+    // Stop just after the durable reservation, before admission, as a crash would.
+    const flush = f.gate.flush.bind(f.gate);
+    f.gate.flush = async () => {
+      if (f.gate.run.jobs.at(-1).kind === "report_only") throw new Error("crash before admission");
+      return flush();
+    };
+    await assert.rejects(f.finish("test-engineer"), /crash before admission/);
+    const recovery = f.state().jobs.at(-1);
+    assert.equal(recovery.sent, false);
+    assert(!f.deliveries.has(recovery.id));
+    if (cause === "candidate") f.change();
+    if (cause === "requirements") {
+      const run = f.state();
+      run.requirements += "\nNew requirement";
+      f.data.set(f.gate.key, run);
+    }
+    if (cause === "deadline") f.advance(31 * 60 * 1000);
+    if (cause === "permission") f.ctx.permission.assert = async () => { throw new Error("dispatch denied"); };
+    if (cause === "identity") f.sessions.get(recovery.sessionID).agent = "build";
+    const gate = f.restart();
+    if (["cancel", "interrupt"].includes(cause)) await gate.control("ses_root", cause);
+    await gate.reconcile();
+    assert(["BLOCKED", "CANCELLED"].includes(f.state().phase), f.state().phase);
+    assert(!f.deliveries.has(recovery.id));
+    assert.equal(f.state().jobs.filter(job => job.kind === "report_only").length, 1);
+  });
+}
+
+test("an expired reviewer turn cannot reserve report-only recovery", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  f.advance(31 * 60 * 1000);
+  await f.finish("test-engineer");
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.match(f.state().reason, /deadline/);
+  assert(!f.state().jobs.some(job => job.kind === "report_only"));
+});
+
+test("report recovery is independent per reviewer and resets only for a new candidate", async () => {
+  const f = fixture({ maxSubagentRetries: 0 });
+  await reviewReady(f);
+  for (const role of reviewers.slice(0, 2)) await f.finish(role);
+  const recoveries = f.state().jobs.filter(job => job.kind === "report_only");
+  assert.deepEqual(recoveries.map(job => job.role), reviewers.slice(0, 2));
+  for (const role of reviewers) {
+    await f.tool("report", reportInput(f, {
+      verdict: role === "test-engineer" ? "changes_requested" : "approve",
+    }), role);
+  }
+  assert.equal(f.state().phase, "TRIAGING");
+  await f.tool("triage", triageInput(f));
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  const normal = f.state().jobs.findLast(job => job.role === "test-engineer");
+  assert.equal(normal.kind, "work");
+  assert.match(normal.text, /"nextAction":"Read complete requirements/);
+  await f.finish("test-engineer");
+  const recovery = f.state().jobs.at(-1);
+  assert.equal(recovery.kind, "report_only");
+  assert.notEqual(recovery.candidate, recoveries[0].candidate);
+  assert.equal(f.state().round, 2);
+  assert.equal(f.state().subagentRetriesUsed, 0);
 });
 
 test("a saved retry survives an uncertain sent-flag write without consuming more budget", async () => {
@@ -1008,6 +1299,10 @@ for (const failure of ["blocked", "failed", "missing-report", "timeout", "change
       await f.tool("report", reportInput(f, { verdict: "blocked", summary: "Test server unavailable." }), "checks");
     } else if (failure === "missing-report") {
       await f.finish("checks");
+      assert.equal(f.state().phase, "REVIEWING");
+      assert.equal(f.state().jobs.at(-1).kind, "report_only");
+      assert.equal(f.state().jobs.some(job => job.role === "final"), false);
+      await f.finish("checks"); // No report after the single continuation must still block.
     } else {
       if (failure === "failed") {
         const sessionID = f.state().sessions.checks;

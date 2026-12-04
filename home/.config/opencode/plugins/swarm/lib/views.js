@@ -92,9 +92,15 @@ function nextAction(run, role, assignment) {
     SELECTING: "Read requirements, candidate and workflow with swarm_context; inspect actual changes; submit swarm_select.",
     TRIAGING: "Read findings and reports with swarm_context; submit one fix/dismiss decision per open finding.",
     REPORTING: "Read history, findings, reports and reporting with swarm_context; submit swarm_report_html.",
-  })[run.phase] ?? "Wait for controller notifications; do not poll or dispatch agents.";
+  })[run.phase] ?? (run.jobs?.some(job =>
+    job.kind === "report_only" && !job.done && !job.cancelled && !job.finished)
+    ? "Wait for controller-managed report-only recovery; no operator action is needed."
+    : "Wait for controller notifications; do not poll or dispatch agents.");
   if (!assignment && run.jobs?.findLast(job => job.role === role)?.done)
     return "Submission recorded; stop and wait.";
+  const job = run.jobs?.findLast(job => job.role === role);
+  if (job?.kind === "report_only" && job.round === run.round && !job.finished && !job.cancelled)
+    return "Report-only recovery: submit swarm_report from existing evidence, then stop. Missing required evidence means blocked.";
   return role === "builder" && run.phase === "BUILDING"
     ? "Read requirements, triage, reports and open findings with swarm_context; implement, submit swarm_candidate, then stop."
     : run.phase === "REVIEWING"
@@ -141,6 +147,7 @@ export function statusView(run, role = "orchestrator", assignment = false) {
         submitted: Boolean(matching),
         finished: Boolean(matching && job?.finished &&
           (job.round === undefined || job.round === run.round)),
+        ...(job?.kind === "report_only" && job.round === run.round ? { reportOnly: true } : {}),
       };
     }),
     findings: {
@@ -208,6 +215,7 @@ export function contextDocument(run, section, role) {
       workflow: run.workflow, requiredReviewers: requiredReviewers(run),
       candidateIgnore: run.candidateIgnore ?? [],
       maxSubagentRetries: run.maxSubagentRetries ?? 0,
+      reportRecoveryEnabled: run.reportRecoveryEnabled === true,
       selectedReviewers: run.selectedReviewers, selectionRequest: requestView(run.selectionRequest),
     };
     case "findings": return (run.findings ?? [])
@@ -230,6 +238,7 @@ export function contextDocument(run, section, role) {
         ...pick(entry, [
           "at", "phase", "summary", "reason", "decision", "questions", "answers", "clarification",
           "role", "dispatch", "retryDispatch", "attempt",
+          "recoveryDispatch", "outcome", "submitted", "verdict",
         ]),
         ...(entry.phase === "SUBAGENT_RETRY"
           ? { error: pick(entry.error, ["outcome", "type", "message", "status"]) } : {}),

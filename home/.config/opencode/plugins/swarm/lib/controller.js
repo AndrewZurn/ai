@@ -14,6 +14,7 @@ import { ControllerRuntime } from "./runtime.js";
 import { contextPage, contextReference, packet } from "./views.js";
 import { validateCandidateIgnore } from "./candidate-ignore.js";
 import { runTitle } from "./titles.js";
+import { reportOnlyInstructions } from "./instructions.js";
 import {
   diagnosticText, errorEvidence, failureKind, PlanReadError, policyEvidence,
 } from "./plan-diagnostics.js";
@@ -145,7 +146,7 @@ export class SwarmController {
       "A managed session moved to another location.");
     requireThat(role === "orchestrator" || session.parentID === this.run.root,
       "Reviewer/builder session does not belong to this orchestrator.");
-    return role;
+    return session;
   }
 
   job(role) {
@@ -174,7 +175,7 @@ export class SwarmController {
       (error?.status >= 500 && error?.status <= 599);
     const stopped = /abort|cancel|interrupt|permission|denied|auth/i.test(error?.type ?? "");
     const permanentStatus = error?.status >= 400 && error?.status < 500 && !transientStatus;
-    if (job.done || stopped || permanentStatus ||
+    if (job.kind === "report_only" || job.done || stopped || permanentStatus ||
       (completion.outcome === "interrupted" && !transientStatus)) return false;
     // Legacy runs keep their original fail-closed behavior. Limits are frozen
     // at enrollment and resume never replenishes the shared budget.
@@ -212,6 +213,49 @@ export class SwarmController {
     return true;
   }
 
+  async recoverReport(job, completion) {
+    if (this.run.reportRecoveryEnabled !== true || this.run.phase !== "REVIEWING" ||
+      !requiredReviewers(this.run).includes(job.role) || job.done ||
+      this.run.reports[job.role] || this.run.operatorStop || this.run.rootStopRequired ||
+      job.candidate !== this.run.candidate?.id || job.requirements !== this.requirementsDigest() ||
+      this.run.jobs.some(previous => previous.role === job.role &&
+        previous.candidate === job.candidate && previous.kind === "report_only")) return false;
+    requireThat(this.runtime.pending(job.sessionID).length === 0,
+      `${job.role} has an unsettled admission; stop it before report-only recovery.`);
+    await this.authorize(job.sessionID, [job.role]);
+    await this.authorizeReviewers([job.role]);
+    await this.checkCandidate();
+    if (terminal(this.run.phase)) return false;
+    if (this.now() >= job.deadline) {
+      await this.block(`${job.role} exceeded its deadline before report-only recovery.`);
+      return false;
+    }
+    const session = await this.ctx.session.get({ sessionID: job.sessionID });
+    requireThat(!(session.time.busy > (session.time.idle ?? 0)) &&
+      this.runtime.pending(job.sessionID).length === 0,
+    `${job.role} is busy or has an unsettled admission; stop it before report-only recovery.`);
+    job.finished = true;
+    job.completionID = completion.id;
+    await this.enqueue(job.role, "report_only");
+    const recovery = this.job(job.role);
+    recovery.reportRecoveryOf = job.id;
+    recovery.deadline = job.deadline;
+    recovery.text = [
+      `Swarm run ${this.run.id}. Role: ${job.role}. Candidate: ${job.candidate}.`,
+      reportOnlyInstructions,
+      `Original deadline: ${new Date(job.deadline).toISOString()}.`,
+      `Context reference: ${JSON.stringify(contextReference(this.run))}.`,
+    ].join("\n\n");
+    this.run.history.push({
+      at: this.now(), phase: "REPORT_RECOVERY", role: job.role,
+      candidate: job.candidate, dispatch: job.id, recoveryDispatch: recovery.id,
+      reason: "Reviewer execution succeeded without a structured report.",
+    });
+    // Persist the allowance and outbox together, before admitting a new turn.
+    await this.save();
+    return true;
+  }
+
   async enqueue(role, kind = role === "orchestrator" ? "notification" : "work") {
     const sessionID = role === "orchestrator" ? this.run.root : this.run.sessions[role];
     const previous = this.job(role);
@@ -226,6 +270,9 @@ export class SwarmController {
       ...(kind === "notification" && this.run.phase === "BLOCKED" && this.run.blockCause
         ? { blockCauseID: this.run.blockCause.id } : {}),
       sent: false, done: false, priorIdleID,
+      ...(requiredReviewers(this.run).includes(role) ? {
+        candidate: this.run.candidate?.id, requirements: this.requirementsDigest(),
+      } : {}),
       created: this.now(), deadline: this.now() + this.timeout,
     });
   }
@@ -687,10 +734,19 @@ export class SwarmController {
 
   async flush() {
     await this.ensureBlockNotification();
-    // Retry reservations survive reload. Revalidate before admitting new work;
-    // a saved reservation is not proof that permission or session state is current.
-    for (const job of this.run.jobs.filter(job => job.retryOf && !job.sent && !job.done)) {
+    // Retry and report-recovery reservations survive reload. Revalidate before
+    // admission; a saved reservation is not proof that permission is current.
+    for (const job of this.run.jobs.filter(job =>
+      (job.retryOf || job.reportRecoveryOf) && !job.sent && !job.finished && !job.cancelled)) {
       try {
+        if (job.reportRecoveryOf) {
+          requireThat((this.run.phase === "REVIEWING" ||
+            (job.done && this.run.phase === "REVIEW_HANDOFF")) && !this.run.operatorStop &&
+            !this.run.rootStopRequired && job.candidate === this.run.candidate?.id &&
+            job.requirements === this.requirementsDigest() &&
+            (job.done ? this.run.reports[job.role]?.candidate === job.candidate : !this.run.reports[job.role]),
+          "Report-only recovery no longer matches the active review.");
+        }
         requireThat(this.runtime.pending(job.sessionID).length === 0,
           `${job.role} has an unsettled admission; stop it before retry dispatch.`);
         await this.authorize(job.sessionID, [job.role]);
@@ -700,6 +756,8 @@ export class SwarmController {
           job.sent = true;
           continue;
         }
+        requireThat(!job.done,
+          `${job.role} submitted without verifiable prompt admission; do not resend submitted work.`);
         await this.authorizeReviewers([job.role]);
         await this.checkCandidate();
         if (terminal(this.run.phase)) return;
@@ -741,13 +799,15 @@ export class SwarmController {
           "The orchestrator has an unsettled admission; stop it before another dispatch.");
       }
       try {
-        if (job.retryOf) {
-          const session = await this.ctx.session.get({ sessionID: job.sessionID });
+        if (job.retryOf || job.reportRecoveryOf) {
+          // Permissions and session creation can wait while identity changes.
+          // Revalidate agent, parent and location at the admission boundary.
+          const session = await this.authorize(job.sessionID, [job.role]);
           requireThat(!(session.time.busy > (session.time.idle ?? 0)) &&
             this.runtime.pending(job.sessionID).length === 0,
           `${job.role} is busy or has an unsettled admission; stop it before retry prompt admission.`);
         }
-        requireThat(!job.retryOf || this.now() < job.deadline,
+        requireThat(!(job.retryOf || job.reportRecoveryOf) || this.now() < job.deadline,
           `${job.role} exceeded its deadline before retry prompt admission.`);
         await this.ctx.session.prompt({
           sessionID: job.sessionID, id: job.id, text: job.text,
@@ -827,6 +887,7 @@ export class SwarmController {
         permissions: root.permissions ?? [],
         phase: "PLAN_REVIEW", round: 0, maxRounds: this.maxRounds,
         maxSubagentRetries: this.maxSubagentRetries, subagentRetriesUsed: 0,
+        reportRecoveryEnabled: true,
         workflow, candidateIgnore: [...this.candidateIgnore],
         selectedReviewers: [], selectionRequest: null,
         sessions: Object.fromEntries(["builder", ...mandatory].map(role => [role, id("ses")])),
@@ -865,9 +926,10 @@ export class SwarmController {
     return this.locked(async () => {
       requireThat(this.run,
         "No swarm run exists in this checkout. Use /swarm-plan-diagnostic for failed enrollment evidence.");
-      const role = await this.authorize(sessionID, name === "candidate" ? ["builder"]
+      await this.authorize(sessionID, name === "candidate" ? ["builder"]
         : name === "report" ? requiredReviewers(this.run) : ["triage", "report_html", "plan", "select"].includes(name) ? ["orchestrator"]
         : ["orchestrator", "builder", ...requiredReviewers(this.run)], ["status", "context"].includes(name));
+      const role = this.role(sessionID);
       await this.checkCandidate();
       if (name === "context") {
         const page = contextPage(this.run, input, role);
@@ -936,6 +998,12 @@ export class SwarmController {
         report(next, role, input);
         this.run = next;
         this.job(role).done = true;
+        if (this.job(role).kind === "report_only") {
+          this.run.history.push({
+            at: this.now(), phase: "REPORT_RECOVERY_REPORT", role,
+            candidate: input.candidate, dispatch: this.job(role).id, verdict: input.verdict,
+          });
+        }
         if (input.verdict === "blocked") {
           await this.block(`${role} blocked the candidate: ${input.summary}`);
         } else if (requiredReviewers(this.run).every(reviewer => this.run.reports[reviewer])) {
@@ -1101,21 +1169,33 @@ export class SwarmController {
           break;
         }
         const outcome = completion?.outcome;
+        if (completion && job.kind === "report_only" && !job.completionID) {
+          job.completionID = completion.id;
+          this.run.history.push({
+            at: this.now(), phase: "REPORT_RECOVERY_FINISHED", role: job.role,
+            candidate: job.candidate, dispatch: job.id, outcome, submitted: Boolean(job.done),
+          });
+        }
         if (outcome === "failed" || outcome === "interrupted") {
           if (await this.retryParticipant(job, completion)) continue;
           if (terminal(this.run.phase)) break;
           const exhausted = (this.run.maxSubagentRetries ?? 0) > 0 &&
             this.run.subagentRetriesUsed >= this.run.maxSubagentRetries;
-          await this.block(`${job.role} ${outcome}.${exhausted ? " Subagent retry budget exhausted." : ""}`);
+          const recovery = job.kind === "report_only" ? " report-only recovery" : "";
+          await this.block(`${job.role}${recovery} ${outcome}.${exhausted ? " Subagent retry budget exhausted." : ""}`);
           break;
         }
         if (outcome === "succeeded") {
-          job.finished = true;
-          job.completionID = completion.id;
           if (!job.done) {
-            await this.block(`${job.role} stopped without the required structured submission.`);
+            if (await this.recoverReport(job, completion)) continue;
+            if (terminal(this.run.phase)) break;
+            await this.block(job.kind === "report_only"
+              ? `${job.role} report-only recovery stopped without the required structured submission.`
+              : `${job.role} stopped without the required structured submission.`);
             break;
           }
+          job.finished = true;
+          job.completionID = completion.id;
         }
       }
       if (this.run.phase === "HANDOFF" && this.job("builder").finished) {
@@ -1162,6 +1242,7 @@ export class SwarmController {
       role, phase: run?.phase,
       ...(role ? { contextRef: contextReference(run) } : {}),
       submitted: role ? run.jobs.findLast(job => job.role === role)?.done : false,
+      reportOnly: Boolean(role && run.jobs.findLast(job => job.role === role)?.kind === "report_only"),
       dispatchTargets: run ? ["builder", ...(run.workflow
         ? Object.keys(run.workflow.reviewers) : [...requiredReviewers(run), uiReviewer])] : [],
     };

@@ -273,6 +273,14 @@ the whole run; `0` disables retries. The saved budget survives reload/resume.
 Explicit cancellation and ambiguous interruptions never trigger a relaunch.
 Retries preserve the original turn deadline; status shows usage and history
 records each attempt. See the plugin README's **Automatic subagent retries**.
+Newly enrolled runs also allow one **report-only continuation per reviewer per
+candidate** when a reviewer turn succeeds without submitting `swarm_report`
+(for example, after reaching its model-step limit). It keeps the same session,
+candidate, round, and original deadline, and permits only status, ledger reads,
+and report submission from evidence already collected. It does not use the
+failed-execution retry budget or infer approval. Missing evidence still blocks;
+a failed or reportless continuation requires intervention. Existing runs do not
+gain this allowance on reload or resume. Status and history identify recovery.
 To add a reviewer, add its agent definition with a nonempty description, a model
 assignment in each profile, and a workflow entry with a nonempty `description`.
 No controller-code or orchestrator-allowlist edit is needed.

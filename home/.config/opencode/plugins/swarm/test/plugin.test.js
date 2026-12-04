@@ -78,6 +78,77 @@ test("standard instructions include reusable workflow policy without seeded-eval
     /unchanged seed|seeded baseline|at least one genuine|evaluation failure/i);
 });
 
+test("report-only recovery restricts model tools and rejects stale direct and Code Mode calls", async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-report-only-")));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q"], { cwd: directory });
+  const storage = new Map();
+  const hooks = new Map();
+  const recovered = Promise.withResolvers();
+  const hook = domain => async (name, callback) => hooks.set(`${domain}:${name}`, callback);
+  const ctx = {
+    location: { directory }, options: {},
+    storage: {
+      get: async key => structuredClone(storage.get(key)),
+      set: async (key, value) => storage.set(key, structuredClone(value)),
+    },
+    agent: { transform: async () => {} },
+    tool: { transform: async () => {}, hook: hook("tool") },
+    command: { transform: async () => {} },
+    permission: { hook: hook("permission") },
+    session: {
+      hook: hook("session"),
+      get: async () => ({ agent: "test-engineer", location: { directory } }),
+    },
+    event: { subscribe: ({ signal }) => (async function* () {
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    })() },
+  };
+  const cleanup = await setup(ctx, { onRecovery: recovered.resolve });
+  t.after(cleanup);
+  await recovered.promise;
+  const gate = new SwarmController(ctx, directory);
+  const run = {
+    id: "run_report_only", root: "ses_root", location: directory, phase: "REVIEWING",
+    sessions: { "test-engineer": "ses_test" }, candidate: { id: "1:candidate" },
+    jobs: [{ role: "test-engineer", kind: "report_only" }], history: [],
+  };
+  storage.set(gate.key, structuredClone(run));
+  const tools = [
+    "swarm_status", "swarm_context", "swarm_report", "shell", "read", "edit", "patch",
+    "execute", "search", "playwright_browser_click", "ui_browser_browser_click",
+    "subagent", "swarm_candidate", "arbitrary_mcp_tool",
+  ];
+  const event = {
+    sessionID: "ses_test", agent: "test-engineer", system: [],
+    tools: Object.fromEntries(tools.map(name => [name, {}])),
+  };
+  await hooks.get("session:context")(event);
+  assert.deepEqual(Object.keys(event.tools), ["swarm_status", "swarm_context", "swarm_report"]);
+  assert(event.system.some(part => part.text.includes("Do not restart review")));
+  const before = hooks.get("tool:execute.before");
+  for (const tool of tools.slice(3)) {
+    await assert.rejects(before({ sessionID: "ses_test", tool }), /report-only recovery permits only/);
+  }
+  for (const tool of tools.slice(0, 3)) await before({ sessionID: "ses_test", tool });
+  for (const action of ["shell", "edit"]) {
+    const permission = { sessionID: "ses_test", action, resources: ["*"], effect: "allow" };
+    await hooks.get("permission:evaluate")(permission);
+    assert.equal(permission.effect, "deny");
+  }
+  await before({ sessionID: "ses_unrelated", tool: "execute" });
+  // A later full review restores the normal tools without relaxing agent permissions.
+  run.jobs.push({ role: "test-engineer", kind: "work" });
+  storage.set(gate.key, structuredClone(run));
+  await before({ sessionID: "ses_test", tool: "execute" });
+  const normal = { ...event, system: [], tools: Object.fromEntries(tools.map(name => [name, {}])) };
+  await hooks.get("session:context")(normal);
+  assert(normal.tools.execute);
+  const permission = { sessionID: "ses_test", action: "shell", resources: ["node --test"], effect: "allow" };
+  await hooks.get("permission:evaluate")(permission);
+  assert.equal(permission.effect, "allow");
+});
+
 test("reporting handoff asks the orchestrator for the structured summary and complete history", async () => {
   const prompt = packet({
     id: "run_test", phase: "REPORTING", directory: "/repo", candidate: { id: "1:candidate" },
