@@ -13,7 +13,8 @@ An `orchestrator` agent coordinates a
 The orchestrator reads specialist descriptions to decide which expertise the
 task and actual changes need. The default specialist, `ui-design-reviewer`,
 reviews rendered design, usability, accessibility, and responsive layouts.
-All mandatory and selected specialist reviewers run in parallel.
+The saved `after` dependency graph controls dispatch. Ready reviewers run in
+parallel; by default specification review follows all other participating reviewers.
 Browser reviewers use separate Playwright MCP servers to avoid shared state.
 
 The orchestrator owns finding triage: fix or propose dismissal, with reasons.
@@ -318,6 +319,11 @@ into `~/.config/opencode/plugins/swarm/`; no additional home symlink is needed.
     },
     "specification-reviewer": {
       "required": true,
+      "after": [
+        "adversarial-reviewer",
+        "test-engineer",
+        "ui-design-reviewer"
+      ],
       "description": "Verify that the implementation and its evidence satisfy every task requirement."
     },
     "ui-design-reviewer": {
@@ -331,7 +337,21 @@ into `~/.config/opencode/plugins/swarm/`; no additional home symlink is needed.
 - `required: true` always participates and cannot be skipped by the orchestrator.
 - `required: false` is a specialist: the orchestrator reads its workflow
   `description` and records `invoke` or `skip`, with a task-specific reason.
-  There are no path/keyword conditions or ordering dependencies in configuration.
+  There are no path/keyword conditions in configuration.
+- Optional `after` lists reviewer IDs whose reports and completed turns are needed
+  before dispatch. Omitted or empty lists mean no dependencies. Ready reviewers
+  run in parallel, once per candidate, regardless of JSON key order. A repaired
+  candidate starts a new graph execution and needs fresh approvals.
+- Dependencies require completion, not approval: `changes_requested` reports
+  still reach downstream reviewers before triage. A `blocked` verdict, failed
+  execution, deadline, or candidate invalidation still stops the run immediately.
+- Skipped specialists are omitted from the graph and do not block dependents or
+  become selected because another reviewer names them. Their dependencies are
+  not inherited by their dependents.
+- Downstream reviewers must read their participating dependency ancestors'
+  recorded reports and evidence through `swarm_context` before submitting.
+  They can also read those ancestors' findings, but only finding owners can
+  verify fixes or accept dismissals. Unrelated peers' details remain isolated.
 - All configured agents must exist and have a nonempty workflow `description`.
   These descriptions are stored with the configuration in the run. They provide scope
   and invocation criteria, not permission to override workflow policy.
@@ -341,12 +361,16 @@ into `~/.config/opencode/plugins/swarm/`; no additional home symlink is needed.
   decision set, identity, and approval bookkeeping, not semantic relevance.
 - Each candidate's reviewer list and selection reasons persist in status and HTML.
   New runs use configuration loaded by the plugin; `/reload` explicitly reloads
-  external workflow edits. Active/resumed runs keep their enrolled configuration
-  and descriptions, even if new workflow edits are invalid. Invalid edits reject
-  new enrollment without disabling status, recovery, or completion of saved runs.
+  external workflow edits. Active/resumed runs keep their enrolled configuration,
+  descriptions and dependencies, even if new workflow edits are invalid. Invalid
+  edits reject new enrollment without disabling status, recovery, or completion of saved runs.
   Older runs without this configuration retain legacy membership.
+  Existing flat workflows remain parallel; adopting the new graph requires
+  explicit new enrollment, not an ordinary resume of a blocked run.
 - Strict JSON is required. Unknown fields, reserved/invalid agent IDs, and
-  configurations without at least one mandatory reviewer are rejected.
+  configurations without at least one mandatory reviewer are rejected. `after`
+  must be an array of unique known reviewer IDs; self-dependencies and cycles
+  (including cycles through optional reviewers) are rejected at enrollment.
 
 To add a reviewer, create its shared agent definition, add a `reviewers` entry
 with a clear `description` here, and assign its model in each machine profile.
@@ -442,7 +466,7 @@ Read details on demand:
   clarification answers.
 - `candidate`: current candidate identity, full summary, evidence, UI scope,
   file count and reviewer selection; no repository fingerprint manifest.
-- `workflow`: saved reviewer descriptions and selection membership.
+- `workflow`: saved reviewer descriptions, dependencies and selection membership.
 - `findings`: findings, builder responses, triage and owner decisions.
 - `reports`: current review reports and complete verification evidence.
 - `triage`: current request and decisions, including general feedback with no
@@ -452,13 +476,17 @@ Read details on demand:
 - `reporting`: frozen narrative draft, publication errors and HTML result.
   After compaction/reload, a publication retry must reuse the unchanged draft.
 
+Reviewers' findings, reports and historical reports include their own details
+and those of participating dependency ancestors. Builder and orchestrator views
+include all owners. This read access does not change finding decision ownership.
+
 Each response contains consecutive JSON text in `text`, its `offset`, a
 `reference` with run/requirements/candidate identities and the document SHA-256,
 and `nextCursor`. Start with an empty cursor and follow `nextCursor` until
 `null`; concatenate the text fragments to recover the section's JSON document.
 Pages are at most 16,000 UTF-8 bytes of serialized response JSON, including
-escaping and cursor metadata. Reviewers receive their own findings/reports;
-the builder and orchestrator can inspect all owners.
+escaping and cursor metadata. Reviewer detail access follows the dependency
+visibility rules above.
 
 The reference is reusable after compaction or plugin reload. A cursor cannot
 cross runs, sections, participant roles, changed requirements/candidates, or a
@@ -889,7 +917,8 @@ node --test scripts/opencode/opencode-swarms.test.mjs
 ```
 
 Tests cover workflow validation, complete description-based specialist selection,
-mandatory enforcement, parallel dispatch, custom reviewers, saved descriptions,
+mandatory enforcement, graph validation and dependency dispatch, flat-workflow
+compatibility, dependency evidence visibility, custom reviewers, saved descriptions,
 three/four-reviewer approval, UI-scope validation, independent browser routing,
 UI finding ownership across
 repair rounds, missing/denied UI reviewers, blocked UI checks, ownership and dismissal
@@ -905,15 +934,16 @@ fingerprint preservation, approval/role guards, retries, failures, and mocked
 browser launches. Tests do not open browsers or create reports for users.
 
 For a live smoke test, use a disposable Git checkout and a tiny no-UI task. Confirm
-that the orchestrator records a specialist skip reason during SELECTING and three
-reviewer children appear together afterward, no UI reviewer appears, an
-allowlisted local test runs without a prompt, an unfamiliar command still
-requires approval, an explicit deny remains denied, and three approvals lead to
+that the orchestrator records a specialist skip reason during SELECTING and the
+adversarial/test reviewer children appear together afterward, no UI reviewer
+appears, an allowlisted local test runs without a prompt, an unfamiliar command still
+requires approval, an explicit deny remains denied, specification review starts
+only after those reports and turns finish, and three approvals lead to
 `REPORTING`. Repeat with web UI work in a disposable running test application:
 confirm a specialist invoke reason and parallel independent Playwright checks by
-the test engineer (`playwright`) and UI design (`ui-browser`), and that all four
-approvals are required. Confirm
-the orchestrator generates the HTML in `.swarms`, the browser opens, and status
+the test engineer (`playwright`) and UI design (`ui-browser`), specification review
+receives their completed evidence afterward, and all four approvals are required.
+Confirm the orchestrator generates the HTML in `.swarms`, the browser opens, and status
 then becomes `APPROVED` with `htmlReport.path`. Add a non-ignored source file and
 confirm status becomes `BLOCKED`. Do not use
 production data or a valuable dirty checkout for the first live run.

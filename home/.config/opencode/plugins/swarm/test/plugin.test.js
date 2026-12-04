@@ -408,7 +408,7 @@ async function scriptedRun(t, uiChanges) {
     assert.equal(active().phase, "REVIEWING");
     const sessionID = active().sessions[uiReviewer];
     assert.equal(active().jobs.at(-1).role, uiReviewer);
-    assert(active().jobs.filter(job => reviewers.includes(job.role)).every(job => job.finished));
+    assert(active().jobs.filter(job => reviewers.slice(0, 2).includes(job.role)).every(job => job.finished));
     for (const [action, resources, expected] of [
       ["edit", ["code.js"], "deny"],
       ["shell", ["touch candidate"], "deny"],
@@ -422,9 +422,35 @@ async function scriptedRun(t, uiChanges) {
       candidate: active().candidate.id, verdict: "approve", summary: "UI verified",
       evidence: "Scripted Playwright MCP review evidence", findings: [], decisions: [],
     }, sessionID);
-    assert.equal(active().phase, "REVIEW_HANDOFF");
+    assert.equal(active().phase, "REVIEWING", "specification review still needs the saved UI evidence");
     messages.get(sessionID).push({
       type: "idle", id: `msg_ui_${active().round}`, outcome: "succeeded",
+      time: { created: Date.now() },
+    });
+    await cleanup();
+    const nextCleanup = await configure();
+    t.after(nextCleanup);
+    return nextCleanup;
+  };
+  const finishSpecification = async cleanup => {
+    const role = "specification-reviewer";
+    const job = active().jobs.at(-1);
+    assert.equal(job.role, role);
+    assert.equal(job.round, active().round);
+    assert.equal(Boolean(job.finished), false);
+    const dependencies = uiChanges === "none" ? reviewers.slice(0, 2) : [...reviewers.slice(0, 2), uiReviewer];
+    const page = await invoke("context", {
+      run: active().id, section: "reports", cursor: "",
+    }, active().sessions[role]);
+    assert.deepEqual(Object.keys(JSON.parse(page.text)), dependencies);
+    await invoke("report", {
+      candidate: active().candidate.id, verdict: "approve", summary: "Requirements reconciled",
+      evidence: "Reconciled the candidate and recorded independent peer evidence.",
+      findings: [], decisions: [],
+    }, active().sessions[role]);
+    assert.equal(active().phase, "REVIEW_HANDOFF");
+    messages.get(active().sessions[role]).push({
+      type: "idle", id: `msg_specification_${active().round}`, outcome: "succeeded",
       time: { created: Date.now() },
     });
     await cleanup();
@@ -574,7 +600,7 @@ async function scriptedRun(t, uiChanges) {
       assert.equal(event.effect, "allow", command);
     }
   }
-  for (const role of reviewers) {
+  for (const role of reviewers.slice(0, 2)) {
     await invoke("report", {
       candidate: active().candidate.id,
       verdict: role === reviewers[0] ? "changes_requested" : "approve",
@@ -599,11 +625,12 @@ async function scriptedRun(t, uiChanges) {
       time: { created: Date.now() },
     });
   }
-  // Deterministic restart reconciliation also waits for the three final turns.
+  // Restart recovers completed evidence producers before dispatching specification review.
   await reloadedCleanup();
   let finalCleanup = await configure();
   t.after(finalCleanup);
   finalCleanup = await finishUI(finalCleanup);
+  finalCleanup = await finishSpecification(finalCleanup);
   assert.equal(active().phase, "TRIAGING");
   const inactiveTestShell = {
     sessionID: testSession, action: "shell",
@@ -647,7 +674,7 @@ async function scriptedRun(t, uiChanges) {
   t.after(verificationCleanup);
   await select();
   assert.equal(active().phase, "REVIEWING");
-  for (const role of reviewers) {
+  for (const role of reviewers.slice(0, 2)) {
     await invoke("report", {
       candidate: active().candidate.id, verdict: "approve", summary: "Verified",
       evidence: "Scripted regression verification", findings: [],
@@ -663,6 +690,7 @@ async function scriptedRun(t, uiChanges) {
   let approvedCleanup = await configure();
   t.after(approvedCleanup);
   approvedCleanup = await finishUI(approvedCleanup);
+  approvedCleanup = await finishSpecification(approvedCleanup);
   assert.equal((await invoke("status", {}, "ses_root")).phase, "REPORTING");
   assert.equal(openedReports.length, 0);
   const reportInput = {

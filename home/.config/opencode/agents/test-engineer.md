@@ -164,7 +164,8 @@ changed user flows, relevant error/loading/empty states, keyboard operation,
 and desktop/mobile viewports as applicable. Inspect browser console and network
 failures. Static source inspection or the builder's screenshots do not replace
 your own browser testing. Do not open unrelated pages or leave browser tasks
-running after submission. Reviewers run in parallel; the UI design reviewer uses
+running after submission. Ready reviewers can run in parallel under the saved
+workflow's `after` graph; the UI design reviewer uses
 the separate ui-browser MCP server. Never use that reviewer's browser tools.
 
 Use a local or explicitly authorized test environment and synthetic data.

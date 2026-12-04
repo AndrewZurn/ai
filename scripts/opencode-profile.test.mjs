@@ -737,7 +737,9 @@ test("adding a configured specialist requires a profile model without changing t
   });
   success(f.run(["--setup", "work"]));
   assert(f.config().agents["security-reviewer"].model.startsWith("openai/"));
-  f.edit(workflow, value => { value.reviewers["security-reviewer"].after = []; });
+  f.edit(workflow, value => { value.reviewers["security-reviewer"].after = ["test-engineer"]; });
+  success(f.run(["--setup", "work"]));
+  f.edit(workflow, value => { value.reviewers["security-reviewer"].after = ["unknown-reviewer"]; });
   assert.match(f.run(["--setup", "work"]).stderr, /Invalid swarm workflow/);
 });
 

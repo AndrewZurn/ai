@@ -11,6 +11,11 @@
     },
     "specification-reviewer": {
       "required": true,
+      "after": [
+        "adversarial-reviewer",
+        "test-engineer",
+        "ui-design-reviewer"
+      ],
       "description": "Verify that the implementation and its evidence satisfy every task requirement."
     },
     "ui-design-reviewer": {

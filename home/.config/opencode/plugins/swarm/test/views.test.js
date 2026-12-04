@@ -203,6 +203,27 @@ test("reviewer details select owned findings and reports without losing builder 
   assert.equal(readAll(run, "triage", "builder").document.triage.summary, "Address general feedback.");
 });
 
+test("graph reviewers can read dependency ancestors but not unrelated or skipped peers", () => {
+  const run = largeRun();
+  const [root, middle, final] = reviewers;
+  run.workflow.reviewers[middle].after = [root];
+  run.workflow.reviewers[final].after = [middle, "specialist"];
+  run.reports.specialist = { ...run.reports[root], evidence: "Skipped specialist evidence." };
+  for (const [role, expected] of [[root, [root]], [middle, [root, middle]], [final, reviewers]]) {
+    assert.deepEqual(Object.keys(readAll(run, "reports", role).document), expected);
+    assert(readAll(run, "findings", role).document.every(finding => expected.includes(finding.reviewer)));
+    for (const round of readAll(run, "history", role).document.rounds) {
+      assert.deepEqual(Object.keys(round.reports), expected);
+    }
+  }
+  run.workflow.reviewers[final].after = [];
+  assert.deepEqual(Object.keys(readAll(run, "reports", final).document), [final]);
+  run.workflow.reviewers[middle].after = ["specialist"];
+  run.workflow.reviewers[final].after = [middle];
+  assert.deepEqual(Object.keys(readAll(run, "reports", final).document), [middle, final],
+    "a skipped reviewer is omitted rather than bridged to its own dependencies");
+});
+
 test("handoffs do not confuse a previous completed dispatch with the new assignment", () => {
   const run = largeRun();
   run.phase = "BUILDING";

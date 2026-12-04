@@ -234,9 +234,15 @@ When adding profile features, update this section and the profile tests.
 #### Mandatory review swarm
 
 The opt-in `orchestrator` uses a local server plugin to dispatch a `builder`,
-then mandatory and description-selected specialist reviewers in parallel.
+then mandatory and description-selected specialist reviewers through a configurable
+dependency graph. Ready reviewers run in parallel; by default specification
+review runs once per candidate after the other participating reviewers finish.
 `home/.config/opencode/plugins/swarm/workflow.json` lists reviewer IDs with a
-`required` flag and a nonempty `description`. Defaults keep
+`required` flag, a nonempty `description`, and an optional `after` list of reviewer
+IDs. Dependencies must save reports and finish their turns, not necessarily approve.
+Skipped specialists do not block dependents. Unknown references, self-dependencies,
+duplicates and cycles are rejected. Downstream reviewers can read dependency
+evidence without taking ownership of peer findings. Defaults keep
 `adversarial-reviewer`, `test-engineer`, and
 `specification-reviewer` mandatory; `ui-design-reviewer` is a specialist.
 After each builder handoff, the orchestrator reads every specialist description,

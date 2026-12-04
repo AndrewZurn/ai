@@ -31,7 +31,8 @@ permissions:
 
 You independently review UI design and usability. Do not edit source or tests,
 launch agents, or implement fixes. The orchestrator selects you when your
-description applies to the actual task and changes. All reviewers run in parallel.
+description applies to the actual task and changes. The saved workflow's `after`
+graph controls dispatch; reviewers with satisfied dependencies run in parallel.
 Once enrolled, verify later repair rounds too.
 
 Read the original requirements, design references, project UI conventions, and

@@ -10,6 +10,7 @@ import { requiredReviewers, reviewers, reviewRounds, roundReviewers, uiReviewer 
 import { operatorDefinition, registerOperator } from "../lib/operator.js";
 import { contextDocument } from "../lib/views.js";
 import { readPlan } from "../lib/plan.js";
+import { readWorkflow } from "../lib/workflow.js";
 
 export function fixture(options = {}) {
   const data = new Map();
@@ -77,6 +78,13 @@ export function fixture(options = {}) {
     },
   };
   const dependencies = {
+    // Retain the flat enrolled workflow for existing compatibility tests.
+    // Graph tests pass the real default or a custom graph explicitly.
+    readWorkflow: () => {
+      const workflow = readWorkflow();
+      for (const entry of Object.values(workflow.reviewers)) delete entry.after;
+      return workflow;
+    },
     snapshot: async () => ({
       digest, files: manifest.files.map(file => file.path), manifest: structuredClone(manifest),
     }),
@@ -444,6 +452,210 @@ export const selectionInput = (f, overrides = {}) => ({
         : "The changed settings screen needs the described design and usability review.",
     })),
   ...overrides,
+});
+
+for (const web of [false, true]) {
+  test(`default graph waits for dependency reports and idle turns (${web ? "web" : "no UI"})`, async () => {
+    const f = fixture({ workflow: readWorkflow(), autoFinish: false });
+    await f.start();
+    const input = candidateInput();
+    if (web) input.ui = { changes: "web", evidence: "Local browser test URL and synthetic access." };
+    await f.tool("candidate", input, "builder");
+    await f.finish("builder");
+    const upstream = ["adversarial-reviewer", "test-engineer", ...(web ? [uiReviewer] : [])];
+    const jobs = role => f.state().jobs.filter(job => job.role === role);
+    assert(upstream.every(role => jobs(role).length === 1));
+    assert.equal(jobs("specification-reviewer").length, 0);
+    assert.equal(f.sessions.has(f.state().sessions["specification-reviewer"]), false);
+    for (const role of upstream) {
+      await f.tool("report", reportInput(f, { evidence: `Independent evidence from ${role}.` }), role);
+    }
+    await f.restart().reconcile();
+    assert.equal(jobs("specification-reviewer").length, 0, "reports alone do not finish turns");
+    for (const role of upstream.slice(0, -1)) await f.finish(role);
+    assert.equal(jobs("specification-reviewer").length, 0);
+    await f.finish(upstream.at(-1));
+    assert.equal(jobs("specification-reviewer").length, 1);
+    assert.equal(f.state().phase, "REVIEWING");
+    const evidence = await f.tool("context", {
+      run: f.state().id, section: "reports", cursor: "",
+    }, "specification-reviewer");
+    assert.deepEqual(Object.keys(JSON.parse(evidence.text)), upstream);
+    for (const role of upstream) assert.match(evidence.text, new RegExp(`Independent evidence from ${role}`));
+    const prompt = jobs("specification-reviewer")[0].text;
+    assert.match(prompt, /saved evidence of participating dependency ancestors/);
+    const deliveries = f.deliveries.size;
+    await f.restart().reconcile();
+    await f.gate.reconcile();
+    assert.equal(f.deliveries.size, deliveries, "recovery must not repeat downstream dispatch");
+    assert.equal(jobs("specification-reviewer").length, 1);
+    await f.tool("report", reportInput(f), "specification-reviewer");
+    assert.equal(f.state().phase, "REVIEW_HANDOFF");
+    await f.finish("specification-reviewer");
+    assert.equal(f.state().phase, "APPROVED");
+    assert(f.state().htmlReport.path);
+  });
+}
+
+test("custom graph supports chains and fan-in, and completes dependencies with findings", async () => {
+  const entry = after => ({ required: true, description: "Review this concern.", after });
+  const workflow = { version: 1, reviewers: {
+    final: entry(["left", "right", "optional"]),
+    left: entry(["root"]), right: entry(["root"]), root: entry([]),
+    optional: { ...entry(["root"]), required: false },
+  } };
+  const f = fixture({ workflow });
+  const currentJobs = () => f.state().jobs.filter(job =>
+    job.round === f.state().round && job.role !== "builder" && job.role !== "orchestrator")
+    .map(job => job.role);
+  await f.start();
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  assert.deepEqual(currentJobs(), ["root"], "JSON key order must not control dispatch");
+  await f.tool("report", reportInput(f, { verdict: "changes_requested", findings: [finding] }), "root");
+  assert.deepEqual(currentJobs(), ["root", "left", "right"]);
+  await f.tool("report", reportInput(f), "left");
+  assert.equal(currentJobs().includes("final"), false);
+  await f.tool("report", reportInput(f), "right");
+  assert.deepEqual(currentJobs(), ["root", "left", "right", "final"]);
+  assert.equal(f.state().phase, "REVIEWING", "changes_requested must not bypass downstream review");
+  const upstream = contextDocument(f.state(), "reports", "final");
+  assert.deepEqual(Object.keys(upstream), ["root", "left", "right"]);
+  assert.equal(upstream.root.verdict, "changes_requested");
+  assert.equal(contextDocument(f.state(), "findings", "final")[0].reviewer, "root");
+  await assert.rejects(f.tool("report", reportInput(f, { decisions: [{
+    findingID: `root:${finding.id}`, outcome: "resolved", reason: "Peer evidence was read.",
+  }] }), "final"), /owned by this reviewer/);
+  assert.equal(f.state().findings[0].status, "open");
+  await f.tool("report", reportInput(f), "final");
+  assert.equal(f.state().phase, "TRIAGING");
+});
+
+test("graph runs fresh on repairs and rejects downstream reports from prior dispatches", async () => {
+  const f = fixture({ workflow: { version: 1, reviewers: {
+    final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
+    checks: { required: true, description: "Collect independent evidence." },
+  } } });
+  await f.start();
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  await f.tool("report", reportInput(f, { verdict: "changes_requested" }), "checks");
+  await f.tool("report", reportInput(f), "final");
+  assert.equal(f.state().phase, "TRIAGING");
+  const previous = f.state().candidate.id;
+  await f.tool("triage", triageInput(f));
+  f.change();
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  assert.notEqual(f.state().candidate.id, previous);
+  assert.deepEqual(f.state().reports, {});
+  const downstream = () => f.state().jobs.filter(job => job.role === "final");
+  assert.equal(downstream().length, 1, "old dependency evidence cannot release a new review");
+  await assert.rejects(f.tool("report", reportInput(f), "final"), /not been dispatched/);
+  await f.restart().reconcile();
+  await f.tool("report", reportInput(f), "checks");
+  assert.equal(downstream().length, 2);
+  assert.equal(downstream().at(-1).round, 2);
+  await f.tool("report", reportInput(f), "final");
+  assert.equal(f.state().phase, "APPROVED");
+});
+
+for (const failure of ["blocked", "failed", "missing-report", "timeout", "changed-candidate"]) {
+  test(`dependency ${failure} prevents downstream dispatch`, async () => {
+    const f = fixture({ autoFinish: false, workflow: { version: 1, reviewers: {
+      checks: { required: true, description: "Collect evidence." },
+      final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
+    } } });
+    await f.start();
+    await f.tool("candidate", candidateInput(), "builder");
+    await f.finish("builder");
+    if (failure === "blocked") {
+      await f.tool("report", reportInput(f, { verdict: "blocked", summary: "Test server unavailable." }), "checks");
+    } else if (failure === "missing-report") {
+      await f.finish("checks");
+    } else {
+      if (failure === "failed") {
+        const sessionID = f.state().sessions.checks;
+        f.sessions.get(sessionID).time.idle = 9999;
+        f.messages.get(sessionID).push({
+          id: "msg_failure", type: "idle", outcome: "failed", time: { created: 9999 },
+        });
+      } else if (failure === "timeout") f.advance(31 * 60 * 1000);
+      else f.change();
+      await f.gate.reconcile();
+    }
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.equal(f.state().jobs.some(job => job.role === "final"), false);
+    await f.restart().reconcile();
+    assert.equal(f.state().jobs.some(job => job.role === "final"), false);
+  });
+}
+
+test("graph reload uses the enrolled dependencies, not edited external configuration", async () => {
+  const workflow = { version: 1, reviewers: {
+    checks: { required: true, description: "Collect evidence." },
+    final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
+  } };
+  const f = fixture({ workflow });
+  await f.start();
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  workflow.reviewers.final.after = [];
+  await f.restart().reconcile();
+  assert.deepEqual(f.state().workflow.reviewers.final.after, ["checks"]);
+  assert.equal(f.state().jobs.some(job => job.role === "final"), false);
+  await f.tool("report", reportInput(f), "checks");
+  await f.tool("report", reportInput(f), "final");
+  assert.equal(f.state().phase, "APPROVED");
+});
+
+test("downstream outbox recovery retains the prompt ID after dispatch persistence fails", async () => {
+  const f = fixture({ workflow: { version: 1, reviewers: {
+    checks: { required: true, description: "Collect evidence." },
+    final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
+  } } });
+  await f.start();
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  const save = f.ctx.storage.set;
+  let fail = true;
+  f.ctx.storage.set = async (key, value) => {
+    if (fail && value.jobs?.some(job => job.role === "final" && job.sent)) {
+      fail = false;
+      throw new Error("downstream sent flag not saved");
+    }
+    await save(key, value);
+  };
+  await assert.rejects(f.tool("report", reportInput(f), "checks"), /sent flag not saved/);
+  const pending = f.state().jobs.at(-1);
+  assert.equal(pending.role, "final");
+  assert.equal(pending.sent, false);
+  assert(f.deliveries.has(pending.id));
+  const deliveries = f.deliveries.size;
+  await f.restart().reconcile();
+  assert.equal(f.state().jobs.at(-1).id, pending.id);
+  assert.equal(f.state().jobs.at(-1).sent, true);
+  assert.equal(f.deliveries.size, deliveries);
+  await f.tool("report", reportInput(f), "final");
+  assert.equal(f.state().phase, "APPROVED");
+});
+
+test("downstream deadlines start at dispatch, not while dependencies collect evidence", async () => {
+  const f = fixture({ workflow: { version: 1, reviewers: {
+    checks: { required: true, description: "Collect evidence." },
+    final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
+  } } });
+  await f.start();
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  f.advance(29 * 60 * 1000);
+  await f.tool("report", reportInput(f), "checks");
+  const jobs = f.state().jobs;
+  assert(jobs.find(job => job.role === "final").deadline >
+    jobs.find(job => job.role === "checks").deadline + 28 * 60 * 1000);
+  f.advance(29 * 60 * 1000);
+  await f.tool("report", reportInput(f), "final");
+  assert.equal(f.state().phase, "APPROVED");
 });
 
 async function readSection(f, section, role = "orchestrator") {

@@ -9,7 +9,7 @@ import { files, skills, uniqueFiles, uniqueSkills } from "./attachments.js";
 import { recoverReportTemps, writeReport } from "./html-report.js";
 import { openReport } from "./browser.js";
 import { readPlan } from "./plan.js";
-import { readWorkflow, validateWorkflow } from "./workflow.js";
+import { readWorkflow, reviewerDependencies, validateWorkflow } from "./workflow.js";
 import { ControllerRuntime } from "./runtime.js";
 import { contextPage, contextReference, packet } from "./views.js";
 import { validateCandidateIgnore } from "./candidate-ignore.js";
@@ -199,7 +199,20 @@ export class SwarmController {
 
   async dispatchReviews() {
     this.run.phase = "REVIEWING";
-    for (const reviewer of requiredReviewers(this.run)) await this.enqueue(reviewer);
+    await this.dispatchReadyReviews();
+  }
+
+  async dispatchReadyReviews() {
+    const participants = requiredReviewers(this.run);
+    for (const reviewer of participants) {
+      if (this.job(reviewer)?.round === this.run.round) continue;
+      const ready = reviewerDependencies(this.run.workflow, reviewer, participants).every(role => {
+        const job = this.job(role);
+        return this.run.reports[role]?.candidate === this.run.candidate.id &&
+          job?.round === this.run.round && job.done && job.finished && !job.cancelled;
+      });
+      if (ready) await this.enqueue(reviewer);
+    }
   }
 
   async authorizeReviewers(roles) {
@@ -1026,6 +1039,7 @@ export class SwarmController {
         this.job(uiReviewer)?.round !== this.run.round) {
         await this.enqueue(uiReviewer);
       }
+      if (this.run.workflow && this.run.phase === "REVIEWING") await this.dispatchReadyReviews();
       if (this.run.phase === "REVIEW_HANDOFF" &&
         requiredReviewers(this.run).every(role => this.job(role)?.finished)) {
         if (this.approvedReviews()) {

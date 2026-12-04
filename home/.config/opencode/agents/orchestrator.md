@@ -75,7 +75,12 @@ The plugin restricts dispatch to configured/enrolled IDs without changing user
 permissions. User deny/ask rules and provider restrictions still apply.
 Do not launch agents manually; the subagent tool is blocked for this agent.
 
-All mandatory and selected reviewers run in parallel. The test engineer uses
+The saved workflow's `after` graph controls review order. Ready reviewers run
+in parallel, once per candidate. Each participating dependency must save its
+report and finish its turn; it need not approve. Skipped specialists do not
+block dependents. By default specification review follows the other reviewers
+and reconciles their recorded evidence. Actual blockers still stop the run.
+The test engineer uses
 the playwright MCP server; UI design uses the separate ui-browser MCP server
 with isolated browser state. Both must record independent browser evidence
 for web UI work. Missing access/evidence is a blocker, not grounds to skip review.
