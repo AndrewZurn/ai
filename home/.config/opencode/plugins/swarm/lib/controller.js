@@ -1,8 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
-  candidate, inputs, report, requireThat, requiredReviewers, requirementsDigest,
-  terminal, triage, uiReviewer, validate, validateExecutiveSummary,
+  approvedReviews, candidate, coversExactly, inputs, openFindings, report, requireThat, requiredReviewers,
+  requirementsDigest, sha256, terminal, triage, uiReviewer, validate, validateExecutiveSummary, workflowRoles,
 } from "./protocol.js";
 import { snapshot, trackedFiles } from "./snapshot.js";
 import { files, skills, uniqueFiles, uniqueSkills } from "./attachments.js";
@@ -11,7 +11,7 @@ import { openReport } from "./browser.js";
 import { readPlan } from "./plan.js";
 import { readWorkflow, reviewerDependencies, validateWorkflow } from "./workflow.js";
 import { ControllerRuntime } from "./runtime.js";
-import { contextPage, contextReference, packet } from "./views.js";
+import { contextPage, contextReference, packet, participantRole } from "./views.js";
 import { validateCandidateIgnore } from "./candidate-ignore.js";
 import { runTitle } from "./titles.js";
 import { reportOnlyInstructions } from "./instructions.js";
@@ -20,7 +20,20 @@ import {
 } from "./plan-diagnostics.js";
 
 const id = prefix => `${prefix}_${randomUUID().replaceAll("-", "")}`;
+export const isBusy = session => session.time.busy > (session.time.idle ?? 0);
+const finishJob = job => Object.assign(job, { done: true, finished: true });
+const cancelJob = job => Object.assign(job, { done: true, cancelled: true });
 const maxMismatchPaths = 20;
+const orchestratorTurns = {
+  plan: { phases: ["PLAN_REVIEW", "CLARIFYING"], label: "plan review", method: "acceptPlan" },
+  select: { phases: ["SELECTING"], label: "reviewer selection", method: "selectReviewers" },
+  triage: { phases: ["TRIAGING"], label: "triage", method: "acceptTriage" },
+  report_html: { phases: ["REPORTING", "APPROVED"], label: "an HTML report", method: "renderReport" },
+};
+
+function requireTurnPhase(turn, phase) {
+  requireThat(turn.phases.includes(phase), `The run is not accepting ${turn.label}.`);
+}
 
 function snapshotChanges(previous, current, contentOnly = false) {
   if (!previous || !current) return [];
@@ -57,7 +70,7 @@ function mismatchSummary(changes) {
 export class SwarmController {
   constructor(ctx, directory, options = {}) {
     this.directory = directory;
-    this.key = `runs/${createHash("sha256").update(directory).digest("hex")}/active`;
+    this.key = `runs/${sha256(directory)}/active`;
     this.runtime = new ControllerRuntime(this.key, options.operationTimeout);
     this.ctx = this.runtime.context(ctx);
     this.snapshot = options.snapshot ?? snapshot;
@@ -99,8 +112,27 @@ export class SwarmController {
     this.runtime.close();
   }
 
+  settled(sessionID) {
+    return this.runtime.pending(sessionID).length === 0;
+  }
+
+  isActiveOrchestrator(session, run = this.run) {
+    return session?.agent === "orchestrator" && session.location?.directory === run.location;
+  }
+
+  requireIdleAndSettled(session, sessionID, role, stage) {
+    requireThat(!isBusy(session) && this.settled(sessionID),
+      `${role} is busy or has an unsettled admission; stop it before ${stage}.`);
+  }
+
   async save() {
     await this.ctx.storage.set(this.key, this.run);
+  }
+
+  async commit(result = this.run) {
+    await this.save();
+    await this.flush();
+    return result;
   }
 
   async fingerprint(directory, options = {}) {
@@ -130,14 +162,8 @@ export class SwarmController {
     await this.ctx.storage.set(`${this.key}/artifacts`, artifacts);
   }
 
-  role(sessionID) {
-    if (!this.run) return null;
-    if (sessionID === this.run.root) return "orchestrator";
-    return Object.keys(this.run.sessions).find(role => this.run.sessions[role] === sessionID) ?? null;
-  }
-
   async authorize(sessionID, expected, historical = false) {
-    const role = this.role(sessionID);
+    const role = participantRole(this.run, sessionID);
     requireThat(role && expected.includes(role), "This session cannot perform this transition.");
     const session = await this.ctx.session.get({ sessionID });
     requireThat((historical && role === "orchestrator") || session.agent === role,
@@ -158,13 +184,17 @@ export class SwarmController {
       .filter(message => !type || message.type === type);
   }
 
+  async idleMessage(sessionID) {
+    return (await this.messages(sessionID, "idle"))[0];
+  }
+
   async outcome(job) {
     const session = await this.ctx.session.get({ sessionID: job.sessionID });
-    if (session.time.busy > (session.time.idle ?? 0)) return;
+    if (isBusy(session)) return;
     // Record the previous idle ID before admitting each prompt. Sessions are
     // never reused while still running, so a different durable idle marker
     // belongs to this turn even if compaction removed the original prompt.
-    const idle = (await this.messages(job.sessionID, "idle"))[0];
+    const idle = await this.idleMessage(job.sessionID);
     if (job.sent && idle?.id !== job.priorIdleID) return idle;
   }
 
@@ -180,28 +210,22 @@ export class SwarmController {
     // Legacy runs keep their original fail-closed behavior. Limits are frozen
     // at enrollment and resume never replenishes the shared budget.
     const used = this.run.subagentRetriesUsed ?? 0;
-    if (used >= (this.run.maxSubagentRetries ?? 0)) return false;
-    if (this.runtime.pending(job.sessionID).length) return false;
+    if (used >= (this.run.maxSubagentRetries ?? 0) || !this.settled(job.sessionID)) return false;
     await this.authorize(job.sessionID, [job.role]);
-    await this.authorizeReviewers([job.role]);
+    await this.authorizeDispatch([job.role]);
     await this.checkCandidate();
     if (terminal(this.run.phase) || this.now() >= job.deadline) return false;
     const session = await this.ctx.session.get({ sessionID: job.sessionID });
-    if (session.time.busy > (session.time.idle ?? 0) ||
-      this.runtime.pending(job.sessionID).length) return false;
-    job.finished = true;
+    if (isBusy(session) || !this.settled(job.sessionID)) return false;
     job.cancelled = true;
-    job.completionID = completion.id;
     job.failure = {
       outcome: completion.outcome,
       ...(error ? { type: diagnosticText(error.type, 128),
         message: diagnosticText(error.message, 600), status: error.status } : {}),
     };
     this.run.subagentRetriesUsed = used + 1;
-    await this.enqueue(job.role);
-    const retry = this.job(job.role);
+    const retry = await this.replaceJob(job, completion);
     retry.retryOf = job.id;
-    retry.deadline = job.deadline;
     retry.text += `\nExecution retry ${used + 1}/${this.run.maxSubagentRetries}: the previous turn ${completion.outcome}. Continue from the saved ledger and current files; preserve partial work and do not repeat external side effects.`;
     this.run.history.push({
       at: this.now(), phase: "SUBAGENT_RETRY", role: job.role,
@@ -220,10 +244,10 @@ export class SwarmController {
       job.candidate !== this.run.candidate?.id || job.requirements !== this.requirementsDigest() ||
       this.run.jobs.some(previous => previous.role === job.role &&
         previous.candidate === job.candidate && previous.kind === "report_only")) return false;
-    requireThat(this.runtime.pending(job.sessionID).length === 0,
+    requireThat(this.settled(job.sessionID),
       `${job.role} has an unsettled admission; stop it before report-only recovery.`);
     await this.authorize(job.sessionID, [job.role]);
-    await this.authorizeReviewers([job.role]);
+    await this.authorizeDispatch([job.role]);
     await this.checkCandidate();
     if (terminal(this.run.phase)) return false;
     if (this.now() >= job.deadline) {
@@ -231,15 +255,9 @@ export class SwarmController {
       return false;
     }
     const session = await this.ctx.session.get({ sessionID: job.sessionID });
-    requireThat(!(session.time.busy > (session.time.idle ?? 0)) &&
-      this.runtime.pending(job.sessionID).length === 0,
-    `${job.role} is busy or has an unsettled admission; stop it before report-only recovery.`);
-    job.finished = true;
-    job.completionID = completion.id;
-    await this.enqueue(job.role, "report_only");
-    const recovery = this.job(job.role);
+    this.requireIdleAndSettled(session, job.sessionID, job.role, "report-only recovery");
+    const recovery = await this.replaceJob(job, completion, "report_only");
     recovery.reportRecoveryOf = job.id;
-    recovery.deadline = job.deadline;
     recovery.text = [
       `Swarm run ${this.run.id}. Role: ${job.role}. Candidate: ${job.candidate}.`,
       reportOnlyInstructions,
@@ -256,13 +274,21 @@ export class SwarmController {
     return true;
   }
 
+  async replaceJob(job, completion, kind) {
+    job.finished = true;
+    job.completionID = completion.id;
+    const replacement = await this.enqueue(job.role, kind);
+    replacement.deadline = job.deadline;
+    return replacement;
+  }
+
   async enqueue(role, kind = role === "orchestrator" ? "notification" : "work") {
     const sessionID = role === "orchestrator" ? this.run.root : this.run.sessions[role];
     const previous = this.job(role);
     const priorIdleID = previous
-      ? (await this.messages(sessionID, "idle"))[0]?.id ?? previous.completionID ?? null
+      ? (await this.idleMessage(sessionID))?.id ?? previous.completionID ?? null
       : null;
-    this.run.jobs.push({
+    const job = {
       role, kind, sessionID, round: this.run.round, id: id("msg"), text: role === "orchestrator" &&
         !["triage", "html_report", "plan_review", "selection"].includes(kind)
         ? `Swarm: ${this.run.phase}. Call swarm_status and report the authoritative outcome. ${this.run.reason ?? ""}`
@@ -274,7 +300,9 @@ export class SwarmController {
         candidate: this.run.candidate?.id, requirements: this.requirementsDigest(),
       } : {}),
       created: this.now(), deadline: this.now() + this.timeout,
-    });
+    };
+    this.run.jobs.push(job);
+    return job;
   }
 
   async requestTriage() {
@@ -309,19 +337,18 @@ export class SwarmController {
     }
   }
 
-  async authorizeReviewers(roles) {
+  async authorizeDispatch(roles, sessionID = this.run.root) {
     for (const role of roles) {
       await this.ctx.agent.get({ agentID: role });
       await this.ctx.permission.assert({
-        sessionID: this.run.root, agent: "orchestrator", action: "subagent", resources: [role],
+        sessionID, agent: "orchestrator", action: "subagent", resources: [role],
       });
     }
   }
 
   async requestSelection() {
-    const specialists = Object.values(this.run.workflow?.reviewers ?? {}).some(entry => !entry.required);
-    if (!specialists) {
-      await this.authorizeReviewers(requiredReviewers(this.run));
+    if (!workflowRoles(this.run.workflow, false).length) {
+      await this.authorizeDispatch(requiredReviewers(this.run));
       await this.checkCandidate();
       if (this.run.phase === "HANDOFF") await this.dispatchReviews();
       return;
@@ -334,27 +361,23 @@ export class SwarmController {
   }
 
   async selectReviewers(input) {
-    requireThat(this.run.phase === "SELECTING", "The run is not accepting reviewer selection.");
     requireThat(input.request === this.run.selectionRequest.id &&
       input.candidate === this.run.candidate.id &&
       this.run.selectionRequest.requirements === this.requirementsDigest(), "Stale reviewer selection.");
-    const specialists = Object.entries(this.run.workflow.reviewers)
-      .filter(([, entry]) => !entry.required).map(([role]) => role);
-    const roles = input.decisions.map(decision => decision.reviewer);
-    requireThat(new Set(roles).size === roles.length && roles.length === specialists.length &&
-      specialists.every(role => roles.includes(role)),
+    const specialists = workflowRoles(this.run.workflow, false);
+    requireThat(coversExactly(specialists, input.decisions.map(decision => decision.reviewer)),
     "Select invoke/skip exactly once for every specialist, and no mandatory or unknown reviewers.");
     for (const decision of input.decisions) {
       requireThat(decision.action === "invoke" || !this.run.selectedReviewers.includes(decision.reviewer),
         "Previously selected specialists remain required for all repair rounds.");
     }
-    await this.authorizeReviewers([...new Set([
+    await this.authorizeDispatch([...new Set([
       ...requiredReviewers(this.run),
       ...input.decisions.filter(decision => decision.action === "invoke").map(decision => decision.reviewer),
     ])]);
     // A permission prompt can outlive the candidate or this turn's deadline.
     await this.checkCandidate();
-    requireThat(this.run.phase === "SELECTING", "The run is not accepting reviewer selection.");
+    requireTurnPhase(orchestratorTurns.select, this.run.phase);
     if (this.now() >= this.job("orchestrator").deadline) {
       await this.block("Orchestrator reviewer selection finished after its deadline.");
       return;
@@ -369,8 +392,7 @@ export class SwarmController {
     this.run.candidate.reviewers = requiredReviewers(this.run);
     this.run.candidate.selection = input.decisions;
     this.run.history.push({ at: this.now(), phase: "REVIEWERS_SELECTED", ...input });
-    this.job("orchestrator").done = true;
-    this.job("orchestrator").finished = true;
+    finishJob(this.job("orchestrator"));
     await this.dispatchReviews();
   }
 
@@ -421,17 +443,15 @@ export class SwarmController {
       try {
         if (diagnostic.stage === "authorize") {
           const signal = AbortSignal.timeout(1000);
-          const evidence = await Promise.allSettled([
+          const [session, agent] = await Promise.allSettled([
             this.ctx.session.get({ sessionID }, { signal }),
             this.ctx.agent.get({ agentID: "orchestrator" }, { signal }),
           ]);
           this.runtime.guard();
+          const policy = entry => entry.status === "fulfilled"
+            ? policyEvidence(entry.value.permissions) : { available: false };
           diagnostic.policy = {
-            capturedAfterFailure: true,
-            session: evidence[0].status === "fulfilled"
-              ? policyEvidence(evidence[0].value.permissions) : { available: false },
-            agent: evidence[1].status === "fulfilled"
-              ? policyEvidence(evidence[1].value.permissions) : { available: false },
+            capturedAfterFailure: true, session: policy(session), agent: policy(agent),
             savedApprovals: "Not exposed by the documented plugin inspection API.",
             limitation: "Policy snapshots are not proof of the winning rule; final hook/policy attribution is unavailable.",
           };
@@ -473,10 +493,7 @@ export class SwarmController {
   }
 
   async requestPlan(dispatch = true) {
-    for (const job of this.run.jobs.filter(job => job.role === "orchestrator" && !job.done)) {
-      job.done = true;
-      job.cancelled = true;
-    }
+    for (const job of this.run.jobs.filter(job => job.role === "orchestrator" && !job.done)) cancelJob(job);
     this.run.phase = "PLAN_REVIEW";
     this.run.planReview = {
       request: id("plan"), requirements: this.requirementsDigest(),
@@ -490,13 +507,10 @@ export class SwarmController {
   }
 
   async acceptPlan(input) {
-    requireThat(["PLAN_REVIEW", "CLARIFYING"].includes(this.run.phase), "The run is not accepting plan review.");
     requireThat(input.request === this.run.planReview.request &&
       this.run.planReview.requirements === this.requirementsDigest(), "Stale plan review request.");
-    const pending = this.run.planReview.questions;
-    const answered = input.answers.map(answer => answer.question);
-    requireThat(new Set(answered).size === answered.length && answered.length === pending.length &&
-      pending.every(question => answered.includes(question)), "Answer every pending plan question exactly once.");
+    requireThat(coversExactly(this.run.planReview.questions, input.answers.map(answer => answer.question)),
+      "Answer every pending plan question exactly once.");
     requireThat(new Set(input.questions).size === input.questions.length &&
       (input.decision === "ready" ? input.questions.length === 0 : input.questions.length > 0),
     "Ready requires no new questions; clarify requires specific unique questions.");
@@ -507,33 +521,37 @@ export class SwarmController {
     this.run.planReview.questions = input.questions;
     this.run.planReview.requirements = this.requirementsDigest();
     this.run.history.push({ at: this.now(), phase: "PLAN_REVIEWED", ...input });
-    this.job("orchestrator").done = true;
-    this.job("orchestrator").finished = true;
+    finishJob(this.job("orchestrator"));
     if (input.decision === "clarify") {
       this.run.phase = "CLARIFYING";
       this.run.planReview.request = id("plan");
     } else {
       this.run.planReview.approved = this.requirementsDigest();
-      if (this.run.findings.some(finding => finding.status === "open") ||
-        Object.values(this.run.reports).some(report => report.verdict === "changes_requested")) {
-        await this.requestTriage();
-      } else {
-        this.run.phase = "BUILDING";
-        this.run.reports = {};
-        await this.enqueue("builder");
-      }
+      await this.buildOrTriage();
     }
   }
 
-  approvedReviews() {
-    return this.run.candidate && requiredReviewers(this.run).every(role =>
-      this.run.reports[role]?.verdict === "approve" &&
-      this.run.reports[role].candidate === this.run.candidate.id) &&
-      !this.run.findings.some(finding => finding.status === "open");
+  async buildOrTriage() {
+    if (openFindings(this.run).length ||
+      Object.values(this.run.reports).some(report => report.verdict === "changes_requested")) {
+      return this.requestTriage();
+    }
+    this.run.phase = "BUILDING";
+    this.run.reports = {};
+    await this.enqueue("builder");
+  }
+
+  async acceptTriage(input) {
+    const next = structuredClone(this.run);
+    triage(next, input);
+    this.run = next;
+    finishJob(this.job("orchestrator"));
+    this.run.history.push({ at: this.now(), phase: "TRIAGED", ...input });
+    await this.enqueue("builder");
   }
 
   async requestReport() {
-    requireThat(this.approvedReviews(), "HTML reporting requires all required matching reviewer approvals.");
+    requireThat(approvedReviews(this.run), "HTML reporting requires all required matching reviewer approvals.");
     this.run.phase = "REPORTING";
     this.run.reportRequest = {
       id: id("html"), candidate: this.run.candidate.id,
@@ -551,13 +569,11 @@ export class SwarmController {
 
   async renderReport(input, signal) {
     signal?.throwIfAborted();
-    requireThat(["REPORTING", "APPROVED"].includes(this.run.phase),
-      "The run is not accepting an HTML report.");
     requireThat(input.request === this.run.reportRequest?.id &&
       input.candidate === this.run.candidate.id &&
       this.run.reportRequest.requirements === this.requirementsDigest(),
     "Stale HTML report request or candidate.");
-    requireThat(this.approvedReviews(), "HTML reporting requires all required matching reviewer approvals.");
+    requireThat(approvedReviews(this.run), "HTML reporting requires all required matching reviewer approvals.");
     validateExecutiveSummary(this.run, input);
     if (this.run.reportDraft) {
       requireThat(JSON.stringify(this.run.reportDraft) === JSON.stringify(input),
@@ -587,8 +603,7 @@ export class SwarmController {
     this.run.htmlReport = { ...artifact, request: input.request, browser: { state: "requested" } };
     this.run.reportError = null;
     this.run.phase = "APPROVED";
-    this.job("orchestrator").done = true;
-    this.job("orchestrator").finished = true;
+    finishJob(this.job("orchestrator"));
     this.run.history.push({
       at: this.now(), phase: "APPROVED", candidate: this.run.candidate.id, report: artifact.path,
     });
@@ -604,12 +619,12 @@ export class SwarmController {
   }
 
   async stopParticipants({ rootInboxConfirmed = false } = {}) {
-    if (this.runtime.pending(this.run.root).length) this.run.rootStopRequired = true;
+    if (!this.settled(this.run.root)) this.run.rootStopRequired = true;
     const participants = [...new Set(this.run.jobs
       .filter(job => job.role !== "orchestrator").map(job => job.sessionID)
       .concat(this.run.rootStopRequired ? [this.run.root] : []))];
     const results = await Promise.allSettled(participants.map(async sessionID => {
-      requireThat(this.runtime.pending(sessionID).length === 0,
+      requireThat(this.settled(sessionID),
         `Session ${sessionID} has an unsettled admission; retry stopping it after the request settles.`);
       let session;
       try {
@@ -621,7 +636,7 @@ export class SwarmController {
       if (sessionID === this.run.root) {
         // A root tool may be the caller. Do not deadlock by interrupting its own
         // turn: the operator must interrupt the root before retrying recovery.
-        requireThat(!(session.time.busy > (session.time.idle ?? 0)),
+        requireThat(!isBusy(session),
           "The orchestrator has an uncertain admission; interrupt its session before retrying.");
         requireThat(rootInboxConfirmed,
           "The orchestrator inbox is unconfirmed; use oc2-swarms interrupt/cancel to clear queued input.");
@@ -629,77 +644,59 @@ export class SwarmController {
         return;
       }
       await this.ctx.session.interrupt({ sessionID, resume: false });
-      requireThat(this.runtime.pending(sessionID).length === 0,
+      requireThat(this.settled(sessionID),
         `Session ${sessionID} has an unsettled admission; retry stopping it after the request settles.`);
       const stopped = await this.ctx.session.get({ sessionID });
-      requireThat(!(stopped.time.busy > (stopped.time.idle ?? 0)),
-        `Session ${sessionID} is still running.`);
+      requireThat(!isBusy(stopped), `Session ${sessionID} is still running.`);
     }));
     return results.flatMap((result, index) => result.status === "rejected"
       ? [{ sessionID: participants[index], reason: result.reason?.message ?? String(result.reason) }]
       : []);
   }
 
+  async confirmParticipantStops(message, options) {
+    this.run.stopFailures = await this.stopParticipants(options);
+    await this.save();
+    requireThat(this.run.stopFailures.length === 0, message);
+  }
+
   async block(reason, phase = "BLOCKED", notify = true) {
-    const wasBlocked = this.run.phase === "BLOCKED";
-    const priorReason = this.run.reason;
+    const continuing = this.run.phase === "BLOCKED";
+    const firstReason = continuing ? this.run.reason ?? reason : reason;
     this.run.phase = phase;
     this.run.reason = reason;
-    if (phase === "BLOCKED" && (!wasBlocked || !this.run.blockCause)) {
-      this.run.blockCause = {
-        id: id("block"), at: this.now(), reason: wasBlocked ? priorReason ?? reason : reason,
-        candidate: this.run.candidate?.id ?? null, notify,
-      };
-    }
-    if (phase === "BLOCKED" && !notify && this.run.blockCause) {
-      this.run.blockCause.notify = false;
-    }
-    const blockCauseID = phase === "BLOCKED" ? this.run.blockCause?.id : null;
-    const hasBlockNotice = this.run.jobs.some(job =>
-      job.role === "orchestrator" && job.kind === "notification" &&
-      job.blockCauseID === blockCauseID && !job.cancelled);
     this.run.history.push({
       at: this.now(), phase, reason, candidate: this.run.candidate, reports: this.run.reports,
     });
+    if (!this.settled(this.run.root)) this.run.rootStopRequired = true;
+    const notice = await this.ensureBlockNotification({ continuing, reason: firstReason, notify });
     // Persist the failure before cancellation: late reports can never approve.
-    for (const job of this.run.jobs) {
-      if (hasBlockNotice && job.blockCauseID === blockCauseID) continue;
-      job.done = true;
-      job.cancelled = true;
-    }
-    if (this.runtime.pending(this.run.root).length) this.run.rootStopRequired = true;
-    const root = notify && !hasBlockNotice && !this.run.rootStopRequired
-      ? await this.ctx.session.get({ sessionID: this.run.root }).catch(() => null) : null;
-    if (notify && root?.agent === "orchestrator" && root.location.directory === this.run.location) {
-      await this.enqueue("orchestrator");
-    }
+    for (const job of this.run.jobs) if (job !== notice) cancelJob(job);
     await this.save();
     this.run.stopFailures = await this.stopParticipants();
     await this.save();
   }
 
-  async ensureBlockNotification() {
-    if (this.run.phase !== "BLOCKED" || this.run.blockCause?.notify === false ||
-      this.run.rootStopRequired ||
-      this.runtime.pending(this.run.root).length) return;
-    if (!this.run.blockCause) {
+  async ensureBlockNotification(block) {
+    if (this.run.phase !== "BLOCKED") return;
+    if (block?.continuing === false || !this.run.blockCause) {
       this.run.blockCause = {
-        id: id("block"), at: this.now(),
-        reason: this.run.reason ?? "The run is blocked.",
+        id: id("block"), at: this.now(), reason: block?.reason ?? this.run.reason ?? "The run is blocked.",
         candidate: this.run.candidate?.id ?? null, notify: true,
       };
     }
+    if (block?.notify === false) this.run.blockCause.notify = false;
+    // Only recovery adopts an untagged legacy notice. A new stop cancels it.
     const notice = this.run.jobs.find(job =>
       job.role === "orchestrator" && job.kind === "notification" && !job.cancelled &&
-      (!job.blockCauseID || job.blockCauseID === this.run.blockCause.id));
+      (job.blockCauseID === this.run.blockCause.id || (!block && !job.blockCauseID)));
     if (notice) {
       notice.blockCauseID = this.run.blockCause.id;
-      return;
+      return notice;
     }
+    if (this.run.blockCause.notify === false || this.run.rootStopRequired || !this.settled(this.run.root)) return;
     const root = await this.ctx.session.get({ sessionID: this.run.root }).catch(() => null);
-    if (root?.agent === "orchestrator" && root.location?.directory === this.run.location) {
-      await this.enqueue("orchestrator");
-    }
+    if (this.isActiveOrchestrator(root)) return this.enqueue("orchestrator");
   }
 
   async checkCandidate() {
@@ -747,7 +744,7 @@ export class SwarmController {
             (job.done ? this.run.reports[job.role]?.candidate === job.candidate : !this.run.reports[job.role]),
           "Report-only recovery no longer matches the active review.");
         }
-        requireThat(this.runtime.pending(job.sessionID).length === 0,
+        requireThat(this.settled(job.sessionID),
           `${job.role} has an unsettled admission; stop it before retry dispatch.`);
         await this.authorize(job.sessionID, [job.role]);
         if ((await this.messages(job.sessionID, "user")).some(message => message.id === job.id)) {
@@ -758,13 +755,11 @@ export class SwarmController {
         }
         requireThat(!job.done,
           `${job.role} submitted without verifiable prompt admission; do not resend submitted work.`);
-        await this.authorizeReviewers([job.role]);
+        await this.authorizeDispatch([job.role]);
         await this.checkCandidate();
         if (terminal(this.run.phase)) return;
         const session = await this.ctx.session.get({ sessionID: job.sessionID });
-        requireThat(!(session.time.busy > (session.time.idle ?? 0)) &&
-          this.runtime.pending(job.sessionID).length === 0,
-        `${job.role} is busy or has an unsettled admission; stop it before retry dispatch.`);
+        this.requireIdleAndSettled(session, job.sessionID, job.role, "retry dispatch");
         requireThat(this.now() < job.deadline,
           `${job.role} exceeded its deadline before retry dispatch.`);
       } catch (error) {
@@ -788,14 +783,11 @@ export class SwarmController {
         });
       } else {
         const root = await this.ctx.session.get({ sessionID: job.sessionID }).catch(() => null);
-        if (root?.agent !== "orchestrator" || root.location.directory !== this.run.location) {
-          job.done = true;
-          job.cancelled = true;
+        if (!this.isActiveOrchestrator(root)) {
+          cancelJob(job);
           return;
         }
-      }
-      if (job.role === "orchestrator") {
-        requireThat(!this.run.rootStopRequired && this.runtime.pending(job.sessionID).length === 0,
+        requireThat(!this.run.rootStopRequired && this.settled(job.sessionID),
           "The orchestrator has an unsettled admission; stop it before another dispatch.");
       }
       try {
@@ -803,12 +795,10 @@ export class SwarmController {
           // Permissions and session creation can wait while identity changes.
           // Revalidate agent, parent and location at the admission boundary.
           const session = await this.authorize(job.sessionID, [job.role]);
-          requireThat(!(session.time.busy > (session.time.idle ?? 0)) &&
-            this.runtime.pending(job.sessionID).length === 0,
-          `${job.role} is busy or has an unsettled admission; stop it before retry prompt admission.`);
+          this.requireIdleAndSettled(session, job.sessionID, job.role, "retry prompt admission");
+          requireThat(this.now() < job.deadline,
+            `${job.role} exceeded its deadline before retry prompt admission.`);
         }
-        requireThat(!(job.retryOf || job.reportRecoveryOf) || this.now() < job.deadline,
-          `${job.role} exceeded its deadline before retry prompt admission.`);
         await this.ctx.session.prompt({
           sessionID: job.sessionID, id: job.id, text: job.text,
             ...(job.role === "orchestrator" && job.kind !== "plan_review" ? {} : {
@@ -849,15 +839,9 @@ export class SwarmController {
       const workflow = structuredClone(this.workflow);
       for (const role of Object.keys(workflow.reviewers))
         await this.ctx.agent.get({ agentID: role });
-      const mandatory = Object.entries(workflow.reviewers)
-        .filter(([, entry]) => entry.required).map(([role]) => role);
+      const mandatory = workflowRoles(workflow, true);
       // Fail before dispatch if one of the required agents is unavailable or denied.
-      for (const agent of ["builder", ...mandatory]) {
-        await this.ctx.agent.get({ agentID: agent });
-        await this.ctx.permission.assert({
-          sessionID, agent: "orchestrator", action: "subagent", resources: [agent],
-        });
-      }
+      await this.authorizeDispatch(["builder", ...mandatory], sessionID);
       // Preflight uses the new policy, not the policy of an archived run.
       await this.fingerprint(this.directory, { candidateIgnore: this.candidateIgnore });
       const users = (await this.messages(sessionID, "user")).reverse()
@@ -871,10 +855,7 @@ export class SwarmController {
         skills: skills(message.skills),
       }));
       if (this.run) {
-        this.run.stopFailures = await this.stopParticipants();
-        await this.save();
-        requireThat(this.run.stopFailures.length === 0,
-          "Cannot start a new run: prior child turns could not be confirmed stopped.");
+        await this.confirmParticipantStops("Cannot start a new run: prior child turns could not be confirmed stopped.");
         await this.ctx.storage.set(`${this.key}/${this.run.id}`, this.run);
       }
       this.run = {
@@ -894,7 +875,7 @@ export class SwarmController {
         jobs: [], findings: [], reports: {}, history: [], candidate: null,
         triageRequest: null, triage: null, reportRequest: null, htmlReport: null,
         candidateInvalidation: null, blockCause: null,
-        rootIdleID: (await this.messages(sessionID, "idle"))[0]?.id ?? null,
+        rootIdleID: (await this.idleMessage(sessionID))?.id ?? null,
       };
       this.runtime.bind(this.run.id);
       await this.requestPlan();
@@ -926,31 +907,20 @@ export class SwarmController {
     return this.locked(async () => {
       requireThat(this.run,
         "No swarm run exists in this checkout. Use /swarm-plan-diagnostic for failed enrollment evidence.");
-      await this.authorize(sessionID, name === "candidate" ? ["builder"]
-        : name === "report" ? requiredReviewers(this.run) : ["triage", "report_html", "plan", "select"].includes(name) ? ["orchestrator"]
-        : ["orchestrator", "builder", ...requiredReviewers(this.run)], ["status", "context"].includes(name));
-      const role = this.role(sessionID);
+      const turn = orchestratorTurns[name];
+      const expectedRoles = turn ? ["orchestrator"]
+        : name === "candidate" ? ["builder"]
+        : name === "report" ? requiredReviewers(this.run)
+        : ["orchestrator", "builder", ...requiredReviewers(this.run)];
+      await this.authorize(sessionID, expectedRoles, ["status", "context"].includes(name));
+      const role = participantRole(this.run, sessionID);
       await this.checkCandidate();
-      if (name === "context") {
-        const page = contextPage(this.run, input, role);
-        await this.save();
-        await this.flush();
-        return page;
-      }
+      if (name === "context") return this.commit(contextPage(this.run, input, role));
       if (["candidate", "report"].includes(name)) {
         requireThat(admitted && admitted === this.job(role)?.id && !this.job(role).cancelled,
           "Stale dispatch: this call belongs to a previous or undispatched turn.");
       }
-      if (name === "select") {
-        requireThat(this.run.phase === "SELECTING", "The run is not accepting reviewer selection.");
-      } else if (name === "plan") {
-        requireThat(["PLAN_REVIEW", "CLARIFYING"].includes(this.run.phase), "The run is not accepting plan review.");
-      } else if (name === "report_html") {
-        requireThat(["REPORTING", "APPROVED"].includes(this.run.phase),
-          "The run is not accepting an HTML report.");
-      } else if (name === "triage") {
-        requireThat(this.run.phase === "TRIAGING", "The run is not accepting triage.");
-      }
+      if (turn) requireTurnPhase(turn, this.run.phase);
       const job = this.job(role);
       if (name === "report") {
         requireThat(job.round === undefined || job.round === this.run.round,
@@ -962,20 +932,8 @@ export class SwarmController {
         await this.flush();
         return this.run;
       }
-      if (name === "select") {
-        await this.selectReviewers(input);
-      } else if (name === "plan") {
-        await this.acceptPlan(input);
-      } else if (name === "report_html") {
-        await this.renderReport(input, signal);
-      } else if (name === "triage") {
-        const next = structuredClone(this.run);
-        triage(next, input);
-        this.run = next;
-        this.job("orchestrator").done = true;
-        this.job("orchestrator").finished = true;
-        this.run.history.push({ at: this.now(), phase: "TRIAGED", ...input });
-        await this.enqueue("builder");
+      if (turn) {
+        await this[turn.method](input, signal);
       } else if (name === "candidate") {
         // Mutate a copy: a rejected response must not partially change the ledger.
         const next = structuredClone(this.run);
@@ -984,10 +942,7 @@ export class SwarmController {
         });
         candidate(next, input, await this.fingerprint(this.directory));
         if (!next.workflow && requiredReviewers(next).includes(uiReviewer) && !next.sessions[uiReviewer]) {
-          await this.ctx.agent.get({ agentID: uiReviewer });
-          await this.ctx.permission.assert({
-            sessionID: this.run.root, agent: "orchestrator", action: "subagent", resources: [uiReviewer],
-          });
+          await this.authorizeDispatch([uiReviewer]);
           next.sessions[uiReviewer] = id("ses");
         }
         this.run = next;
@@ -1012,9 +967,7 @@ export class SwarmController {
           this.run.phase = "REVIEW_HANDOFF";
         }
       }
-      await this.save();
-      await this.flush();
-      return this.run;
+      return this.commit();
     }, signal);
   }
 
@@ -1056,37 +1009,28 @@ export class SwarmController {
         requireThat(this.run.phase === "BLOCKED", "Only a blocked run can resume.");
         requireThat(typeof this.run.plan?.content === "string" && this.run.plan.content.trim() &&
           this.run.plan.sha256, "This run has no saved plan snapshot. Start a new /swarm --plan <path> run.");
-        const reportResume = this.run.reportRequest && this.approvedReviews() &&
+        const reportResume = this.run.reportRequest && approvedReviews(this.run) &&
           this.run.reportRequest.candidate === this.run.candidate.id &&
           this.run.reportRequest.requirements === this.requirementsDigest() &&
           (await this.fingerprint(this.directory)).digest === this.run.candidate.digest;
         requireThat(reportResume || this.run.round < this.run.maxRounds,
           "Round limit reached. Start a new run explicitly.");
-        this.run.stopFailures = await this.stopParticipants();
-        await this.save();
-        requireThat(this.run.stopFailures.length === 0,
+        await this.confirmParticipantStops(
           "Cannot resume: prior child turns could not be confirmed stopped. Retry after resolving stopFailures.");
         this.run.reason = null;
         this.run.blockCause = null;
         this.run.planReadFailure = null;
-        this.run.rootIdleID = (await this.messages(sessionID, "idle"))[0]?.id ?? null;
+        this.run.rootIdleID = (await this.idleMessage(sessionID))?.id ?? null;
         if (this.run.plan && this.run.planReview?.approved !== this.requirementsDigest()) {
           await this.requestPlan();
         } else if (reportResume) {
           await this.requestReport();
-        } else if (this.run.findings.some(finding => finding.status === "open") ||
-          Object.values(this.run.reports).some(report => report.verdict === "changes_requested")) {
-          await this.requestTriage();
         } else {
-          this.run.phase = "BUILDING";
-          this.run.reports = {};
-          await this.enqueue("builder");
+          await this.buildOrTriage();
         }
       }
       await this.checkCandidate();
-      await this.save();
-      await this.flush();
-      return this.run;
+      return this.commit();
     }, signal);
   }
 
@@ -1103,7 +1047,7 @@ export class SwarmController {
       if (!this.run || this.run.id !== admitted.id ||
         this.run.root !== sessionID || this.run.phase === "CANCELLED") return;
       const root = await this.ctx.session.get({ sessionID });
-      if (root.agent !== "orchestrator" || root.location.directory !== this.run.location) {
+      if (!this.isActiveOrchestrator(root)) {
         if (!terminal(this.run.phase)) await this.block("The primary session left the workflow.");
         return;
       }
@@ -1113,8 +1057,7 @@ export class SwarmController {
       this.run.skills = uniqueSkills([...this.run.skills, ...skills(prompt.skills)]);
       this.run.history.push({ at: this.now(), messageID, clarification: prompt.text });
       if (["PLAN_REVIEW", "CLARIFYING"].includes(this.run.phase)) {
-        this.job("orchestrator").done = true;
-        this.job("orchestrator").finished = true;
+        finishJob(this.job("orchestrator"));
         await this.requestPlan(false);
         await this.save();
         return;
@@ -1128,17 +1071,15 @@ export class SwarmController {
     return this.locked(async () => {
       if (!this.run) return;
       const root = await this.ctx.session.get({ sessionID: this.run.root });
-      if (!terminal(this.run.phase) && root.outcome === "interrupted" &&
-        !(root.time.busy > (root.time.idle ?? 0))) {
-        const idle = (await this.messages(this.run.root, "idle"))[0];
+      if (!terminal(this.run.phase) && root.outcome === "interrupted" && !isBusy(root)) {
+        const idle = await this.idleMessage(this.run.root);
         if (idle && idle.id !== this.run.rootIdleID) {
           await this.block("Orchestrator interrupted. Resume explicitly after checking the stopped participants.",
             "BLOCKED", false);
           return;
         }
       }
-      if (!terminal(this.run.phase) && (root.agent !== "orchestrator" ||
-        root.location.directory !== this.run.location)) {
+      if (!terminal(this.run.phase) && !this.isActiveOrchestrator(root)) {
         await this.block("The orchestrator changed agent or location.");
       }
       await this.checkCandidate();
@@ -1210,7 +1151,7 @@ export class SwarmController {
       if (this.run.workflow && this.run.phase === "REVIEWING") await this.dispatchReadyReviews();
       if (this.run.phase === "REVIEW_HANDOFF" &&
         requiredReviewers(this.run).every(role => this.job(role)?.finished)) {
-        if (this.approvedReviews()) {
+        if (approvedReviews(this.run)) {
           await this.checkCandidate();
           if (this.run.phase === "REVIEW_HANDOFF") {
             await this.requestReport();
@@ -1221,8 +1162,7 @@ export class SwarmController {
           await this.requestTriage();
         }
       }
-      await this.save();
-      await this.flush();
+      await this.commit();
     });
   }
 
@@ -1230,19 +1170,17 @@ export class SwarmController {
     // Hooks can run during a locked dispatch or permission assertion. A durable
     // read avoids re-entering that lock and never observes uncommitted changes.
     const run = await this.ctx.storage.get(this.key);
-    const role = run && (run.root === sessionID ? "orchestrator"
-      : Object.keys(run.sessions).find(role => run.sessions[role] === sessionID));
-    if (role === "orchestrator") {
-      const session = await this.ctx.session.get({ sessionID });
-      if (session.agent !== "orchestrator" || session.location.directory !== run.location) {
-        return { phase: run.phase };
-      }
+    const role = run && participantRole(run, sessionID);
+    if (role === "orchestrator" &&
+      !this.isActiveOrchestrator(await this.ctx.session.get({ sessionID }), run)) {
+      return { phase: run.phase };
     }
+    const job = role ? run.jobs.findLast(entry => entry.role === role) : null;
     return {
       role, phase: run?.phase,
       ...(role ? { contextRef: contextReference(run) } : {}),
-      submitted: role ? run.jobs.findLast(job => job.role === role)?.done : false,
-      reportOnly: Boolean(role && run.jobs.findLast(job => job.role === role)?.kind === "report_only"),
+      submitted: job?.done ?? false,
+      reportOnly: job?.kind === "report_only",
       dispatchTargets: run ? ["builder", ...(run.workflow
         ? Object.keys(run.workflow.reviewers) : [...requiredReviewers(run), uiReviewer])] : [],
     };

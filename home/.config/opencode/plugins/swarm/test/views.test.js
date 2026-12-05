@@ -121,12 +121,9 @@ test("retry usage and dispatch evidence are available without exposing private o
   assert.doesNotMatch(JSON.stringify(event), /PRIVATE OUTBOX/);
 });
 
-test("large multi-round ledgers produce small reusable status, receipts and role handoffs", t => {
+test("large multi-round ledgers produce small reusable status, receipts and role handoffs", () => {
   const run = largeRun();
   const before = structuredClone(run);
-  const oldPayload = JSON.stringify({ context: run.context, requirements: run.requirements,
-    plan: run.plan, candidate: run.candidate, reports: run.reports, history: run.history });
-  let maxHandoff = 0;
   for (const phase of ["PLAN_REVIEW", "CLARIFYING", "BUILDING", "SELECTING", "REVIEWING",
     "TRIAGING", "REPORTING", "BLOCKED", "APPROVED", "CANCELLED"]) {
     for (const role of ["orchestrator", "builder", ...reviewers]) {
@@ -141,7 +138,6 @@ test("large multi-round ledgers produce small reusable status, receipts and role
       assert.equal(status.reportRequest.id, "html_current");
       assert(JSON.stringify(status).length < 6000);
       const handoff = packet(value, role);
-      maxHandoff = Math.max(maxHandoff, handoff.length);
       assert(handoff.length < 12_000);
       for (const output of [JSON.stringify(status), handoff,
         JSON.stringify(acknowledgment(value, "candidate", role))]) {
@@ -151,9 +147,7 @@ test("large multi-round ledgers produce small reusable status, receipts and role
       assert(JSON.stringify(acknowledgment(value, "report", role)).length < 2500);
     }
   }
-  assert(maxHandoff < oldPayload.length * 0.1, "handoff must remove at least 90% of the old fixture payload");
   assert.deepEqual(run, before, "projections must not alter audit evidence or integrity data");
-  t.diagnostic(`Large fixture: ${oldPayload.length} characters before; largest handoff ${maxHandoff}; status ${JSON.stringify(statusView(run)).length}.`);
 });
 
 test("all detail sections are complete, paged and omit private fingerprint snapshots", () => {

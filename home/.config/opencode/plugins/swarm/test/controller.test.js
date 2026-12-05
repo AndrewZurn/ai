@@ -173,6 +173,80 @@ async function failParticipant(f, role, outcome = "failed", error) {
   Object.assign(f.messages.get(sessionID).at(-1), { outcome, ...(error ? { error } : {}) });
 }
 
+function failNextWrite(f, matches, message, { afterSave = false } = {}) {
+  const save = f.ctx.storage.set;
+  f.ctx.storage.set = async (key, run) => {
+    if (key !== f.gate.key || !matches(run)) return save(key, run);
+    f.ctx.storage.set = save;
+    if (afterSave) await save(key, run);
+    throw new Error(message);
+  };
+}
+
+async function crashAfterRetryReservation(f) {
+  await f.start();
+  await failParticipant(f, "builder");
+  failNextWrite(f, run => run.jobs.some(job => job.retryOf), "crash after retry reservation", { afterSave: true });
+  await assert.rejects(f.gate.reconcile(), /crash after retry reservation/);
+  const retry = f.state().jobs.at(-1);
+  assert(retry.retryOf && !retry.sent && !f.deliveries.has(retry.id));
+  return retry.id;
+}
+
+function rejectDuplicatePrompt(f, id) {
+  const prompt = f.ctx.session.prompt;
+  f.ctx.session.prompt = async input => {
+    assert.notEqual(input.id, id, "observe the admitted prompt instead of resending it");
+    return prompt(input);
+  };
+}
+
+function pauseOperation(operation) {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  return {
+    entered: entered.promise, release: release.resolve,
+    async wait(...args) {
+      entered.resolve();
+      await release.promise;
+      return operation?.(...args);
+    },
+  };
+}
+
+const chainWorkflow = () => ({ version: 1, reviewers: {
+  checks: { required: true, description: "Collect evidence." },
+  final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
+} });
+
+async function approveReviewers(f, roles = reviewers) {
+  for (const role of roles) await f.tool("report", reportInput(f), role);
+}
+
+function testOperator(f) {
+  let handlers;
+  registerOperator({ rpc: { register: (_, methods) => { handlers = methods; } } },
+    f.gate, operatorDefinition);
+  const context = { error: (_, message) => { throw new Error(message); } };
+  return {
+    control: action => handlers.control({ runID: f.state().id, action }, context),
+    confirm: (operationID, rootInboxEmpty = true) => handlers.confirm({
+      runID: f.state().id, operationID, ...(rootInboxEmpty ? { rootInboxEmpty } : {}),
+    }, context),
+  };
+}
+
+async function gitRepo(t, prefix = "swarm-git-") {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", [
+    "-c", "user.name=Swarm test", "-c", "user.email=swarm@example.invalid",
+    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args,
+  ], { cwd: root, stdio: "pipe" });
+  git("init", "-q");
+  return { root, git };
+}
+
 test("subagent retry limits default to three and reject invalid values", async () => {
   const f = fixture();
   await f.start();
@@ -263,13 +337,8 @@ test("parallel reviewer failures share the builder retry budget and retain peer 
 });
 
 test("reviewer retries do not release dependent reviewers before a successful submission and finish", async () => {
-  const f = fixture({ autoFinish: false, workflow: { version: 1, reviewers: {
-    checks: { required: true, description: "Collect evidence." },
-    final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
-  } } });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
+  const f = fixture({ autoFinish: false, workflow: chainWorkflow() });
+  await reviewReady(f);
   await failParticipant(f, "checks");
   await f.gate.reconcile();
   assert(!f.state().jobs.some(job => job.role === "final"));
@@ -425,9 +494,7 @@ for (const verdict of ["changes_requested", "blocked"]) {
     }), "test-engineer");
     assert.equal(f.state().reports["test-engineer"].verdict, verdict);
     if (verdict === "changes_requested") {
-      for (const role of reviewers.filter(role => role !== "test-engineer")) {
-        await f.tool("report", reportInput(f), role);
-      }
+      await approveReviewers(f, reviewers.filter(role => role !== "test-engineer"));
       assert.equal(f.state().phase, "TRIAGING");
       assert.equal(f.state().findings[0].reviewer, "test-engineer");
     } else assert.equal(f.state().phase, "BLOCKED");
@@ -474,24 +541,12 @@ test("legacy runs do not acquire report recovery on reload or resume", async () 
 test("report-only recovery survives an uncertain sent-flag write without duplicate admission", async () => {
   const f = fixture();
   await reviewReady(f);
-  const save = f.ctx.storage.set;
-  let fail = true;
-  f.ctx.storage.set = async (key, run) => {
-    if (fail && run.jobs?.some(job => job.kind === "report_only" && job.sent)) {
-      fail = false;
-      throw new Error("sent flag unavailable");
-    }
-    return save(key, run);
-  };
+  failNextWrite(f, run => run.jobs.some(job => job.kind === "report_only" && job.sent), "sent flag unavailable");
   await assert.rejects(f.finish("test-engineer"), /sent flag unavailable/);
   const recovery = f.state().jobs.at(-1);
   assert.equal(recovery.sent, false);
   assert(f.deliveries.has(recovery.id));
-  const prompt = f.ctx.session.prompt;
-  f.ctx.session.prompt = async input => {
-    assert.notEqual(input.id, recovery.id, "observe an admitted prompt rather than sending it again");
-    return prompt(input);
-  };
+  rejectDuplicatePrompt(f, recovery.id);
   const count = f.deliveries.size;
   await f.restart().reconcile();
   assert.equal(f.deliveries.size, count);
@@ -543,22 +598,10 @@ for (const peersFinished of [false, true]) {
         await f.finish(role);
       }
     }
-    const save = f.ctx.storage.set;
-    let fail = true;
-    f.ctx.storage.set = async (key, run) => {
-      if (fail && run.jobs?.some(job => job.kind === "report_only" && job.sent)) {
-        fail = false;
-        throw new Error("sent flag unavailable");
-      }
-      return save(key, run);
-    };
+    failNextWrite(f, run => run.jobs.some(job => job.kind === "report_only" && job.sent), "sent flag unavailable");
     await assert.rejects(f.finish("test-engineer"), /sent flag unavailable/);
     const recovery = f.state().jobs.find(job => job.kind === "report_only");
-    const prompt = f.ctx.session.prompt;
-    f.ctx.session.prompt = async input => {
-      assert.notEqual(input.id, recovery.id, "never resend a submitted recovery prompt");
-      return prompt(input);
-    };
+    rejectDuplicatePrompt(f, recovery.id);
     // Crash after saving the report, before its flush can recover admission evidence.
     f.gate.flush = async () => { throw new Error("crash after report persistence"); };
     await assert.rejects(f.tool("report", reportInput(f), "test-engineer"), /crash after report persistence/);
@@ -659,24 +702,12 @@ test("a saved retry survives an uncertain sent-flag write without consuming more
   const f = fixture();
   await f.start();
   await failParticipant(f, "builder");
-  const save = f.ctx.storage.set;
-  let fail = true;
-  f.ctx.storage.set = async (key, run) => {
-    if (fail && run.jobs?.some(job => job.retryOf && job.sent)) {
-      fail = false;
-      throw new Error("sent flag unavailable");
-    }
-    return save(key, run);
-  };
+  failNextWrite(f, run => run.jobs.some(job => job.retryOf && job.sent), "sent flag unavailable");
   await assert.rejects(f.gate.reconcile(), /sent flag unavailable/);
   const retry = f.state().jobs.at(-1);
   assert.equal(retry.sent, false);
   assert(f.deliveries.has(retry.id));
-  const prompt = f.ctx.session.prompt;
-  f.ctx.session.prompt = async input => {
-    assert.notEqual(input.id, retry.id, "an admitted retry must be observed, not resent");
-    return prompt(input);
-  };
+  rejectDuplicatePrompt(f, retry.id);
   const count = f.deliveries.size;
   await f.restart().reconcile();
   assert.equal(f.deliveries.size, count);
@@ -687,19 +718,7 @@ test("a saved retry survives an uncertain sent-flag write without consuming more
 
 test("reload refuses a saved retry when dispatch permission was revoked", async () => {
   const f = fixture();
-  await f.start();
-  await failParticipant(f, "builder");
-  const save = f.ctx.storage.set;
-  let retryID;
-  f.ctx.storage.set = async (key, run) => {
-    await save(key, run);
-    if (!retryID && run.jobs?.some(job => job.retryOf)) {
-      retryID = run.jobs.at(-1).id;
-      throw new Error("crash after retry reservation");
-    }
-  };
-  await assert.rejects(f.gate.reconcile(), /crash after retry reservation/);
-  f.ctx.storage.set = save;
+  const retryID = await crashAfterRetryReservation(f);
   f.ctx.permission.assert = async () => { throw new Error("Dispatch permission revoked"); };
   await f.restart().reconcile();
   assert.equal(f.state().phase, "BLOCKED");
@@ -764,19 +783,7 @@ for (const admitted of [false, true]) {
 
 test("reload refuses to queue an unsent retry behind unrelated busy work", async () => {
   const f = fixture();
-  await f.start();
-  await failParticipant(f, "builder");
-  const save = f.ctx.storage.set;
-  let retryID;
-  f.ctx.storage.set = async (key, run) => {
-    await save(key, run);
-    if (!retryID && run.jobs?.some(job => job.retryOf)) {
-      retryID = run.jobs.at(-1).id;
-      throw new Error("crash after retry reservation");
-    }
-  };
-  await assert.rejects(f.gate.reconcile(), /crash after retry reservation/);
-  f.ctx.storage.set = save;
+  const retryID = await crashAfterRetryReservation(f);
   f.sessions.get(f.state().sessions.builder).time.busy = 1_000_000;
   await f.restart().reconcile();
   assert.equal(f.state().phase, "BLOCKED");
@@ -786,20 +793,7 @@ test("reload refuses to queue an unsent retry behind unrelated busy work", async
 
 test("an expired durable retry is never admitted after reload", async () => {
   const f = fixture();
-  await f.start();
-  await failParticipant(f, "builder");
-  const save = f.ctx.storage.set;
-  let saved;
-  f.ctx.storage.set = async (key, run) => {
-    await save(key, run);
-    if (!saved && run.jobs?.some(job => job.retryOf)) {
-      saved = run.jobs.at(-1).id;
-      throw new Error("crash after retry reservation");
-    }
-  };
-  await assert.rejects(f.gate.reconcile(), /crash after retry reservation/);
-  assert(!f.deliveries.has(saved));
-  f.ctx.storage.set = save;
+  const saved = await crashAfterRetryReservation(f);
   f.advance(31 * 60 * 1000);
   await f.restart().reconcile();
   assert.equal(f.state().phase, "BLOCKED");
@@ -839,13 +833,12 @@ test("an old candidate call queued behind retry cannot submit into its replaceme
   const f = fixture();
   await f.start();
   await failParticipant(f, "builder");
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  f.ctx.permission.assert = async () => { entered.resolve(); await release.promise; };
+  const permission = pauseOperation();
+  f.ctx.permission.assert = permission.wait;
   const retrying = f.gate.reconcile();
-  await entered.promise;
+  await permission.entered;
   const stale = f.tool("candidate", candidateInput(), "builder");
-  release.resolve();
+  permission.release();
   await retrying;
   await assert.rejects(stale, /Stale dispatch/);
   assert.equal(f.state().candidate, null);
@@ -856,14 +849,13 @@ test("cancellation preempts retry permission waits without reserving or launchin
   const f = fixture();
   await f.start();
   await failParticipant(f, "builder");
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  f.ctx.permission.assert = async () => { entered.resolve(); await release.promise; };
+  const permission = pauseOperation();
+  f.ctx.permission.assert = permission.wait;
   const retrying = f.gate.reconcile();
   const rejected = assert.rejects(retrying, /cancelled by the user/);
-  await entered.promise;
+  await permission.entered;
   await f.gate.control("ses_root", "cancel");
-  release.resolve();
+  permission.release();
   await rejected;
   await f.restart().reconcile();
   assert.equal(f.state().phase, "CANCELLED");
@@ -874,9 +866,7 @@ test("cancellation preempts retry permission waits without reserving or launchin
 for (const hazard of ["busy", "unsettled", "candidate-change", "deadline"]) {
   test(`${hazard} discovered during retry authorization prevents relaunch`, async () => {
     const f = fixture({ autoFinish: false });
-    await f.start();
-    await f.tool("candidate", candidateInput(), "builder");
-    await f.finish("builder");
+    await reviewReady(f);
     const role = reviewers[0];
     await failParticipant(f, role);
     f.ctx.permission.assert = async () => {
@@ -914,7 +904,7 @@ test("the plan is read and authorized once across transitions, recovery, resume 
   }));
   await f.tool("candidate", candidateInput(), "builder");
   await f.finish("builder");
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   assert.equal(f.state().phase, "APPROVED");
   assert.deepEqual(f.state().plan, pinned);
   assert.deepEqual(f.writtenReports[0].run.plan, pinned);
@@ -1234,9 +1224,7 @@ test("custom graph supports chains and fan-in, and completes dependencies with f
   const currentJobs = () => f.state().jobs.filter(job =>
     job.round === f.state().round && job.role !== "builder" && job.role !== "orchestrator")
     .map(job => job.role);
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
+  await reviewReady(f);
   assert.deepEqual(currentJobs(), ["root"], "JSON key order must not control dispatch");
   await f.tool("report", reportInput(f, { verdict: "changes_requested", findings: [finding] }), "root");
   assert.deepEqual(currentJobs(), ["root", "left", "right"]);
@@ -1258,13 +1246,8 @@ test("custom graph supports chains and fan-in, and completes dependencies with f
 });
 
 test("graph runs fresh on repairs and rejects downstream reports from prior dispatches", async () => {
-  const f = fixture({ workflow: { version: 1, reviewers: {
-    final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
-    checks: { required: true, description: "Collect independent evidence." },
-  } } });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
+  const f = fixture({ workflow: chainWorkflow() });
+  await reviewReady(f);
   await f.tool("report", reportInput(f, { verdict: "changes_requested" }), "checks");
   await f.tool("report", reportInput(f), "final");
   assert.equal(f.state().phase, "TRIAGING");
@@ -1288,13 +1271,8 @@ test("graph runs fresh on repairs and rejects downstream reports from prior disp
 
 for (const failure of ["blocked", "failed", "missing-report", "timeout", "changed-candidate"]) {
   test(`dependency ${failure} prevents downstream dispatch`, async () => {
-    const f = fixture({ maxSubagentRetries: 0, autoFinish: false, workflow: { version: 1, reviewers: {
-      checks: { required: true, description: "Collect evidence." },
-      final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
-    } } });
-    await f.start();
-    await f.tool("candidate", candidateInput(), "builder");
-    await f.finish("builder");
+    const f = fixture({ maxSubagentRetries: 0, autoFinish: false, workflow: chainWorkflow() });
+    await reviewReady(f);
     if (failure === "blocked") {
       await f.tool("report", reportInput(f, { verdict: "blocked", summary: "Test server unavailable." }), "checks");
     } else if (failure === "missing-report") {
@@ -1322,14 +1300,9 @@ for (const failure of ["blocked", "failed", "missing-report", "timeout", "change
 }
 
 test("graph reload uses the enrolled dependencies, not edited external configuration", async () => {
-  const workflow = { version: 1, reviewers: {
-    checks: { required: true, description: "Collect evidence." },
-    final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
-  } };
+  const workflow = chainWorkflow();
   const f = fixture({ workflow });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
+  await reviewReady(f);
   workflow.reviewers.final.after = [];
   await f.restart().reconcile();
   assert.deepEqual(f.state().workflow.reviewers.final.after, ["checks"]);
@@ -1340,22 +1313,9 @@ test("graph reload uses the enrolled dependencies, not edited external configura
 });
 
 test("downstream outbox recovery retains the prompt ID after dispatch persistence fails", async () => {
-  const f = fixture({ workflow: { version: 1, reviewers: {
-    checks: { required: true, description: "Collect evidence." },
-    final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
-  } } });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
-  const save = f.ctx.storage.set;
-  let fail = true;
-  f.ctx.storage.set = async (key, value) => {
-    if (fail && value.jobs?.some(job => job.role === "final" && job.sent)) {
-      fail = false;
-      throw new Error("downstream sent flag not saved");
-    }
-    await save(key, value);
-  };
+  const f = fixture({ workflow: chainWorkflow() });
+  await reviewReady(f);
+  failNextWrite(f, run => run.jobs.some(job => job.role === "final" && job.sent), "downstream sent flag not saved");
   await assert.rejects(f.tool("report", reportInput(f), "checks"), /sent flag not saved/);
   const pending = f.state().jobs.at(-1);
   assert.equal(pending.role, "final");
@@ -1371,13 +1331,8 @@ test("downstream outbox recovery retains the prompt ID after dispatch persistenc
 });
 
 test("downstream deadlines start at dispatch, not while dependencies collect evidence", async () => {
-  const f = fixture({ workflow: { version: 1, reviewers: {
-    checks: { required: true, description: "Collect evidence." },
-    final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
-  } } });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
+  const f = fixture({ workflow: chainWorkflow() });
+  await reviewReady(f);
   f.advance(29 * 60 * 1000);
   await f.tool("report", reportInput(f), "checks");
   const jobs = f.state().jobs;
@@ -1451,10 +1406,7 @@ test("detail reads still enforce candidate invalidation and cannot release edits
 
 test("specialist selection requires the owner, a current token and complete reasoned decisions", async () => {
   const f = fixture({ autoSelect: false });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
-  assert.equal(f.state().phase, "SELECTING");
+  await selectionReady(f);
   assert.equal(f.sessions.size, 2, "no reviewer starts before selection");
   const valid = selectionInput(f);
   await assert.rejects(f.tool("select", valid, "builder"), /cannot perform/);
@@ -1502,9 +1454,7 @@ test("custom specialists are selected by description, run in parallel and retain
     id: agentID, description: agentID === role
       ? "Review authentication, authorization and credential handling changes." : `Review ${agentID}.`,
   });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
+  await selectionReady(f);
   assert.match(JSON.stringify(contextDocument(f.state(), "workflow", "orchestrator")),
     /authentication, authorization/);
   const invoke = () => ({
@@ -1517,7 +1467,7 @@ test("custom specialists are selected by description, run in parallel and retain
   assert.deepEqual(requiredReviewers(f.state()), [...reviewers, role]);
   assert(f.sessions.has(specialist));
   assert(f.state().jobs.filter(job => reviewers.includes(job.role)).every(job => !job.finished));
-  for (const reviewer of reviewers) await f.tool("report", reportInput(f), reviewer);
+  await approveReviewers(f);
   assert.equal(f.state().phase, "REVIEWING", "mandatory approvals do not replace a selected specialist");
   await f.tool("report", reportInput(f, { verdict: "changes_requested", findings: [finding] }), role);
   const findingID = `${role}:${finding.id}`;
@@ -1533,7 +1483,7 @@ test("custom specialists are selected by description, run in parallel and retain
   assert.deepEqual(f.state(), before);
   await f.tool("select", invoke());
   assert.equal(f.state().sessions[role], specialist, "reuse the finding owner's session");
-  for (const reviewer of reviewers) await f.tool("report", reportInput(f), reviewer);
+  await approveReviewers(f);
   await f.tool("report", reportInput(f, {
     decisions: [{ findingID, outcome: "resolved", reason: "Original reproduction and token checks pass." }],
   }), role);
@@ -1549,9 +1499,7 @@ test("selection recovery freezes configuration and descriptions and does not dup
     specialist: { required: false, description: "Reviews specialist concerns." },
   } };
   const f = fixture({ workflow, autoSelect: false });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
+  await selectionReady(f);
   const before = f.state();
   const deliveries = f.deliveries.size;
   workflow.reviewers = { replacement: { required: true } };
@@ -1576,9 +1524,7 @@ test("invalid new workflow edits do not prevent saved selection, repairs or stat
     specialist: { required: false, description: "Reviews specialist concerns." },
   } };
   const f = fixture({ workflow, autoSelect: false });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
+  await selectionReady(f);
   const selection = {
     request: f.state().selectionRequest.id, candidate: f.state().candidate.id,
     decisions: [{ reviewer: "specialist", action: "invoke", reason: "The task needs its described expertise." }],
@@ -1608,9 +1554,7 @@ test("invalid new workflow edits do not prevent saved selection, repairs or stat
 
 test("new scope can add a previously skipped specialist in a later round", async () => {
   const f = fixture({ autoSelect: false });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
+  await selectionReady(f);
   await f.tool("select", selectionInput(f));
   for (const role of reviewers) {
     await f.tool("report", reportInput(f, role === reviewers[0] ? {
@@ -1632,9 +1576,7 @@ test("new scope can add a previously skipped specialist in a later round", async
 test("selection deadlines and candidate changes cannot be used to bypass review", async () => {
   for (const late of [false, true]) {
     const f = fixture({ autoSelect: false });
-    await f.start();
-    await f.tool("candidate", candidateInput(), "builder");
-    await f.finish("builder");
+    await selectionReady(f);
     const input = selectionInput(f);
     if (late) {
       f.advance(31 * 60 * 1000);
@@ -1652,9 +1594,7 @@ test("selection deadlines and candidate changes cannot be used to bypass review"
 test("slow selection permissions cannot dispatch after a deadline or changed candidate", async () => {
   for (const late of [false, true]) {
     const f = fixture({ autoSelect: false });
-    await f.start();
-    await f.tool("candidate", candidateInput(), "builder");
-    await f.finish("builder");
+    await selectionReady(f);
     f.ctx.permission.assert = async ({ action }) => {
       if (action === "subagent") {
         if (late) f.advance(31 * 60 * 1000);
@@ -1820,7 +1760,7 @@ test("changed source plans do not replace saved requirements or revoke review an
   await f.tool("plan", old);
   const g = fixture();
   await reviewReady(g);
-  for (const role of reviewers) await g.tool("report", reportInput(g), role);
+  await approveReviewers(g);
   assert.equal(g.state().phase, "APPROVED");
   const approved = g.state();
   g.changePlan();
@@ -1894,12 +1834,21 @@ const finding = {
   actual: "Throws", reproduction: "Call parse('')", recommendation: "Handle empty input",
 };
 
-export async function reviewReady(f) {
+async function firstHandoff(f) {
   await f.start();
   await f.tool("candidate", candidateInput(), "builder");
   assert.equal(f.state().phase, "HANDOFF");
   assert.equal([...f.deliveries.values()].filter(d => d.sessionID !== "ses_root").length, 1);
   await f.finish("builder");
+}
+
+async function selectionReady(f) {
+  await firstHandoff(f);
+  assert.equal(f.state().phase, "SELECTING");
+}
+
+export async function reviewReady(f) {
+  await firstHandoff(f);
   assert.equal(f.state().phase, "REVIEWING");
 }
 
@@ -1953,7 +1902,7 @@ for (const changes of ["web", "non-web"]) {
     assert.equal(f.deliveries.size, 7);
     assert(f.sessions.has(f.state().sessions[uiReviewer]), "UI reviewer launched with baseline reviewers");
     assert(f.state().jobs.filter(job => reviewers.includes(job.role)).every(job => !job.finished));
-    for (const role of reviewers) await f.tool("report", reportInput(f), role);
+    await approveReviewers(f);
     assert.equal(f.state().phase, "REVIEWING", "three approvals cannot complete UI review");
     for (const role of reviewers.filter(role => role !== "test-engineer")) await f.finish(role);
     assert(f.state().jobs.some(job => job.role === uiReviewer), "UI review does not wait for the test engineer");
@@ -1988,7 +1937,7 @@ async function verifyUIRepair(changes) {
     ...candidateInput(), ui: { changes, evidence: "Changed the settings page" },
   }, "builder");
   await f.finish("builder");
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   await f.tool("report", reportInput(f, {
     verdict: "changes_requested", findings: [{ ...finding, id: "clipped-label",
       description: "Label is clipped on mobile", location: "/settings at 375px" }],
@@ -2017,7 +1966,7 @@ async function verifyUIRepair(changes) {
   await assert.rejects(f.tool("report", reportInput(f, {
     decisions: [{ findingID, outcome: "resolved", reason: "Not the owner" }],
   }), "test-engineer"), /owned by this reviewer/);
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   assert.equal(f.state().jobs.filter(job => job.role === uiReviewer).length, 2);
   await assert.rejects(f.tool("report", reportInput(f), uiReviewer), /open findings/);
   await f.tool("report", reportInput(f, {
@@ -2054,7 +2003,7 @@ test("denied UI reviewer dispatch and blocked UI browser checks cannot approve",
   assert.deepEqual(f.state(), before);
   f.ctx.permission.assert = async () => {};
   await f.tool("select", selectionInput(f));
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   await f.tool("report", reportInput(f, {
     verdict: "blocked", summary: "Playwright MCP cannot reach the test app",
   }), uiReviewer);
@@ -2114,7 +2063,7 @@ test("rejected dismissals return to the orchestrator; a later verified fix can c
   await f.tool("report", reportInput(f, {
     verdict: "changes_requested", findings: [finding],
   }), reviewers[0]);
-  for (const role of reviewers.slice(1)) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f, reviewers.slice(1));
   const findingID = f.state().findings[0].id;
   await f.tool("triage", triageInput(f, [{
     findingID, action: "dismiss", reason: "Orchestrator initially considers this unnecessary",
@@ -2127,7 +2076,7 @@ test("rejected dismissals return to the orchestrator; a later verified fix can c
     verdict: "changes_requested",
     decisions: [{ findingID, outcome: "rejected", reason: "Public API permits empty input" }],
   }), reviewers[0]);
-  for (const role of reviewers.slice(1)) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f, reviewers.slice(1));
   assert.equal(f.state().phase, "TRIAGING");
   await f.tool("triage", triageInput(f));
   await f.tool("candidate", candidateInput([{
@@ -2140,7 +2089,7 @@ test("rejected dismissals return to the orchestrator; a later verified fix can c
   await f.tool("report", reportInput(f, {
     decisions: [{ findingID, outcome: "resolved", reason: "Reproduction and regression test passed" }],
   }), reviewers[0]);
-  for (const role of reviewers.slice(1)) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f, reviewers.slice(1));
   assert.equal(f.state().phase, "APPROVED");
   assert.equal(f.state().findings[0].decisions.length, 2);
 });
@@ -2164,9 +2113,7 @@ test("content changes revoke pending and already issued approvals", async () => 
   for (const approved of [false, true]) {
     const f = fixture();
     await reviewReady(f);
-    for (const role of approved ? reviewers : reviewers.slice(0, 1)) {
-      await f.tool("report", reportInput(f), role);
-    }
+    await approveReviewers(f, approved ? reviewers : reviewers.slice(0, 1));
     f.change();
     const result = await f.tool("status", {});
     assert.equal(result.phase, "BLOCKED");
@@ -2180,9 +2127,7 @@ for (const phase of ["REVIEWING", "REPORTING", "APPROVED"]) {
     test(`${field} changes ${phase === "APPROVED" ? "preserve" : "block"} ${phase}`, async () => {
       const f = fixture({ autoReport: phase !== "REPORTING" });
       await reviewReady(f);
-      if (phase !== "REVIEWING") {
-        for (const role of reviewers) await f.tool("report", reportInput(f), role);
-      }
+      if (phase !== "REVIEWING") await approveReviewers(f);
       assert.equal(f.state().phase, phase);
       const original = f.state();
       const manifest = structuredClone(original.candidate.manifest);
@@ -2216,7 +2161,7 @@ for (const [name, mutate] of [
   test(`approved ${name} changes still block after Git bookkeeping changes`, async () => {
     const f = fixture();
     await reviewReady(f);
-    for (const role of reviewers) await f.tool("report", reportInput(f), role);
+    await approveReviewers(f);
     const manifest = structuredClone(f.state().candidate.manifest);
     manifest.head = "new-head";
     manifest.index = "new-index";
@@ -2233,7 +2178,7 @@ for (const [name, mutate] of [
 test("approved legacy candidates without manifests still fail closed on fingerprint changes", async () => {
   const f = fixture();
   await reviewReady(f);
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   const original = f.state();
   delete original.candidate.manifest;
   f.data.set(f.gate.key, original);
@@ -2281,9 +2226,7 @@ test("candidate exclusions are pinned across recovery, resume, invalid edits and
 });
 
 test("generated Playwright output preserves reviews and approval but source changes still block", async t => {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-ignore-git-")));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  execFileSync("git", ["init", "-q"], { cwd: root });
+  const { root } = await gitRepo(t, "swarm-ignore-git-");
   await fs.writeFile(path.join(root, "code.js"), "source\n");
   const f = fixture({
     candidateIgnore: ["**/test-results/**"],
@@ -2295,7 +2238,7 @@ test("generated Playwright output preserves reviews and approval but source chan
   await fs.mkdir(path.join(root, "test-results"));
   await fs.writeFile(path.join(root, "test-results/screen.png"), "generated");
   assert.equal((await f.tool("status", {})).phase, "REVIEWING");
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   assert.equal(f.state().phase, "APPROVED");
   await fs.writeFile(path.join(root, "test-results/screen.png"), "updated");
   await f.restart().reconcile();
@@ -2317,13 +2260,7 @@ test("excluded plan source changes do not invalidate the saved requirements", as
 });
 
 test("approved real Git staging, commits and history changes preserve contents and detect hidden edits", async t => {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-approved-git-")));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const git = (...args) => execFileSync("git", [
-    "-c", "user.name=Swarm test", "-c", "user.email=swarm@example.invalid",
-    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args,
-  ], { cwd: root, stdio: "pipe" });
-  git("init", "-q");
+  const { root, git } = await gitRepo(t, "swarm-approved-git-");
   await fs.writeFile(path.join(root, ".gitignore"), "ignored.js\n");
   await fs.writeFile(path.join(root, "code.js"), "initial\n");
   await fs.writeFile(path.join(root, "removed.js"), "remove this\n");
@@ -2338,7 +2275,7 @@ test("approved real Git staging, commits and history changes preserve contents a
   });
   t.after(() => f.gate.close());
   await reviewReady(f);
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   const approved = f.state();
   assert.equal(approved.phase, "APPROVED");
   for (const args of [
@@ -2364,12 +2301,7 @@ test("approved real Git staging, commits and history changes preserve contents a
 
 for (const approvedKind of ["file", "directory"]) {
   test(`approved ${approvedKind} contents survive an index with the opposite topology`, async t => {
-    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-approved-topology-")));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
-    const git = (...args) => execFileSync("git", [
-      "-c", "user.name=Swarm test", "-c", "user.email=swarm@example.invalid",
-      "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args,
-    ], { cwd: root, stdio: "pipe" });
+    const { root, git } = await gitRepo(t, "swarm-approved-topology-");
     const writeSource = async kind => {
       if (kind === "directory") {
         await fs.mkdir(path.join(root, "src"));
@@ -2378,7 +2310,6 @@ for (const approvedKind of ["file", "directory"]) {
         await fs.writeFile(path.join(root, "src"), "approved code\n");
       }
     };
-    git("init", "-q");
     await writeSource(approvedKind === "file" ? "directory" : "file");
     git("add", "-A");
     git("commit", "-qm", "Original topology");
@@ -2391,7 +2322,7 @@ for (const approvedKind of ["file", "directory"]) {
     });
     t.after(() => f.gate.close());
     await reviewReady(f);
-    for (const role of reviewers) await f.tool("report", reportInput(f), role);
+    await approveReviewers(f);
     const approved = f.state();
     git("reset", "--mixed", "--quiet", "HEAD^");
     await assert.rejects(snapshot(root), /Unsafe parent|Cannot fingerprint directory/,
@@ -2516,15 +2447,7 @@ test("restart recovers handoff and never duplicates review dispatch", async () =
 
 test("retry after prompt succeeded but durable sent flag failed uses the same prompt ID", async () => {
   const f = fixture();
-  const original = f.ctx.storage.set;
-  let fail = true;
-  f.ctx.storage.set = async (key, value) => {
-    if (fail && value.jobs?.some(job => job.sent)) {
-      fail = false;
-      throw new Error("simulated save failure");
-    }
-    await original(key, value);
-  };
+  failNextWrite(f, run => run.jobs.some(job => job.sent), "simulated save failure");
   await assert.rejects(f.start(), /save failure/);
   assert.equal(f.deliveries.size, 1);
   assert.equal(f.state().jobs[0].sent, false);
@@ -2589,7 +2512,7 @@ for (const phase of [
     if (["REVIEWING", "REPORTING", "APPROVED"].includes(phase)) {
       await reviewReady(f);
       if (phase === "REVIEWING") await f.tool("report", reportInput(f), reviewers[0]);
-      else for (const role of reviewers) await f.tool("report", reportInput(f), role);
+      else await approveReviewers(f);
     } else {
       await f.start();
       if (phase === "CLARIFYING") {
@@ -2677,7 +2600,7 @@ test("new user requirements revoke approvals, deduplicate retries, and survive r
 test("user messages after approval leave the completed run unchanged across restart", async () => {
   const f = fixture();
   await reviewReady(f);
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   assert.equal(f.state().phase, "APPROVED");
   assert(f.state().htmlReport.path);
   const approved = f.state();
@@ -2795,7 +2718,7 @@ test("reviewer turn completion is awaited before a fast follow-up round", async 
   assert.equal(f.state().phase, "BUILDING");
   await f.tool("candidate", candidateInput(), "builder");
   await f.finish("builder");
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   assert.equal(f.state().phase, "REVIEW_HANDOFF");
   for (const role of reviewers) await f.finish(role);
   assert.equal(f.state().phase, "APPROVED");
@@ -2853,7 +2776,7 @@ test("failed reporting notifications are not retried into ordinary Build", async
     if (input.sessionID === "ses_root") throw new Error("temporary notification failure");
     return original(input);
   };
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   assert.equal(f.state().phase, "BLOCKED");
   assert(f.state().jobs.some(job => job.role === "orchestrator" && !job.sent));
   f.sessions.get("ses_root").agent = "build";
@@ -2996,16 +2919,8 @@ test("triage survives restart without duplicate notifications or builder dispatc
   // Idle orchestration turns do not mean the whole workflow is complete.
   await f.finish("orchestrator");
   assert.equal(f.state().phase, "TRIAGING");
-  const original = f.ctx.storage.set;
-  let fail = true;
-  f.ctx.storage.set = async (key, value) => {
-    if (fail && value.phase === "BUILDING" &&
-      value.jobs.filter(job => job.role === "builder" && job.sent).length === 2) {
-      fail = false;
-      throw new Error("simulated triage dispatch save failure");
-    }
-    await original(key, value);
-  };
+  failNextWrite(f, run => run.phase === "BUILDING" &&
+    run.jobs.filter(job => job.role === "builder" && job.sent).length === 2, "simulated triage dispatch save failure");
   await assert.rejects(f.tool("triage", input), /save failure/);
   assert.equal(f.state().phase, "BUILDING");
   await f.restart().reconcile();
@@ -3069,7 +2984,7 @@ test("general changes-requested feedback still requires triage even without open
   await f.tool("report", reportInput(f, {
     verdict: "changes_requested", summary: "Explain the verification limitations",
   }), reviewers[0]);
-  for (const role of reviewers.slice(1)) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f, reviewers.slice(1));
   assert.equal(f.state().phase, "TRIAGING");
   await f.gate.externalPrompt("ses_root", "msg_general_clarification", { text: "Keep the same behavior" });
   await f.gate.control("ses_root", "resume");
@@ -3125,10 +3040,7 @@ test("a hung participant interrupt is bounded and remains visible without blocki
 
 test("only an authorized cancellation preempts a stuck permission call", async () => {
   const f = fixture({ operationTimeout: 1000, autoSelect: false });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
-  assert.equal(f.state().phase, "SELECTING");
+  await selectionReady(f);
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   let permissionSignal;
@@ -3214,14 +3126,9 @@ test("root admissions fence resume, cancellation and replacement until settlemen
   assert.match(f.state().stopFailures[0].reason, /interrupt its session/);
   await f.ctx.session.interrupt({ sessionID: "ses_root" });
   await assert.rejects(f.start(), /prior child turns could not be confirmed stopped/);
-  let operator;
-  registerOperator({ rpc: { register: (_, methods) => { operator = methods; } } },
-    f.gate, operatorDefinition);
-  const context = { error: (_, message) => { throw new Error(message); } };
-  const stopped = await operator.control({ runID: f.state().id, action: "cancel" }, context);
-  await operator.confirm({
-    runID: f.state().id, operationID: stopped.operatorStop.id, rootInboxEmpty: true,
-  }, context);
+  const operator = testOperator(f);
+  const stopped = await operator.control("cancel");
+  await operator.confirm(stopped.operatorStop.id);
   await f.start();
   assert.notEqual(f.state().id, original);
   assert.equal(f.state().phase, "PLAN_REVIEW");
@@ -3282,19 +3189,12 @@ test("an idle root with a late queued prompt cannot clear its admission fence th
   assert.match(f.state().stopFailures[0].reason, /inbox is unconfirmed/);
   assert.equal(queued.length, 1, "resume cannot enqueue a second root prompt");
   assert.equal(f.state().rootStopRequired, true);
-  let operator;
-  registerOperator({ rpc: { register: (_, methods) => { operator = methods; } } },
-    f.gate, operatorDefinition);
-  const context = { error: (_, message) => { throw new Error(message); } };
-  const stopped = await operator.control({ runID: f.state().id, action: "interrupt" }, context);
-  await assert.rejects(operator.confirm({
-    runID: f.state().id, operationID: stopped.operatorStop.id,
-  }, context), /root inbox inspection/);
+  const operator = testOperator(f);
+  const stopped = await operator.control("interrupt");
+  await assert.rejects(operator.confirm(stopped.operatorStop.id, false), /root inbox inspection/);
   assert.equal(f.state().rootStopRequired, true);
   queued.length = 0; // The operator's native inbox cancellation/inspection.
-  await operator.confirm({
-    runID: f.state().id, operationID: stopped.operatorStop.id, rootInboxEmpty: true,
-  }, context);
+  await operator.confirm(stopped.operatorStop.id);
   assert.equal(f.state().rootStopRequired, false);
 });
 
@@ -3352,22 +3252,15 @@ test("operator stop leases prevent run reuse until an exact, verified confirmati
   const f = fixture();
   await f.start();
   await f.finish("orchestrator");
-  let handlers;
-  registerOperator({ rpc: { register: (_, methods) => { handlers = methods; } } },
-    f.gate, operatorDefinition);
-  const context = { error: (_, message) => { throw new Error(message); } };
-  const stopped = await handlers.control({ runID: f.state().id, action: "interrupt" }, context);
+  const operator = testOperator(f);
+  const stopped = await operator.control("interrupt");
   assert.equal(stopped.phase, "BLOCKED");
   assert(stopped.operatorStop.id);
   await assert.rejects(f.gate.control("ses_root", "resume"), /awaiting confirmation/);
   await assert.rejects(f.start(), /awaiting confirmation/);
-  await assert.rejects(handlers.confirm({
-    runID: f.state().id, operationID: "stale-stop", rootInboxEmpty: true,
-  }, context), /operator stop changed/);
+  await assert.rejects(operator.confirm("stale-stop"), /operator stop changed/);
   await f.ctx.session.interrupt({ sessionID: "ses_root" });
-  await handlers.confirm({
-    runID: f.state().id, operationID: stopped.operatorStop.id, rootInboxEmpty: true,
-  }, context);
+  await operator.confirm(stopped.operatorStop.id);
   assert.equal(f.state().operatorStop, undefined);
   await f.gate.control("ses_root", "resume");
   assert.equal(f.state().phase, "BUILDING");
@@ -3416,19 +3309,13 @@ test("an old candidate call queued behind resume cannot submit into the new disp
   const interrupt = f.ctx.session.interrupt;
   f.ctx.session.interrupt = async () => { throw new Error("temporary interrupt failure"); };
   await f.gate.externalPrompt("ses_root", "msg_resume_epoch", { text: "Clarified acceptance criteria" });
-  let release;
-  let entered;
-  const stopping = new Promise(resolve => { entered = resolve; });
-  f.ctx.session.interrupt = async input => {
-    entered();
-    await new Promise(resolve => { release = resolve; });
-    return interrupt(input);
-  };
+  const stopping = pauseOperation(interrupt);
+  f.ctx.session.interrupt = stopping.wait;
   const resuming = f.gate.control("ses_root", "resume");
-  await stopping;
+  await stopping.entered;
   const stale = f.tool("candidate", candidateInput(), "builder");
   // The synchronous storage read in the fixture captures the old dispatch.
-  release();
+  stopping.release();
   await resuming;
   await assert.rejects(stale, /Stale dispatch/);
   await f.approvePlan();
@@ -3439,7 +3326,7 @@ test("an old candidate call queued behind resume cannot submit into the new disp
 
 async function reportingReady(f) {
   await reviewReady(f);
-  for (const role of reviewers) await f.tool("report", reportInput(f), role);
+  await approveReviewers(f);
   assert.equal(f.state().phase, "REPORTING");
 }
 
@@ -3592,15 +3479,7 @@ test("interrupted browser-attempt persistence does not open duplicate tabs on re
   const f = fixture({ autoReport: false });
   await reportingReady(f);
   const input = htmlInput(f);
-  const save = f.ctx.storage.set;
-  let fail = true;
-  f.ctx.storage.set = async (key, value) => {
-    await save(key, value);
-    if (fail && value.phase === "APPROVED") {
-      fail = false;
-      throw new Error("crash after approval persistence");
-    }
-  };
+  failNextWrite(f, run => run.phase === "APPROVED", "crash after approval persistence", { afterSave: true });
   await assert.rejects(f.tool("report_html", input), /crash after/);
   assert.equal(f.state().phase, "APPROVED");
   assert.equal(f.openedReports.length, 0);
@@ -3651,23 +3530,16 @@ test("new requirements during reporting cannot reuse the previous review approva
 });
 
 test("a user message received during report generation still blocks after reporting releases the lock", async () => {
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  const f = fixture({
-    autoReport: false,
-    writeReport: async run => {
-      entered.resolve();
-      await release.promise;
-      return { path: "/repo/.swarms/report.html", candidate: run.candidate.id };
-    },
-  });
+  const f = fixture({ autoReport: false });
+  const writing = pauseOperation(f.gate.writeReport);
+  f.gate.writeReport = writing.wait;
   await reportingReady(f);
   const rendering = f.tool("report_html", htmlInput(f));
-  await entered.promise;
+  await writing.entered;
   const clarifying = f.gate.externalPrompt("ses_root", "msg_during_report", {
     text: "Also validate empty inputs.",
   });
-  release.resolve();
+  writing.release();
   await Promise.all([rendering, clarifying]);
   assert.equal(f.state().phase, "BLOCKED", "arrival before approval must not be discarded");
   assert.match(f.state().requirements, /Also validate empty inputs/);
@@ -3677,24 +3549,18 @@ test("a user message received during report generation still blocks after report
 });
 
 test("a message received after approval stays ignored while browser launch holds the lock", async () => {
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  const f = fixture({
-    autoReport: false,
-    openReport: async () => {
-      entered.resolve();
-      await release.promise;
-    },
-  });
+  const f = fixture({ autoReport: false });
+  const browser = pauseOperation(f.gate.openReport);
+  f.gate.openReport = browser.wait;
   await reportingReady(f);
   const rendering = f.tool("report_html", htmlInput(f));
-  await entered.promise;
+  await browser.entered;
   assert.equal(f.state().phase, "APPROVED");
   const approved = f.state();
   const chatting = f.gate.externalPrompt("ses_root", "msg_after_approval_during_launch", {
     text: "Thanks. Explain the result.",
   });
-  release.resolve();
+  browser.release();
   await Promise.all([rendering, chatting]);
   assert.equal(f.state().phase, "APPROVED");
   assert.equal(f.state().requirements, approved.requirements);
@@ -3704,23 +3570,16 @@ test("a message received after approval stays ignored while browser launch holds
 });
 
 test("a queued user message cannot add old-run clarifications to a replacement run", async () => {
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  const f = fixture({
-    autoReport: false,
-    writeReport: async run => {
-      entered.resolve();
-      await release.promise;
-      return { path: "/repo/.swarms/report.html", candidate: run.candidate.id };
-    },
-  });
+  const f = fixture({ autoReport: false });
+  const writing = pauseOperation(f.gate.writeReport);
+  f.gate.writeReport = writing.wait;
   await reportingReady(f);
   const original = f.state().id;
   const rendering = f.tool("report_html", htmlInput(f));
-  await entered.promise;
+  await writing.entered;
   const replacing = f.gate.start("ses_root", "Replacement task", {}, "PLAN.md");
   const clarifying = f.gate.externalPrompt("ses_root", "msg_old_run", { text: "Old-run clarification." });
-  release.resolve();
+  writing.release();
   await Promise.all([rendering, replacing, clarifying]);
   assert.notEqual(f.state().id, original);
   assert.equal(f.state().phase, "PLAN_REVIEW");

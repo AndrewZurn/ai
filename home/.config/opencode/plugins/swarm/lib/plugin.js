@@ -7,7 +7,9 @@ import { planCommand } from "./plan.js"
 import { registerOperator } from "./operator.js"
 import { planFailureSummary } from "./plan-diagnostics.js"
 
-const reportOnlyTools = new Set(["swarm_status", "swarm_context", "swarm_report"])
+const statusTools = new Set(["swarm_status", "swarm_context"])
+const reportOnlyTools = new Set([...statusTools, "swarm_report"])
+const toMs = (value, unit) => value === undefined ? undefined : value * unit
 
 function readOnlyGit(command) {
   if (!/^[A-Za-z0-9_./:@^~+= -]+$/.test(command)) return false
@@ -55,9 +57,8 @@ export async function setup(ctx, dependencies = {}) {
     gate = new SwarmController(ctx, directory, {
       maxRounds: ctx.options.maxRounds,
       maxSubagentRetries: ctx.options.maxSubagentRetries,
-      timeout: ctx.options.timeoutMinutes === undefined ? undefined : ctx.options.timeoutMinutes * 60_000,
-      operationTimeout: ctx.options.operationTimeoutSeconds === undefined
-        ? undefined : ctx.options.operationTimeoutSeconds * 1000,
+      timeout: toMs(ctx.options.timeoutMinutes, 60_000),
+      operationTimeout: toMs(ctx.options.operationTimeoutSeconds, 1000),
       candidateIgnore: ctx.options.candidateIgnore,
       ...dependencies,
     })
@@ -100,9 +101,9 @@ export async function setup(ctx, dependencies = {}) {
           options: { codemode: false },
           execute: async (input, context) => {
             const result = await gate.tool(name, input, context.sessionID, context.signal)
+            const role = name === "context" ? null : participantRole(result, context.sessionID)
             return { content: JSON.stringify(name === "context" ? result
-              : name === "status" ? statusView(result, participantRole(result, context.sessionID))
-              : acknowledgment(result, name, participantRole(result, context.sessionID))) }
+              : name === "status" ? statusView(result, role) : acknowledgment(result, name, role)) }
           },
         })
       }
@@ -145,25 +146,18 @@ export async function setup(ctx, dependencies = {}) {
           })
         },
       })
-      editor.add({
-        name: "swarm-plan-diagnostic",
-        description: "Read this session's latest failed-enrollment diagnostic, including after reload",
+      const reply = (name, description, read) => editor.add({
+        name, description,
         execute: async ({ sessionID }) => {
-          const diagnostic = await gate.enrollmentDiagnostic(sessionID)
-          await ctx.session.synthetic({ sessionID, text: JSON.stringify(enrollmentFailureView(diagnostic)) })
+          await ctx.session.synthetic({ sessionID, text: JSON.stringify(await read(sessionID)) })
         },
       })
+      reply("swarm-plan-diagnostic", "Read this session's latest failed-enrollment diagnostic, including after reload",
+        async sessionID => enrollmentFailureView(await gate.enrollmentDiagnostic(sessionID)))
       for (const command of ["status", "resume", "cancel"]) {
-        editor.add({
-          name: `swarm-${command}`,
-          description: `${command} the current swarm run`,
-          execute: async ({ sessionID }) => {
-            const run = command === "status"
-              ? await gate.tool("status", {}, sessionID)
-              : await gate.control(sessionID, command)
-            await ctx.session.synthetic({ sessionID, text: JSON.stringify(statusView(run)) })
-          },
-        })
+        reply(`swarm-${command}`, `${command} the current swarm run`, async sessionID =>
+          statusView(command === "status" ? await gate.tool("status", {}, sessionID)
+            : await gate.control(sessionID, command)))
       }
     })
 
@@ -173,42 +167,38 @@ export async function setup(ctx, dependencies = {}) {
     await ctx.session.hook("context", async event => {
       const state = await gate.inspect(event.sessionID)
       if (event.agent === "orchestrator") {
-        event.system.push({
-          type: "text",
-          text: orchestratorInstructions,
-        })
+        event.system.push({ type: "text", text: orchestratorInstructions })
       }
       if (!state.role) return
       event.system.push({
         type: "text",
         text: `Mandatory review gate: role=${state.role}, phase=${state.phase}. Use swarm_status for compact state and swarm_context for complete detail pages, including after compaction/reload. Context reference: ${JSON.stringify(state.contextRef)}. Orchestrator: own triage through swarm_triage; never close findings or override reviewers. Builder: implement only during BUILDING and follow orchestrator fix/dismiss decisions; submit swarm_candidate then stop. Reviewer: submit swarm_report then stop; only you may resolve or accept dismissal of your findings. All participants: never launch subagents. The normal optional adversarial-review prompt does not apply to this enrolled workflow.`,
       })
+      let allowed
       if (state.reportOnly) {
         event.system.push({ type: "text", text: reportOnlyInstructions })
-        for (const name of Object.keys(event.tools)) {
-          if (!reportOnlyTools.has(name)) delete event.tools[name]
-        }
+        allowed = reportOnlyTools
       }
       // Limit tools as guidance, not as the authentication boundary. Executors
       // and the permission hook below recheck state at execution time.
       if (state.role !== "orchestrator" && (state.submitted ||
         ["BLOCKED", "CANCELLED", "APPROVED", "HANDOFF", "SELECTING", "REVIEW_HANDOFF", "TRIAGING", "REPORTING"].includes(state.phase))) {
-        for (const name of Object.keys(event.tools)) {
-          if (!["swarm_status", "swarm_context"].includes(name)) delete event.tools[name]
-        }
+        allowed = statusTools
+      }
+      if (allowed) {
+        for (const name of Object.keys(event.tools)) if (!allowed.has(name)) delete event.tools[name]
       }
     })
     await ctx.permission.hook("evaluate", async event => {
       gate.observePlanPermission(event)
       const state = await gate.inspect(event.sessionID)
+      const deny = message => { event.effect = "deny"; event.message = message }
       if (event.action === "subagent") {
         const session = await ctx.session.get({ sessionID: event.sessionID })
         if (session.agent === "orchestrator" &&
           (!event.resources.length || event.resources.some(resource =>
             !dispatchTargets.has(resource) && !state.dispatchTargets?.includes(resource)))) {
-          event.effect = "deny"
-          event.message = "Swarm: dispatch is limited to the builder and configured/enrolled reviewers."
-          return
+          return deny("Swarm: dispatch is limited to the builder and configured/enrolled reviewers.")
         }
         // This is a deny-only boundary. Never relax user deny/ask rules, including
         // blanket rules, by rewriting the resolved agent permissions or effects.
@@ -216,20 +206,17 @@ export async function setup(ctx, dependencies = {}) {
       if (!state.role) return
       if ((state.role === "ui-design-reviewer" && event.action.startsWith("playwright_")) ||
         (state.role !== "ui-design-reviewer" && event.action.startsWith("ui_browser_"))) {
-        event.effect = "deny"
-        event.message = "Swarm: use your assigned browser server; parallel reviewers must not share browser state."
-        return
+        return deny("Swarm: use your assigned browser server; parallel reviewers must not share browser state.")
       }
       if (["edit", "shell"].includes(event.action)) {
-        const build = state.role === "builder" && state.phase === "BUILDING" && !state.submitted
-        const test = !state.reportOnly && state.role === "test-engineer" &&
-          state.phase === "REVIEWING" && !state.submitted
-        const readOnlyReview = !state.reportOnly && !["builder", "orchestrator"].includes(state.role) && !test &&
-          state.phase === "REVIEWING" && !state.submitted && event.action === "shell" &&
-          event.resources.length > 0 && event.resources.every(readOnlyGit)
+        const active = !state.submitted && !state.reportOnly
+        const build = active && state.role === "builder" && state.phase === "BUILDING"
+        const reviewing = active && state.phase === "REVIEWING"
+        const test = reviewing && state.role === "test-engineer"
+        const readOnlyReview = reviewing && !["builder", "orchestrator", "test-engineer"].includes(state.role) &&
+          event.action === "shell" && event.resources.length > 0 && event.resources.every(readOnlyGit)
         if (!(build || readOnlyReview || (test && event.action === "shell"))) {
-          event.effect = "deny"
-          event.message = "Swarm: only the active builder may edit; reviewers may only run permitted checks during review."
+          deny("Swarm: only the active builder may edit; reviewers may only run permitted checks during review.")
         }
         // Active test engineers use the resolved agent/session shell policy.
         // Never force an allowed check to ask, or weaken an existing deny.

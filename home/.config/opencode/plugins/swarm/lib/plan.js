@@ -1,8 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { requireThat } from "./protocol.js";
+import { requireThat, sha256 } from "./protocol.js";
 import { PlanReadError } from "./plan-diagnostics.js";
 
 export function planCommand(text) {
@@ -37,7 +36,7 @@ export async function readPlan(directory, reference, authorize) {
     }
     requireThat(content.trim() && !content.includes("\0"),
       "Plan must contain nonempty text no larger than 1 MiB.");
-    const result = { reference: source, path: file, content, sha256: createHash("sha256").update(bytes).digest("hex") };
+    const result = { reference: source, path: file, content, sha256: sha256(bytes) };
     stage = "close";
     await handle.close();
     handle = undefined;

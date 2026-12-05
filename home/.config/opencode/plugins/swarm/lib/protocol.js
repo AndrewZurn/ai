@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
 
 // Compatibility for runs enrolled before configurable reviewer selection.
-export const reviewers = [
-  "adversarial-reviewer", "test-engineer", "specification-reviewer",
-];
+export const reviewers = ["adversarial-reviewer", "test-engineer", "specification-reviewer"];
 export const uiReviewer = "ui-design-reviewer";
+export const sha256 = value => createHash("sha256").update(value).digest("hex");
+export const workflowRoles = (workflow, required = true) => Object.entries(workflow?.reviewers ?? {})
+  .filter(([, entry]) => entry.required === required).map(([role]) => role);
+export const openFindings = (run, reviewer) => run.findings.filter(finding =>
+  finding.status === "open" && (!reviewer || finding.reviewer === reviewer));
 export function requiredReviewers(run) {
   if (run.workflow) {
     return Object.entries(run.workflow.reviewers).filter(([role, entry]) =>
@@ -19,12 +22,12 @@ export function requireThat(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-const text = { type: "string", minLength: 1 };
+export const text = { type: "string", minLength: 1 };
 const list = items => ({ type: "array", items });
-const object = properties => ({
+export const object = properties => ({
   type: "object", properties, required: Object.keys(properties), additionalProperties: false,
 });
-const choice = values => ({ type: "string", enum: values });
+export const choice = values => ({ type: "string", enum: values });
 
 export const inputs = {
   start: object({ task: text, plan: text }),
@@ -41,50 +44,31 @@ export const inputs = {
   }),
   select: object({
     request: text, candidate: text,
-    decisions: list(object({
-      reviewer: text, action: choice(["invoke", "skip"]), reason: text,
-    })),
+    decisions: list(object({ reviewer: text, action: choice(["invoke", "skip"]), reason: text })),
   }),
   triage: object({
-    request: text,
-    candidate: text,
-    summary: text,
-    decisions: list(object({
-      findingID: text, action: choice(["fix", "dismiss"]), reason: text,
-    })),
+    request: text, candidate: text, summary: text,
+    decisions: list(object({ findingID: text, action: choice(["fix", "dismiss"]), reason: text })),
   }),
   report_html: object({
-    request: text,
-    candidate: text,
-    title: text,
-    summary: text,
+    request: text, candidate: text, title: text, summary: text,
     executiveSummary: object({
       rounds: list(object({
-        candidate: text,
-        summary: text,
-        reviewers: list(object({
-          reviewer: text, summary: text, findings: list(text),
-        })),
+        candidate: text, summary: text,
+        reviewers: list(object({ reviewer: text, summary: text, findings: list(text) })),
       })),
-      findings: text,
-      verification: text,
-      actions: text,
+      findings: text, verification: text, actions: text,
     }),
     limitations: text,
   }),
   candidate: object({
-    summary: text,
-    evidence: text,
+    summary: text, evidence: text,
     ui: object({ changes: choice(["none", "web", "non-web"]), evidence: text }),
-    responses: list(object({
-      findingID: text, action: choice(["fixed", "dismiss"]), reason: text,
-    })),
+    responses: list(object({ findingID: text, action: choice(["fixed", "dismiss"]), reason: text })),
   }),
   report: object({
-    candidate: text,
-    verdict: choice(["approve", "changes_requested", "blocked"]),
-    summary: text,
-    evidence: text,
+    candidate: text, verdict: choice(["approve", "changes_requested", "blocked"]),
+    summary: text, evidence: text,
     findings: list(object({
       id: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
       severity: choice(["blocker", "major", "minor", "nit"]),
@@ -98,14 +82,24 @@ export const inputs = {
   }),
 };
 
+export function coversExactly(expected, supplied) {
+  const unique = new Set(supplied);
+  return unique.size === supplied.length && supplied.length === expected.length &&
+    expected.every(value => unique.has(value));
+}
+
+export function approvedReviews(run) {
+  return run.candidate && requiredReviewers(run).every(role =>
+    run.reports[role]?.verdict === "approve" && run.reports[role].candidate === run.candidate.id) &&
+    !openFindings(run).length;
+}
+
 export function triage(run, input) {
   requireThat(run.phase === "TRIAGING", "The run is not accepting triage.");
   requireThat(input.request === run.triageRequest.id &&
     input.candidate === run.candidate.id, "Stale triage request or candidate.");
-  const open = run.findings.filter(finding => finding.status === "open");
-  const ids = input.decisions.map(decision => decision.findingID);
-  requireThat(new Set(ids).size === ids.length && ids.length === open.length &&
-    open.every(finding => ids.includes(finding.id)),
+  const open = openFindings(run);
+  requireThat(coversExactly(open.map(finding => finding.id), input.decisions.map(decision => decision.findingID)),
   "Triage exactly once every open finding, and no other findings.");
   for (const finding of open) {
     finding.triage = {
@@ -117,12 +111,10 @@ export function triage(run, input) {
   run.phase = "BUILDING";
 }
 
-export function requirementsDigest(run) {
-  return createHash("sha256").update(JSON.stringify({
-    requirements: run.requirements, context: run.context,
-    files: run.files, skills: run.skills, plan: run.plan,
-  })).digest("hex");
-}
+export const requirementsDigest = run => sha256(JSON.stringify({
+  requirements: run.requirements, context: run.context,
+  files: run.files, skills: run.skills, plan: run.plan,
+}));
 
 export function validate(schema, value, at = "input") {
   if (schema.type === "object") {
@@ -200,10 +192,9 @@ export function candidate(run, input, fingerprint) {
   requireThat((!run.uiReviewRequired || input.ui.changes !== "none") &&
     (run.candidate?.ui?.changes !== "web" || input.ui.changes === "web"),
   "UI scope cannot be downgraded across repair rounds. Keep web for web UI tasks and at least non-web for other UI tasks.");
-  const open = run.findings.filter(finding => finding.status === "open");
-  const ids = input.responses.map(response => response.findingID);
-  requireThat(new Set(ids).size === ids.length && ids.length === open.length &&
-    open.every(finding => ids.includes(finding.id)), "Respond exactly once to every open finding.");
+  const open = openFindings(run);
+  requireThat(coversExactly(open.map(finding => finding.id), input.responses.map(response => response.findingID)),
+    "Respond exactly once to every open finding.");
   for (const finding of open) {
     const response = input.responses.find(response => response.findingID === finding.id);
     requireThat(finding.triage && finding.triage.request === run.triage?.request &&
@@ -234,8 +225,7 @@ export function report(run, reviewer, input) {
       "This reviewer already submitted a different report.");
     return;
   }
-  const owned = run.findings.filter(finding =>
-    finding.reviewer === reviewer && finding.status === "open");
+  const owned = openFindings(run, reviewer);
   const decisionIDs = input.decisions.map(decision => decision.findingID);
   requireThat(new Set(decisionIDs).size === decisionIDs.length &&
     input.decisions.every(decision => owned.some(finding => finding.id === decision.findingID)),
@@ -260,8 +250,7 @@ export function report(run, reviewer, input) {
     ...finding, id: `${reviewer}:${finding.id}`, reviewer, round: run.round,
     status: "open", decisions: [],
   })));
-  requireThat(input.verdict !== "approve" || !run.findings.some(finding =>
-    finding.reviewer === reviewer && finding.status === "open"),
-  "Cannot approve while this reviewer has open findings.");
+  requireThat(input.verdict !== "approve" || !openFindings(run, reviewer).length,
+    "Cannot approve while this reviewer has open findings.");
   run.reports[reviewer] = input;
 }

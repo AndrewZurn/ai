@@ -1,22 +1,12 @@
 // Native user messages contain resolved base64 files; prompt admission takes
 // URIs. Forward the resolved bytes natively, not as base64 inside task prose.
 // Mentions refer to offsets in the original text and must not be reused.
-export function files(input = []) {
-  return input.map(file => ({
-    uri: file.uri ?? `data:${file.mime};base64,${file.data}`,
-    ...(file.name ? { name: file.name } : {}),
-    ...(file.description ? { description: file.description } : {}),
-  }));
-}
+const uniqueBy = (input, key) => [...new Map(input.map(item => [item[key], item])).values()];
 
-export function skills(input = []) {
-  return input.map(skill => ({ id: skill.id }));
-}
-
-export function uniqueFiles(input) {
-  return [...new Map(input.map(file => [file.uri, file])).values()];
-}
-
-export function uniqueSkills(input) {
-  return [...new Map(input.map(skill => [skill.id, skill])).values()];
-}
+export const files = (input = []) => input.map(({ uri, mime, data, name, description }) => ({
+  uri: uri ?? `data:${mime};base64,${data}`,
+  ...(name ? { name } : {}), ...(description ? { description } : {}),
+}));
+export const skills = (input = []) => input.map(({ id }) => ({ id }));
+export const uniqueFiles = input => uniqueBy(input, "uri");
+export const uniqueSkills = input => uniqueBy(input, "id");

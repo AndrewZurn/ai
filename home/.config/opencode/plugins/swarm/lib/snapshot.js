@@ -5,6 +5,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { isReportArtifact } from "./artifact-paths.js";
 import { candidateIgnoreMatcher } from "./candidate-ignore.js";
+import { lstatIfPresent, matchesIdentity } from "./file-stat.js";
+import { sha256 } from "./protocol.js";
 
 const exec = promisify(execFile);
 
@@ -31,14 +33,13 @@ export async function snapshot(directory, artifacts = [], {
 } = {}) {
   const ignored = candidateIgnoreMatcher(candidateIgnore);
   const hash = createHash("sha256");
-  const fingerprint = value => createHash("sha256").update(value).digest("hex");
   const add = value => {
     const bytes = Buffer.from(value);
     hash.update(`${bytes.length}:`);
     hash.update(bytes);
   };
   const index = await git(directory, ["ls-files", "--stage", "-z"]);
-  const indexFingerprint = fingerprint(index);
+  const indexFingerprint = sha256(index);
   add(index);
   const indexEntries = index.toString().split("\0").filter(Boolean);
   const entryPath = entry => entry.slice(entry.indexOf("\t") + 1);
@@ -61,7 +62,7 @@ export async function snapshot(directory, artifacts = [], {
       throw error;
     });
   add(head);
-  const headFingerprint = fingerprint(head);
+  const headFingerprint = sha256(head);
   const manifest = [];
   for (const file of files) {
     if (path.isAbsolute(file) || file.split("/").includes("..")) {
@@ -75,10 +76,7 @@ export async function snapshot(directory, artifacts = [], {
     let shadowed = false;
     for (const component of file.split("/").slice(0, -1)) {
       parent = path.join(parent, component);
-      const stat = await fs.lstat(parent).catch(error => {
-        if (error.code === "ENOENT") return null;
-        throw error;
-      });
+      const stat = await lstatIfPresent(parent);
       if (stat?.isSymbolicLink() || (stat && !stat.isDirectory())) {
         if (!indexOnly) throw new Error(`Unsafe parent directory: ${file}`);
         shadowed = true;
@@ -87,10 +85,7 @@ export async function snapshot(directory, artifacts = [], {
     }
     if (shadowed) continue;
     const full = path.join(directory, file);
-    const stat = await fs.lstat(full).catch(error => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
+    const stat = await lstatIfPresent(full);
     // A mixed reset can leave old cached file paths over current directories.
     // The retained paths and Git's untracked listing still check their contents.
     if (indexOnly && stat?.isDirectory() && !submodules.has(file)) continue;
@@ -99,30 +94,27 @@ export async function snapshot(directory, artifacts = [], {
     const owned = (approved ? !retained.has(file) : !tracked.has(file)) &&
       provenance.get(file);
     let content;
-    if (owned && stat?.isFile() && (stat.mode & 0o777) === 0o600) {
-      const identityMatches = owned.identity && owned.identity.dev === stat.dev &&
-        owned.identity.ino === stat.ino && owned.identity.birthtime === stat.birthtimeMs;
-      if (["temporary", "report"].includes(owned.kind) && identityMatches) {
-        content = await fs.readFile(full);
-        if (createHash("sha256").update(content).digest("hex") === owned.sha256) continue;
-      }
+    if (owned && stat?.isFile() && (stat.mode & 0o777) === 0o600 &&
+      ["temporary", "report"].includes(owned.kind) && matchesIdentity(owned.identity, stat)) {
+      content = await fs.readFile(full);
+      if (sha256(content) === owned.sha256) continue;
     }
     reviewed.push(file);
     add(file);
     if (!stat) {
       add("deleted");
-      manifest.push({ path: file, kind: "deleted", mode: null, digest: fingerprint("deleted") });
+      manifest.push({ path: file, kind: "deleted", mode: null, digest: sha256("deleted") });
     } else if (stat.isSymbolicLink()) {
       add("symlink");
       const target = await fs.readlink(full);
       add(target);
-      manifest.push({ path: file, kind: "symlink", mode: null, digest: fingerprint(target) });
+      manifest.push({ path: file, kind: "symlink", mode: null, digest: sha256(target) });
     } else if (stat.isFile()) {
       const mode = stat.mode & 0o777;
       const bytes = content ?? await fs.readFile(full);
       add(`file:${mode}`);
       add(bytes);
-      manifest.push({ path: file, kind: "file", mode, digest: fingerprint(bytes) });
+      manifest.push({ path: file, kind: "file", mode, digest: sha256(bytes) });
     } else {
       throw new Error(`Cannot fingerprint directory/submodule or special file: ${file}`);
     }

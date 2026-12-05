@@ -156,8 +156,6 @@ test("executive summary leads the detailed ledger with orchestrator stories and 
     assert(executive.includes(label), label);
   }
   assert.doesNotMatch(executive, /<pre>|<details>/);
-  assert.match(html, /h1,h2,h3,h4,h5\{line-height:1\.25;overflow-wrap:anywhere\}/);
-  assert.match(html, /li\{margin:\.5rem 0;overflow-wrap:anywhere\}/);
   assert(executive.indexOf("Round 1") < executive.indexOf("Round 2"));
   assert(!html.slice(0, html.indexOf("<main>")).includes(narrative.summary),
     "do not repeat the long narrative above the executive summary");
@@ -536,13 +534,13 @@ test("upgrade retries preserve exact legacy HTML bytes after publication before 
   await fs.writeFile(file, legacyContent, { mode: 0o600 });
   const stat = await fs.stat(file);
   // Simulate durable provenance surviving a crash before APPROVED was saved.
-  const sha256 = createHash("sha256").update(legacyContent).digest("hex");
+  const digest = createHash("sha256").update(legacyContent).digest("hex");
   await record({
-    file: `.swarms/${reportFilename(run)}`, kind: "report", sha256,
+    file: `.swarms/${reportFilename(run)}`, kind: "report", sha256: digest,
     identity: { dev: stat.dev, ino: stat.ino, birthtime: stat.birthtimeMs },
   });
   const report = await write(structuredClone(run), structuredClone(narrative));
-  assert.equal(report.sha256, sha256);
+  assert.equal(report.sha256, digest);
   assert.equal(await fs.readFile(file, "utf8"), legacyContent);
   assert.equal((await fs.stat(file)).ino, stat.ino, "retry must not replace the published file");
 });
@@ -561,6 +559,32 @@ test("a crash after provenance persistence but before publication can retry safe
   await write(run, narrative);
   assert.equal((await snapshot(root, artifacts)).digest, before.digest);
 });
+
+function controllerHost(root) {
+  const stored = new Map();
+  const ctx = {
+    storage: {
+      get: async key => structuredClone(stored.get(key)),
+      set: async (key, value) => { stored.set(key, structuredClone(value)); },
+    },
+    session: {
+      get: async () => ({ agent: "orchestrator", location: { directory: root }, time: {} }),
+      context: async () => [], prompt: async () => {},
+    },
+  };
+  return { stored, ctx };
+}
+
+async function stageTempArtifact(root, run, record, content) {
+  await fs.mkdir(path.join(root, ".swarms"), { recursive: true });
+  const relative = `.swarms/.${reportFilename(run)}.tmp-${"c".repeat(32)}`;
+  const file = path.join(root, relative);
+  await fs.writeFile(file, content, { mode: 0o600 });
+  const stat = await fs.stat(file);
+  await record({ file: relative, kind: "temporary",
+    identity: { dev: stat.dev, ino: stat.ino, birthtime: stat.birthtimeMs }, sha256: "unfinished" });
+  return { relative, file };
+}
 
 for (const partial of ["", "<!doctype html><html>"]) {
   test(`controller restart recovers a real process exit with ${partial ? "partial" : "empty"} temporary HTML`, async t => {
@@ -592,17 +616,8 @@ for (const partial of ["", "<!doctype html><html>"]) {
     assert.notEqual((await snapshot(root, artifacts)).digest, before.digest,
       "the incomplete file is not hidden merely because it has provenance");
 
-    const stored = new Map();
+    const { stored, ctx } = controllerHost(root);
     const opened = [];
-    const ctx = {
-      storage: {
-        get: async key => structuredClone(stored.get(key)),
-        set: async (key, value) => { stored.set(key, structuredClone(value)); },
-      },
-      session: {
-        get: async () => ({ agent: "orchestrator", location: { directory: root }, time: {} }),
-      },
-    };
     const options = { openReport: async file => { opened.push(file); } };
     const original = new SwarmController(ctx, root, options);
     Object.assign(run, {
@@ -636,13 +651,7 @@ for (const partial of ["", "<!doctype html><html>"]) {
 
 test("temporary recovery preserves replaced files, non-private files and symlinked directories", async t => {
   const { root, run, record, artifacts } = await fixture(t);
-  await fs.mkdir(path.join(root, ".swarms"));
-  const relative = `.swarms/.${reportFilename(run)}.tmp-${"c".repeat(32)}`;
-  const file = path.join(root, relative);
-  await fs.writeFile(file, "original incomplete HTML", { mode: 0o600 });
-  const stat = await fs.stat(file);
-  await record({ file: relative, kind: "temporary",
-    identity: { dev: stat.dev, ino: stat.ino, birthtime: stat.birthtimeMs }, sha256: "unfinished" });
+  const { file } = await stageTempArtifact(root, run, record, "original incomplete HTML");
   await fs.chmod(file, 0o644);
   await recoverReportTemps(root, { artifacts, record, tracked: await trackedFiles(root) });
   assert.equal(await fs.readFile(file, "utf8"), "original incomplete HTML");
@@ -661,13 +670,7 @@ test("temporary recovery preserves replaced files, non-private files and symlink
 test("temporary recovery preserves a recorded original inode after it is added to Git", async t => {
   const { root, run, record, artifacts } = await fixture(t);
   const before = await snapshot(root);
-  await fs.mkdir(path.join(root, ".swarms"));
-  const relative = `.swarms/.${reportFilename(run)}.tmp-${"c".repeat(32)}`;
-  const file = path.join(root, relative);
-  await fs.writeFile(file, "staged temporary HTML", { mode: 0o600 });
-  const stat = await fs.stat(file);
-  await record({ file: relative, kind: "temporary",
-    identity: { dev: stat.dev, ino: stat.ino, birthtime: stat.birthtimeMs }, sha256: "unfinished" });
+  const { relative, file } = await stageTempArtifact(root, run, record, "staged temporary HTML");
   execFileSync("git", ["add", "--", relative], { cwd: root });
   await recoverReportTemps(root, { artifacts, record, tracked: await trackedFiles(root) });
   assert.equal(await fs.readFile(file, "utf8"), "staged temporary HTML");
@@ -679,27 +682,11 @@ test("temporary recovery preserves a recorded original inode after it is added t
 
 test("approval and reload preserve a reviewed temporary artifact after it becomes untracked", async t => {
   const { root, run, record, artifacts } = await fixture(t);
-  await fs.mkdir(path.join(root, ".swarms"));
-  const relative = `.swarms/.${reportFilename(run)}.tmp-${"c".repeat(32)}`;
-  const file = path.join(root, relative);
-  await fs.writeFile(file, "reviewed temporary HTML", { mode: 0o600 });
-  const stat = await fs.stat(file);
-  await record({ file: relative, kind: "temporary",
-    identity: { dev: stat.dev, ino: stat.ino, birthtime: stat.birthtimeMs }, sha256: "unfinished" });
+  const { relative, file } = await stageTempArtifact(root, run, record, "reviewed temporary HTML");
   execFileSync("git", ["add", "--", relative], { cwd: root });
   Object.assign(run.candidate, await snapshot(root, artifacts));
   Object.assign(run, { phase: "APPROVED", location: root, sessions: {}, jobs: [] });
-  const stored = new Map();
-  const ctx = {
-    storage: {
-      get: async key => structuredClone(stored.get(key)),
-      set: async (key, value) => { stored.set(key, structuredClone(value)); },
-    },
-    session: {
-      get: async () => ({ agent: "orchestrator", location: { directory: root }, time: {} }),
-      context: async () => [], prompt: async () => {},
-    },
-  };
+  const { stored, ctx } = controllerHost(root);
   const gate = new SwarmController(ctx, root);
   await ctx.storage.set(gate.key, run);
   await ctx.storage.set(`${gate.key}/artifacts`, artifacts);

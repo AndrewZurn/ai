@@ -128,11 +128,7 @@ export class ControllerRuntime {
             }
             if (!bounded[domain].has(method)) return resource[method];
             return (input, options = {}) => this.wait(`${domain}.${method}`,
-              signal => resource[method](input,
-                domain === "storage" ? undefined : {
-                  ...options, signal: options.signal
-                    ? AbortSignal.any([signal, options.signal]) : signal,
-                }),
+              signal => resource[method](input, domain === "storage" ? undefined : { ...options, signal }),
               domain === "session" && ["create", "prompt"].includes(method)
                 ? input.sessionID ?? input.id : undefined, options.signal);
           },

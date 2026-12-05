@@ -1,10 +1,11 @@
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isTemporaryReportArtifact, reportFilename } from "./artifact-paths.js";
+import { lstatIfPresent, matchesIdentity } from "./file-stat.js";
 import {
-  requiredReviewers, requireThat, reviewRounds, roundReviewers, validateExecutiveSummary,
+  approvedReviews, requiredReviewers, requireThat, reviewRounds, roundReviewers, sha256, validateExecutiveSummary,
 } from "./protocol.js";
 
 const escape = value => String(value ?? "").replace(/[&<>"']/g, character => ({
@@ -18,6 +19,8 @@ const details = (title, content) => `<details><summary>${escape(title)}</summary
 const paragraphs = value => String(value).split(/\n\s*\n/u)
   .map(paragraph => `<p>${escape(paragraph)}</p>`).join("");
 const bullets = values => `<ul>${values.map(value => `<li>${escape(value)}</li>`).join("")}</ul>`;
+const historyByPhase = (run, phase) => run.history.filter(entry => entry.phase === phase);
+const countStatus = (items, status) => items.filter(item => item.status === status).length;
 
 export function renderExecutiveSummary(run, narrative) {
   validateExecutiveSummary(run, narrative);
@@ -40,17 +43,14 @@ export function renderExecutiveSummary(run, narrative) {
 
 export function renderReport(run, narrative) {
   const required = requiredReviewers(run);
-  requireThat(run.candidate && required.every(role =>
-    run.reports[role]?.verdict === "approve" && run.reports[role].candidate === run.candidate.id) &&
-    !run.findings.some(finding => finding.status === "open"),
-  "HTML completion reports require all required matching approvals and no open findings.");
+  requireThat(approvedReviews(run), "HTML completion reports require all required matching approvals and no open findings.");
   const executiveSummary = renderExecutiveSummary(run, narrative);
-  const triages = run.history.filter(entry => entry.phase === "TRIAGED");
+  const triages = historyByPhase(run, "TRIAGED");
   const cards = [
     ["Review rounds", run.round],
     ["Findings", run.findings.length],
-    ["Resolved", run.findings.filter(finding => finding.status === "resolved").length],
-    ["Dismissed", run.findings.filter(finding => finding.status === "dismissed").length],
+    ["Resolved", countStatus(run.findings, "resolved")],
+    ["Dismissed", countStatus(run.findings, "dismissed")],
   ].map(([label, value]) => `<div class="card"><strong>${escape(value)}</strong><span>${escape(label)}</span></div>`).join("");
   const verdicts = required.map(role => {
     const report = run.reports[role];
@@ -127,7 +127,7 @@ ${section("Final review verdicts", verdicts)}${run.candidateIgnore === undefined
     section("Candidate exclusions", "<p>Only untracked generated paths matching these enrolled patterns are excluded. Tracked files and previously reviewed paths remain protected.</p>" +
       pre(JSON.stringify(run.candidateIgnore, null, 2)))}
 ${run.workflow ? section("Reviewer selection", details("Saved configuration and agent descriptions", pre(JSON.stringify(run.workflow, null, 2))) +
-    run.history.filter(entry => entry.phase === "REVIEWERS_SELECTED").map(entry =>
+    historyByPhase(run, "REVIEWERS_SELECTED").map(entry =>
       `<article><h3>${escape(entry.candidate)}</h3><p>Mandatory reviewers were included automatically.</p>${
         fields(entry.decisions.map(decision => [
           `${decision.reviewer}: ${decision.action}`, decision.reason,
@@ -140,7 +140,7 @@ ${section("Task and requirements", details("Original task", pre(run.requirements
 ${run.plan ? section("Plan review and clarifications",
     fields([["Plan file", run.plan.path], ["Plan SHA-256", run.plan.sha256]]) +
     details("Referenced plan", pre(run.plan.content)) +
-    run.history.filter(entry => entry.phase === "PLAN_REVIEWED").map(entry =>
+    historyByPhase(run, "PLAN_REVIEWED").map(entry =>
       `<article><h3>${escape(entry.decision)}</h3>${pre(entry.summary)}${
         (entry.questions ?? []).map(question => pre(question)).join("")}${
         (entry.answers ?? []).map(answer => fields([
@@ -154,8 +154,6 @@ ${section("Limitations", pre(narrative.limitations) + "<p>This is a point-in-tim
 }
 
 const identity = stat => ({ dev: stat.dev, ino: stat.ino, birthtime: stat.birthtimeMs });
-const matchesIdentity = (recorded, stat) => recorded?.dev === stat.dev &&
-  recorded?.ino === stat.ino && recorded?.birthtime === stat.birthtimeMs;
 
 // Called only under the controller lock, with no report writer active.
 // A crash can leave a recorded empty/partial file. Remove only the original
@@ -167,18 +165,12 @@ export async function recoverReportTemps(directory, provenance) {
   requireThat(provenance.tracked instanceof Set,
     "Temporary recovery requires the current set of tracked files.");
   const root = await fs.realpath(directory);
-  const output = await fs.lstat(path.join(root, ".swarms")).catch(error => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
+  const output = await lstatIfPresent(path.join(root, ".swarms"));
   if (output && (!output.isDirectory() || output.isSymbolicLink())) return;
   for (const entry of entries) {
     if (provenance.tracked.has(entry.file)) continue;
     const file = path.join(root, entry.file);
-    const stat = output && await fs.lstat(file).catch(error => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
+    const stat = output && await lstatIfPresent(file);
     if (stat) {
       if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 ||
         !matchesIdentity(entry.identity, stat)) continue;
@@ -221,28 +213,22 @@ export async function writeReport(run, narrative, provenance) {
   const temporary = path.join(directory, `.${filename}.tmp-${randomUUID().replaceAll("-", "")}`);
   const handle = await fs.open(temporary, "wx", 0o600);
   const relative = file => path.relative(root, file).split(path.sep).join("/");
-  const sha256 = createHash("sha256").update(content).digest("hex");
-  const owned = provenance.artifacts.find(entry => entry.file === relative(destination) &&
-    entry.kind === "report");
+  const [destFile, tempFile] = [relative(destination), relative(temporary)];
+  const digest = sha256(content);
+  const owned = provenance.artifacts.find(entry => entry.file === destFile && entry.kind === "report");
   const artifact = {
-    file: relative(destination), kind: "report", identity: identity(await handle.stat()), sha256,
+    file: destFile, kind: "report", identity: identity(await handle.stat()), sha256: digest,
   };
   try {
     try {
-      await provenance.record({
-        ...artifact, file: relative(temporary), kind: "temporary",
-      });
+      await provenance.record({ ...artifact, file: tempFile, kind: "temporary" });
       await handle.writeFile(content);
     } finally {
       await handle.close();
     }
     // Persist ownership before publication so a crash after link() is retryable.
     // The inode and hash must match; this cannot hide a pre-existing user file.
-    const existing = await fs.lstat(destination).catch(error => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
-    if (!existing) await provenance.record(artifact);
+    if (!(await lstatIfPresent(destination))) await provenance.record(artifact);
     try {
       // Atomic publication without replacing existing user files.
       await fs.link(temporary, destination);
@@ -255,11 +241,10 @@ export async function writeReport(run, narrative, provenance) {
     await fs.unlink(temporary).catch(error => {
       if (error.code !== "ENOENT") throw error;
     });
-    await provenance.record({ file: relative(temporary), remove: true });
+    await provenance.record({ file: tempFile, remove: true });
   }
   return {
     path: destination, candidate: run.candidate.id,
-    sha256,
-    bytes: Buffer.byteLength(content), created: run.reportRequest.created,
+    sha256: digest, bytes: Buffer.byteLength(content), created: run.reportRequest.created,
   };
 }

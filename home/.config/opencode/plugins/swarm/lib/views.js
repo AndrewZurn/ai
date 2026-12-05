@@ -1,25 +1,28 @@
-import { createHash } from "node:crypto";
 import {
-  requiredReviewers, requirementsDigest, requireThat, reviewRounds, roundReviewers,
+  requiredReviewers, requirementsDigest, requireThat, reviewRounds, roundReviewers, sha256,
 } from "./protocol.js";
 import { executiveSummaryInstructions } from "./instructions.js";
 import { diagnosticText, errorEvidence } from "./plan-diagnostics.js";
 import { reviewerAncestors } from "./workflow.js";
 
 export const contextPageLimit = 16_000;
+function largestFit(low, high, fits) {
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(middle)) low = middle;
+    else high = middle - 1;
+  }
+  return low;
+}
 const preview = (value, limit = 240) => {
   const text = String(value ?? "");
   if (Buffer.byteLength(JSON.stringify(text)) <= limit) return text;
-  let low = 0;
-  let high = Math.min(text.length, limit);
-  while (low < high) {
-    const middle = Math.ceil((low + high) / 2);
-    if (Buffer.byteLength(JSON.stringify(`${text.slice(0, middle)}…`)) <= limit) low = middle;
-    else high = middle - 1;
-  }
-  return `${text.slice(0, low)}…`;
+  const prefix = end => `${text.slice(0, end)}…`;
+  return prefix(largestFit(0, Math.min(text.length, limit),
+    end => Buffer.byteLength(JSON.stringify(prefix(end))) <= limit));
 };
-const hash = text => createHash("sha256").update(text).digest("hex");
+const previewOrNull = (value, limit) => value ? preview(value, limit) : null;
+const countStatus = (items, status) => items.filter(item => item.status === status).length;
 const pick = (value, keys) => Object.fromEntries(keys
   .filter(key => value?.[key] !== undefined).map(key => [key, value[key]]));
 const requestView = value => value ? pick(value, ["id", "candidate", "request"]) : null;
@@ -38,9 +41,9 @@ const reportView = value => ({
 const ownsAll = role => ["orchestrator", "builder"].includes(role);
 function planFailureView(value, detail = false) {
   if (!value) return null;
-  const result = Object.fromEntries([
+  const result = Object.fromEntries(Object.entries(pick(value, [
     "id", "kind", "stage", "trigger", "agent", "action", "attribution",
-  ].filter(key => value[key] !== undefined).map(key => [key, diagnosticText(value[key], 128)]));
+  ])).map(([key, item]) => [key, diagnosticText(item, 128)]));
   result.path = diagnosticText(value.path ?? value.reference, detail ? 1024 : 240);
   if (!detail) return result;
   return {
@@ -67,8 +70,8 @@ export function enrollmentFailureView(diagnostic) {
 const visibleOwners = (run, role) => new Set([
   role, ...reviewerAncestors(run.workflow, role, requiredReviewers(run)),
 ]);
-const reportsView = (run, reports, role) => Object.fromEntries(Object.entries(reports ?? {})
-  .filter(([owner]) => ownsAll(role) || visibleOwners(run, role).has(owner))
+const reportsView = (reports, canRead) => Object.fromEntries(Object.entries(reports ?? {})
+  .filter(([owner]) => canRead(owner))
   .map(([owner, value]) => [owner, reportView(value)]));
 
 export function participantRole(run, sessionID) {
@@ -96,9 +99,8 @@ function nextAction(run, role, assignment) {
     job.kind === "report_only" && !job.done && !job.cancelled && !job.finished)
     ? "Wait for controller-managed report-only recovery; no operator action is needed."
     : "Wait for controller notifications; do not poll or dispatch agents.");
-  if (!assignment && run.jobs?.findLast(job => job.role === role)?.done)
-    return "Submission recorded; stop and wait.";
   const job = run.jobs?.findLast(job => job.role === role);
+  if (!assignment && job?.done) return "Submission recorded; stop and wait.";
   if (job?.kind === "report_only" && job.round === run.round && !job.finished && !job.cancelled)
     return "Report-only recovery: submit swarm_report from existing evidence, then stop. Missing required evidence means blocked.";
   return role === "builder" && run.phase === "BUILDING"
@@ -121,11 +123,9 @@ export function statusView(run, role = "orchestrator", assignment = false) {
   const owned = findings.filter(finding => ownsAll(role) || finding.reviewer === role);
   return {
     id: run.id, phase: run.phase, round: run.round, maxRounds: run.maxRounds,
-    subagentRetries: {
-      used: run.subagentRetriesUsed ?? 0, max: run.maxSubagentRetries ?? 0,
-    },
-    title: run.title ? preview(run.title, 240) : null,
-    titleError: run.titleError ? preview(run.titleError, 240) : null,
+    subagentRetries: { used: run.subagentRetriesUsed ?? 0, max: run.maxSubagentRetries ?? 0 },
+    title: previewOrNull(run.title, 240),
+    titleError: previewOrNull(run.titleError, 240),
     contextRef: contextReference(run),
     candidate: run.candidate ? {
       ...pick(run.candidate, ["id", "digest"]),
@@ -151,10 +151,10 @@ export function statusView(run, role = "orchestrator", assignment = false) {
       };
     }),
     findings: {
-      total: findings.length, open: findings.filter(finding => finding.status === "open").length,
-      ownedOpen: owned.filter(finding => finding.status === "open").length,
-      resolved: findings.filter(finding => finding.status === "resolved").length,
-      dismissed: findings.filter(finding => finding.status === "dismissed").length,
+      total: findings.length, open: countStatus(findings, "open"),
+      ownedOpen: countStatus(owned, "open"),
+      resolved: countStatus(findings, "resolved"),
+      dismissed: countStatus(findings, "dismissed"),
     },
     planReview: run.planReview ? {
       request: run.planReview.request,
@@ -164,8 +164,8 @@ export function statusView(run, role = "orchestrator", assignment = false) {
     selectionRequest: requestView(run.selectionRequest),
     triageRequest: requestView(run.triageRequest),
     reportRequest: requestView(run.reportRequest),
-    reason: run.reason ? preview(run.reason, 600) : null,
-    reportError: run.reportError ? preview(run.reportError, 600) : null,
+    reason: previewOrNull(run.reason, 600),
+    reportError: previewOrNull(run.reportError, 600),
     planReadFailure: planFailureView(run.planReadFailure),
     rootStopRequired: Boolean(run.rootStopRequired),
     operatorStop: run.operatorStop ? pick(run.operatorStop, ["id", "action", "created"]) : null,
@@ -205,6 +205,12 @@ export function acknowledgment(run, operation, role) {
 }
 
 export function contextDocument(run, section, role) {
+  let owners;
+  const canRead = owner => {
+    if (ownsAll(role)) return true;
+    owners ??= visibleOwners(run, role);
+    return owners.has(owner);
+  };
   switch (section) {
     case "requirements": return {
       requirements: run.requirements, context: run.context ?? [], plan: run.plan,
@@ -219,8 +225,8 @@ export function contextDocument(run, section, role) {
       selectedReviewers: run.selectedReviewers, selectionRequest: requestView(run.selectionRequest),
     };
     case "findings": return (run.findings ?? [])
-      .filter(finding => ownsAll(role) || visibleOwners(run, role).has(finding.reviewer)).map(findingView);
-    case "reports": return reportsView(run, run.reports, role);
+      .filter(finding => canRead(finding.reviewer)).map(findingView);
+    case "reports": return reportsView(run.reports, canRead);
     case "triage": return {
       request: requestView(run.triageRequest), triage: run.triage,
     };
@@ -232,7 +238,7 @@ export function contextDocument(run, section, role) {
     case "history": return {
       rounds: reviewRounds(run).map(round => ({
         candidate: candidateView(round.candidate), reviewers: roundReviewers(round),
-        reports: reportsView(run, round.reports, role),
+        reports: reportsView(round.reports, canRead),
       })),
       events: (run.history ?? []).map(entry => ({
         ...pick(entry, [
@@ -262,9 +268,9 @@ export function contextPage(run, input, role) {
   requireThat(input.run === run.id, "Stale context run. Call swarm_status for the current reference.");
   const document = JSON.stringify(contextDocument(run, input.section, role) ?? null);
   const reference = {
-    ...contextReference(run), section: input.section, sha256: hash(document),
+    ...contextReference(run), section: input.section, sha256: sha256(document),
   };
-  const revision = hash(JSON.stringify({ ...reference, role }));
+  const revision = sha256(JSON.stringify({ ...reference, role }));
   let offset = 0;
   if (input.cursor) {
     let cursor;
@@ -283,16 +289,8 @@ export function contextPage(run, input, role) {
     nextCursor: end < document.length
       ? Buffer.from(JSON.stringify({ revision, offset: end })).toString("base64url") : null,
   });
-  let low = offset + 1;
-  let high = Math.min(document.length, offset + 8000);
-  let end = offset;
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    if (Buffer.byteLength(JSON.stringify(page(middle))) <= contextPageLimit) {
-      end = middle;
-      low = middle + 1;
-    } else high = middle - 1;
-  }
+  const end = largestFit(offset, Math.min(document.length, offset + 8000),
+    end => Buffer.byteLength(JSON.stringify(page(end))) <= contextPageLimit);
   requireThat(end > offset, "Context reference exceeds the response budget.");
   return page(end);
 }

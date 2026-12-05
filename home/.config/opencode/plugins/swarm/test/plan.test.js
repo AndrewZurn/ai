@@ -6,6 +6,14 @@ import path from "node:path";
 import test from "node:test";
 import { planCommand, readPlan } from "../lib/plan.js";
 
+const expectedHash = value => createHash("sha256").update(value).digest("hex");
+
+async function tempDir(t) {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-plan-")));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
 test("the command requires an explicit plan and supports quoted paths and optional task details", () => {
   for (const input of ["", "Implement feature", "--plan", '--plan ""', '--plan "not closed']) {
     assert.throws(() => planCommand(input), /Usage:/);
@@ -22,16 +30,14 @@ test("the command requires an explicit plan and supports quoted paths and option
 });
 
 test("plan loading authorizes and pins the complete file, and rejects missing/non-text/oversized plans", async t => {
-  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-plan-test-")));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const directory = await tempDir(t);
   const file = path.join(directory, "my plan.md");
   const content = "# Plan\nKeep compatibility and add regression tests.\n";
   await fs.writeFile(file, content);
   const authorized = [];
   const plan = await readPlan(directory, "my plan.md", async value => { authorized.push(value); });
   assert.deepEqual(authorized, [file]);
-  assert.deepEqual(plan, { reference: file, path: file, content,
-    sha256: createHash("sha256").update(content).digest("hex") });
+  assert.deepEqual(plan, { reference: file, path: file, content, sha256: expectedHash(content) });
   await assert.rejects(readPlan(directory, file, async () => { throw new Error("read denied"); }), /read denied/);
   await assert.rejects(readPlan(directory, "missing.md", async () => {}), { code: "ENOENT" });
   await assert.rejects(readPlan(directory, ".", async () => {}), /text file/);
@@ -42,8 +48,7 @@ test("plan loading authorizes and pins the complete file, and rejects missing/no
 });
 
 test("plan integrity hashes raw bytes and rejects lossy UTF-8 decoding", async t => {
-  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-plan-bytes-test-")));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const directory = await tempDir(t);
   const file = path.join(directory, "external-plan.md");
   for (const invalid of [Buffer.from([0x50, 0xff]), Buffer.from([0x50, 0xfe])]) {
     await fs.writeFile(file, invalid);
@@ -56,12 +61,11 @@ test("plan integrity hashes raw bytes and rejects lossy UTF-8 decoding", async t
   const bom = await readPlan(directory, file, async () => {});
   assert.equal(bom.content, plain.content, "decoding can normalize a valid UTF-8 byte-order mark");
   assert.notEqual(bom.sha256, plain.sha256, "byte changes must still invalidate the recorded plan");
-  assert.equal(bom.sha256, createHash("sha256").update(withBom).digest("hex"));
+  assert.equal(bom.sha256, expectedHash(withBom));
 });
 
 test("authorization uses the symlink target and denial never opens the file", async t => {
-  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-plan-denial-")));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const directory = await tempDir(t);
   const target = path.join(directory, "target.md");
   await fs.writeFile(target, "Synthetic plan");
   await fs.symlink(target, path.join(directory, "plan.md"));
@@ -76,8 +80,7 @@ test("authorization uses the symlink target and denial never opens the file", as
 });
 
 test("filesystem and validation errors preserve stage and original cause", async t => {
-  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-plan-stages-")));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const directory = await tempDir(t);
   await assert.rejects(readPlan(directory, "missing.md", async () => {}), error => {
     assert.equal(error.stage, "resolve");
     assert.equal(error.cause.code, "ENOENT");
