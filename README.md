@@ -125,9 +125,9 @@ GPT-6.2 Sol is the default and serves `ui-design-reviewer` and
 GPT-6 Luna. Existing reasoning levels are unchanged.
 
 Both profiles enable local [Playwright MCP](https://github.com/microsoft/playwright-mcp)
-servers through `npx -y @playwright/mcp@latest`. OpenCode starts them automatically
-after the selected profile is regenerated with `oc2 --setup <name>`. This can
-download the package on first use; setup itself does not install or start it.
+servers through `npx -y @playwright/mcp@latest --headless`. OpenCode starts them
+automatically after the selected profile is regenerated with `oc2 --setup <name>`.
+This can download the package on first use; setup itself does not install or start it.
 The `playwright` server uses a separate persistent browser profile, not your
 regular browser session. The `ui-browser` server adds `--isolated` for independent
 UI-specialist checks while the test engineer uses `playwright` in parallel.

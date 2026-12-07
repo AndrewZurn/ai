@@ -544,12 +544,12 @@ independent browser checks. Required unavailable tools/app/access mean blocked,
 not approval. Non-web UI uses platform-appropriate evidence and states why
 Playwright does not apply.
 
-The test engineer uses `playwright`; UI design uses `ui-browser`, a separate
-server running `@playwright/mcp@latest --isolated`. Browser state is not shared,
-and cross-server use is denied for these roles. The original `playwright`
-persistent profile is unchanged. Regenerate the saved machine profile for the
-additional server. Setup does not run `npx`, install packages, or start browsers;
-OpenCode can start configured MCP servers afterward, which may download packages.
+The test engineer uses `playwright`; UI design uses the separate `ui-browser`
+server. Both run with `--headless`. The `playwright` server uses a persistent
+profile, and `ui-browser` uses `--isolated`. Cross-server use is denied. Regenerate
+the saved machine profile to apply these settings. Setup does not run `npx`,
+install packages, or start browsers. OpenCode can start configured MCP servers
+afterward, which may download packages.
 Additional browser specialists need their own independent browser server before
 parallel browser work; a separate tab on an existing server is not isolation.
 

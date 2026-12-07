@@ -86,6 +86,7 @@
           "npx",
           "-y",
           "@playwright/mcp@latest",
+          "--headless",
           "--output-dir",
           "{env:HOME}/.cache/opencode/browser-evidence/playwright"
         ],
@@ -97,6 +98,7 @@
           "npx",
           "-y",
           "@playwright/mcp@latest",
+          "--headless",
           "--isolated",
           "--output-dir",
           "{env:HOME}/.cache/opencode/browser-evidence/ui-browser"

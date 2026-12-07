@@ -530,13 +530,13 @@ for (const profile of ["personal", "work"]) {
     });
   });
 
-  test(`${profile} enables independent browser servers for parallel reviewers`, t => {
+  test(`${profile} enables independent headless browser servers for parallel reviewers`, t => {
     const f = fixture(t);
     success(f.run(["--setup", profile]));
     assert.deepEqual(f.config().mcp.servers.playwright, {
       type: "local",
       command: [
-        "npx", "-y", "@playwright/mcp@latest",
+        "npx", "-y", "@playwright/mcp@latest", "--headless",
         "--output-dir", "{env:HOME}/.cache/opencode/browser-evidence/playwright",
       ],
       disabled: false,
@@ -544,7 +544,7 @@ for (const profile of ["personal", "work"]) {
     assert.deepEqual(f.config().mcp.servers["ui-browser"], {
       type: "local",
       command: [
-        "npx", "-y", "@playwright/mcp@latest", "--isolated",
+        "npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated",
         "--output-dir", "{env:HOME}/.cache/opencode/browser-evidence/ui-browser",
       ],
       disabled: false,
@@ -806,6 +806,8 @@ test("test engineer preapproves local testing, not arbitrary shell commands or p
     "npm run check", "npm run check:types", "npm run lint", "npm run typecheck",
     "npm run build", "npm run dev", "npm run dev -- --host 127.0.0.1",
     "npm run start", "npm run preview -- --host 127.0.0.1", "npm start",
+    "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 ./gradlew test",
+    "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 ./gradlew check --offline",
   ]) assert.equal(effect("shell", command), "allow", command);
 
   for (const command of [
@@ -818,6 +820,8 @@ test("test engineer preapproves local testing, not arbitrary shell commands or p
     "bash -c 'touch source.js'", "bash scripts/link-home.sh", "sh script.sh",
     "git push", "git reset --hard", "git clean -fd", "git checkout -- source.js",
     "rm -rf build", "sudo true", "killall node", "docker compose up",
+    "TESTCONTAINERS_HOST_OVERRIDE=0.0.0.0 ./gradlew test",
+    "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 unfamiliar-command",
   ]) assert.equal(effect("shell", command), "ask", command);
 
   for (const action of ["edit", "subagent", "question", "ui_browser_browser_navigate"]) {

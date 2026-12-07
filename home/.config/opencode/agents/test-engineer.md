@@ -94,6 +94,9 @@ permissions:
     resource: "./gradlew *"
     effect: allow
   - action: shell
+    resource: "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 ./gradlew *"
+    effect: allow
+  - action: shell
     resource: "/usr/libexec/java_home *"
     effect: allow
 ---
