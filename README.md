@@ -278,9 +278,10 @@ candidate** when a reviewer turn succeeds without submitting `swarm_report`
 (for example, after reaching its model-step limit). It keeps the same session,
 candidate, round, and original deadline, and permits only status, ledger reads,
 and report submission from evidence already collected. It does not use the
-failed-execution retry budget or infer approval. Missing evidence still blocks;
-a failed or reportless continuation requires intervention. Existing runs do not
-gain this allowance on reload or resume. Status and history identify recovery.
+failed-execution retry budget or infer approval. Missing required evidence
+prevents approval; a repairable gap can still go to triage. A failed or
+reportless continuation requires intervention. Existing runs do not gain this
+allowance on reload or resume. Status and history identify recovery.
 To add a reviewer, add its agent definition with a nonempty description, a model
 assignment in each profile, and a workflow entry with a nonempty `description`.
 No controller-code or orchestrator-allowlist edit is needed.

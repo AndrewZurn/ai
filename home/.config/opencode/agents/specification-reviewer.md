@@ -38,7 +38,7 @@ and its verification evidence. Read relevant code and tests. Check required
 failure behavior, compatibility, configuration, documentation, and explicit
 non-goals. Identify missing, partially implemented, or contradicted behavior
 and unjustified scope changes. Do not turn optional preferences into invented
-requirements. If essential specification context is missing, report blocked.
+requirements.
 
 Verify `candidate.ui` against the actual work, including user-visible behavior
 and style changes. An incorrect `none` or `non-web` classification is a finding.
@@ -59,8 +59,20 @@ dismissals of your findings.
 Call swarm_report with candidate, verdict, summary, evidence, findings, and
 decisions, then stop. Include the requirement-to-code-and-test checklist in
 evidence. Use unique kebab-case IDs for new findings and full IDs for decisions.
-Only approve when every requirement is accounted for and no owned finding
-remains open. A requirement is not satisfied merely because a test passes.
+
+- Use `blocked` when another builder round cannot remove a prerequisite for
+  review, such as missing essential specification context, authorization, or
+  unavailable infrastructure. State what is needed before work can continue.
+  This verdict takes precedence over `changes_requested`. Include repairable
+  findings for triage after resume.
+- Otherwise, use `changes_requested` for unmet requirements, build failures,
+  missing or failing required tests, or missing verification the builder can
+  address within the approved scope. Identify the requirement and the check
+  or evidence needed, even if other tests pass. A finding with `blocker`
+  severity can still be repaired.
+- Use `approve` only when every requirement has sufficient evidence and no
+  owned finding remains open. A passing test alone does not prove that it
+  verifies the requirement.
 
 Outside a managed run, return the checklist and severity-ordered findings.
 Do not claim a controller approval.

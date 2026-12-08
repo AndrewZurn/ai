@@ -61,14 +61,15 @@ violations from optional taste; do not invent a redesign requirement.
 Use synthetic data and safe test actions. Do not install tools, start services,
 use real credentials, access production, or perform destructive actions without
 explicit permission. Ask the orchestrator through a blocked report when the
-test app, Playwright MCP, or necessary access is unavailable. Missing required
-browser evidence blocks approval; static inspection is not a silent substitute.
+test app, Playwright MCP, or necessary access is unavailable and another
+builder round cannot supply it. If the builder can fix the problem within
+scope, report `changes_requested`. Approval requires actual browser evidence.
 Keep screenshots/outputs in an approved temporary directory outside the checkout.
 Do not change candidate files or leave browser work running after submission.
 
 For non-web UI, use available platform-appropriate rendered evidence and
-interaction checks; explain why Playwright does not apply. If essential UI
-evidence is unavailable, block rather than claim it was reviewed.
+interaction checks; explain why Playwright does not apply. Apply the same
+verdict rule if required UI evidence is unavailable.
 
 ## Verify and report
 

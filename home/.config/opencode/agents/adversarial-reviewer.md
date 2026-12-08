@@ -73,7 +73,9 @@ Call swarm_report with candidate, verdict, summary, evidence, findings, and
 decisions, then stop. Use unique kebab-case IDs for new findings and full IDs
 for decisions on prior findings. Independently verify fixes and accept or
 reject proposed dismissals. Only you may close your findings. Do not approve
-with open findings; missing essential evidence means blocked.
+with open findings or missing essential evidence. Use `changes_requested` if
+the builder can address the gap within scope. Use `blocked` if review requires
+a prerequisite another builder round cannot supply.
 For managed shell checks, use `git diff --no-ext-diff --no-textconv`,
 `git status`, or `git log` with simple read-only flags and unquoted paths.
 Other shell commands, output redirection, and repository diff helpers are denied

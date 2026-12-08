@@ -456,6 +456,7 @@ test("report-only recovery on the final round preserves reviews and gates depend
   assert.deepEqual(run.reports, before.reports);
   assert(!run.jobs.some(job => job.role === "specification-reviewer"));
   assert.match(recovery.text, /Do not restart review/);
+  assert.match(recovery.text, /changes_requested .*missing or failing required tests/);
   assert.match(recovery.text, /submit blocked/);
   assert.doesNotMatch(recovery.text, /repeat applicable UI/);
   assert.match(statusView(run).nextAction, /no operator action/);
@@ -1213,6 +1214,45 @@ for (const web of [false, true]) {
   });
 }
 
+test("missing required scenario evidence returns to the same builder after specification triage", async () => {
+  const f = fixture({ workflow: readWorkflow() });
+  const role = "specification-reviewer";
+  await reviewReady(f);
+  const builder = f.state().sessions.builder;
+  const originalCandidate = f.state().candidate.id;
+  await approveReviewers(f, reviewers.filter(reviewer => reviewer !== role));
+  const prompt = f.state().jobs.findLast(job => job.role === role).text;
+  assert.match(prompt, /changes_requested .*missing or failing required tests/);
+  assert.match(prompt, /blocked .*required prerequisite/);
+  assert.match(prompt, /takes precedence over changes_requested/);
+
+  const coverage = {
+    id: "missing-recovery-scenario", severity: "blocker", kind: "coverage",
+    location: "ConsoleEndToEndTests", description: "Required broker recovery scenario is missing.",
+    expected: "Verify confirmed output after broker recovery.", actual: "Only the normal path is tested.",
+    reproduction: "Inspect the passing integration suite for a broker recovery case.",
+    recommendation: "Add and run an isolated broker recovery scenario.",
+  };
+  await f.tool("report", reportInput(f, {
+    verdict: "changes_requested", summary: "Required scenario evidence is missing.", findings: [coverage],
+  }), role);
+  assert.equal(f.state().phase, "TRIAGING");
+  assert.equal(f.state().findings[0].status, "open");
+
+  await f.tool("triage", triageInput(f));
+  assert.equal(f.state().phase, "BUILDING");
+  assert.equal(f.state().jobs.at(-1).sessionID, builder);
+  f.change();
+  await f.tool("candidate", candidateInput([{
+    findingID: `${role}:${coverage.id}`, action: "fixed", reason: "Broker recovery scenario passed.",
+  }]), "builder");
+  await f.finish("builder");
+  assert.equal(f.state().phase, "REVIEWING");
+  assert.notEqual(f.state().candidate.id, originalCandidate);
+  assert.deepEqual(f.state().reports, {});
+  assert.equal(f.state().htmlReport, null);
+});
+
 test("custom graph supports chains and fan-in, and completes dependencies with findings", async () => {
   const entry = after => ({ required: true, description: "Review this concern.", after });
   const workflow = { version: 1, reviewers: {
@@ -1274,7 +1314,11 @@ for (const failure of ["blocked", "failed", "missing-report", "timeout", "change
     const f = fixture({ maxSubagentRetries: 0, autoFinish: false, workflow: chainWorkflow() });
     await reviewReady(f);
     if (failure === "blocked") {
-      await f.tool("report", reportInput(f, { verdict: "blocked", summary: "Test server unavailable." }), "checks");
+      await f.tool("report", reportInput(f, {
+        verdict: "blocked", summary: "Required test server unavailable.", findings: [finding],
+      }), "checks");
+      assert.equal(f.state().findings[0].id, `checks:${finding.id}`);
+      assert.equal(f.state().findings[0].status, "open");
     } else if (failure === "missing-report") {
       await f.finish("checks");
       assert.equal(f.state().phase, "REVIEWING");

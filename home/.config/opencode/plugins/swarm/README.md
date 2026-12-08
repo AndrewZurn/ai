@@ -540,8 +540,10 @@ paths; the UI design reviewer checks rendered design and usability. Evidence
 identifies URLs, viewports, states, interactions, expected/actual results,
 screenshots or page snapshots, and limitations. Test engineers also inspect
 console/network failures. Source checks and builder screenshots do not replace
-independent browser checks. Required unavailable tools/app/access mean blocked,
-not approval. Non-web UI uses platform-appropriate evidence and states why
+independent browser checks. If the candidate prevents the app from starting,
+request changes so the builder can fix it. If a required tool, app, or access
+depends on a prerequisite another builder round cannot supply, report
+`blocked`. Non-web UI uses platform-appropriate evidence and states why
 Playwright does not apply.
 
 The test engineer uses `playwright`; UI design uses the separate `ui-browser`
@@ -570,6 +572,15 @@ Playwright MCP configuration and user restrictions remain unchanged.
 - New findings with unique kebab-case IDs, severity, kind, location, description,
   expected/actual behavior, reproduction, and recommendation.
 - Decisions on prior findings, with their full `reviewer:local-id` and rationale.
+
+Use `changes_requested` for defects, build failures, missing or failing required
+tests, or missing verification the builder can address within the approved
+scope. This includes findings with `blocker` severity. After review and
+orchestrator triage, the controller dispatches a repair round within the saved
+round limit. If review also depends on essential requirements, authorization,
+tools, or infrastructure another builder round cannot supply, use `blocked`
+instead. Name the prerequisite and include any repairable findings for triage
+after resume. Missing required evidence prevents approval in both cases.
 
 The tool input schema gives the exact fields. Reporter identity is taken from
 the registered session ID and current agent, never from model-supplied identity.

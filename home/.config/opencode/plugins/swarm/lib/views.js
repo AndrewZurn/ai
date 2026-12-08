@@ -1,7 +1,7 @@
 import {
   requiredReviewers, requirementsDigest, requireThat, reviewRounds, roundReviewers, sha256,
 } from "./protocol.js";
-import { executiveSummaryInstructions } from "./instructions.js";
+import { executiveSummaryInstructions, reviewVerdictInstructions } from "./instructions.js";
 import { diagnosticText, errorEvidence } from "./plan-diagnostics.js";
 import { reviewerAncestors } from "./workflow.js";
 
@@ -102,7 +102,7 @@ function nextAction(run, role, assignment) {
   const job = run.jobs?.findLast(job => job.role === role);
   if (!assignment && job?.done) return "Submission recorded; stop and wait.";
   if (job?.kind === "report_only" && job.round === run.round && !job.finished && !job.cancelled)
-    return "Report-only recovery: submit swarm_report from existing evidence, then stop. Missing required evidence means blocked.";
+    return "Report-only recovery: submit swarm_report from existing evidence, then stop. Do not run new checks.";
   return role === "builder" && run.phase === "BUILDING"
     ? "Read requirements, triage, reports and open findings with swarm_context; implement, submit swarm_candidate, then stop."
     : run.phase === "REVIEWING"
@@ -316,6 +316,6 @@ export function packet(run, role) {
       ? "Read all findings and reports through swarm_context. Triage every open finding exactly once using swarm_triage with this request ID and candidate ID, a summary, and fix/dismiss decisions with reasons. Decide validity independently against requirements and reviewer evidence. Address general feedback even without open findings. Dismiss is a proposal only; the owning reviewer must agree. Do not edit code or override reviewers."
       : role === "builder"
       ? "Read the triage section and reports for general feedback even when there are no open findings. Implement the task and follow orchestrator triage. For EVERY open finding, report fixed with verification evidence when directed to fix, or dismiss with supporting evidence when directed to propose dismissal. Never change that decision or close findings. If triage cannot be followed safely, report the blocker. Call swarm_candidate with summary, evidence, ui, and responses, then stop. Classify actual UI work across the full task, including behavior, layout, styles, and user-visible states. Explain affected surfaces or why there are no UI changes. For web UI provide a local URL, startup instructions, and safe test data/access requirements. Do not install or start services without required permission."
-      : `Independently review the full candidate and its UI classification. Read the workflow, reports and findings through swarm_context, including the saved evidence of participating dependency ancestors for this candidate. Read your owned findings and builder responses; only you can verify or accept dismissal of your findings. Reading peer evidence does not transfer finding ownership or replace your independent review. Report incorrect UI scope. For web UI, test-engineer and ui-design-reviewer must use Playwright MCP and record actual browser evidence. Call swarm_report for candidate ${run.candidate?.id} with findings, decisions, evidence and verdict, then stop. Missing required tests, context, access or tools means blocked, not approval.`,
+      : `Independently review the full candidate and its UI classification. Read the workflow, reports and findings through swarm_context, including the saved evidence of participating dependency ancestors for this candidate. Read your owned findings and builder responses; only you can verify or accept dismissal of your findings. Reading peer evidence does not transfer finding ownership or replace your independent review. Report incorrect UI scope. For web UI, test-engineer and ui-design-reviewer must use Playwright MCP and record actual browser evidence. ${reviewVerdictInstructions} Call swarm_report for candidate ${run.candidate?.id} with findings, decisions, evidence and verdict, then stop.`,
   ].join("\n\n");
 }

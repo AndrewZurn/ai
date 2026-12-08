@@ -752,6 +752,16 @@ test("adding a configured specialist requires a profile model without changing t
   assert.match(f.run(["--setup", "work"]).stderr, /Invalid swarm workflow/);
 });
 
+test("the rendered specification reviewer routes repairable verification gaps to triage", t => {
+  const f = fixture(t);
+  success(f.run(["--setup", "work"]));
+  const agent = fs.readFileSync(path.join(f.configDir, "agents", "specification-reviewer.md"), "utf8")
+    .replace(/\s+/g, " ");
+  assert.match(agent, /Use `blocked` when another builder round cannot remove a prerequisite for review/);
+  assert.match(agent, /This verdict takes precedence over `changes_requested`/);
+  assert.match(agent, /Otherwise, use `changes_requested` for[^`]+missing or failing required tests/);
+});
+
 test("UI reviewers require independent Playwright MCP evidence without granting write or install access", () => {
   for (const name of ["test-engineer", "ui-design-reviewer"]) {
     const agent = fs.readFileSync(path.join(repoRoot,

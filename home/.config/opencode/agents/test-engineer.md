@@ -143,8 +143,10 @@ Unknown shell commands still require approval. Package/browser installation,
 downloads and execution of remote code, every `npx` command, destructive actions,
 production access, and real credentials require explicit permission. This also
 applies inside an allowed script or runtime. Existing project tests and these
-permissions are not an OS sandbox. If a necessary check is unsafe or unavailable,
-report the limitation and block rather than assume it passes.
+permissions are not an OS sandbox. If a necessary check cannot run, record why.
+Use `changes_requested` when the builder can fix the candidate or supply the
+missing test or evidence within scope. Use `blocked` when a required check
+depends on permission, tools, or infrastructure the builder cannot provide.
 
 Confirm that each failed exploratory check is valid; the check's assumptions
 can also be wrong. Classify findings as implementation defects, missing
@@ -180,8 +182,9 @@ behavior: bind to loopback, use synthetic data and installed dependencies, and
 keep writes outside candidate files. Stop only processes you started before
 submission; do not stop shared services. Nonlocal services, browser/dependency
 installation, credentials, and destructive actions still require permission.
-If the app, Playwright MCP, or required access is unavailable, report blocked
-with the exact limitation, not approval or an unreported substitute.
+If the app, Playwright MCP, or required access is unavailable, record the exact
+limitation and apply the same verdict rule. Required browser checks still need
+independent Playwright MCP evidence.
 
 For non-web UI work, perform appropriate available platform checks and state
 why Playwright does not apply. For no UI work, explain why UI checks do not apply.
