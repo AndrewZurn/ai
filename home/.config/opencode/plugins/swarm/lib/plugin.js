@@ -148,17 +148,18 @@ export async function setup(ctx, dependencies = {}) {
       })
       const reply = (name, description, read) => editor.add({
         name, description,
-        execute: async ({ sessionID }) => {
-          await ctx.session.synthetic({ sessionID, text: JSON.stringify(await read(sessionID)) })
+        execute: async ({ sessionID, prompt }) => {
+          await ctx.session.synthetic({ sessionID, text: JSON.stringify(await read(sessionID, prompt)) })
         },
       })
       reply("swarm-plan-diagnostic", "Read this session's latest failed-enrollment diagnostic, including after reload",
         async sessionID => enrollmentFailureView(await gate.enrollmentDiagnostic(sessionID)))
-      for (const command of ["status", "resume", "cancel"]) {
-        reply(`swarm-${command}`, `${command} the current swarm run`, async sessionID =>
-          statusView(command === "status" ? await gate.tool("status", {}, sessionID)
-            : await gate.control(sessionID, command)))
-      }
+      reply("swarm-status", "Inspect the current swarm run", async sessionID =>
+        statusView(await gate.tool("status", {}, sessionID)))
+      reply("swarm-resume", "Resume a blocked swarm run with an optional requirement clarification",
+        async (sessionID, prompt) => statusView(await gate.control(sessionID, "resume", { prompt })))
+      reply("swarm-cancel", "Cancel the current swarm run", async sessionID =>
+        statusView(await gate.control(sessionID, "cancel")))
     })
 
     await ctx.session.hook("prompt", async event => {

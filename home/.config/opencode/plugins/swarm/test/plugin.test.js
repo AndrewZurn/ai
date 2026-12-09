@@ -336,6 +336,45 @@ test("failed slash enrollment restores the previous agent and exposes its diagno
   assert.equal(f.prompts.length, 0);
 });
 
+test("slash resume saves the clarification and returns to the orchestrator before restarting work", async t => {
+  const f = await pluginHost(t);
+  await f.load();
+  await f.command("swarm", "--plan PLAN.md Implement the task");
+  await f.tool("plan", {
+    request: f.active().planReview.request, decision: "ready", summary: "Plan reviewed", questions: [], answers: [],
+  });
+  const text = "Handle empty input.\nKeep the existing output format.";
+  await assert.rejects(f.command("swarm-resume", text), /Only a blocked run can resume/);
+  assert.equal(f.active().requirements, "Implement the task");
+  f.idle("builder");
+  await f.load();
+  const blocked = f.active();
+  assert.equal(blocked.phase, "BLOCKED");
+  const promptCount = f.prompts.length;
+  const files = [{ uri: "file:///fixture/example.md", name: "example.md" }];
+  const skills = [{ id: "example" }];
+  await f.commands.get("swarm-resume").execute({ sessionID: root, prompt: { text, files, skills } });
+
+  const resumed = f.active();
+  assert.equal(resumed.phase, "PLAN_REVIEW");
+  assert.equal(resumed.round, blocked.round);
+  assert.deepEqual(resumed.plan, blocked.plan);
+  assert.notEqual(resumed.planReview.requirements, blocked.planReview.approved);
+  assert.equal(resumed.history.filter(entry => entry.clarification === text).length, 1);
+  const [handoff] = f.prompts.slice(promptCount);
+  assert.equal(f.prompts.length, promptCount + 1);
+  assert.equal(handoff.sessionID, root);
+  assert.match(handoff.text, /Phase: PLAN_REVIEW/);
+  assert.deepEqual(handoff.files, files);
+  assert.deepEqual(handoff.skills, skills);
+  assert.deepEqual(JSON.parse(f.synthetics.at(-1).text), statusView(resumed));
+
+  await f.load();
+  const page = await f.tool("context", { run: resumed.id, section: "requirements", cursor: "" });
+  assert.equal(JSON.parse(page.text).requirements, `Implement the task\n\nUser clarification:\n${text}`);
+  assert.equal(f.prompts.length, promptCount + 1, "reload must not resend the handoff");
+});
+
 for (const configured of [false, true]) {
   test(`slash enrollment wires ${configured ? "configured" : "default"} limits and candidate exclusions`, async t => {
     const common = JSON.parse(await fs.readFile(

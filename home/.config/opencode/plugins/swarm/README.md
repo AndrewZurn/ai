@@ -181,7 +181,7 @@ suite skips this test unless explicitly enabled.
 
 ```text
 /swarm-status
-/swarm-resume
+/swarm-resume [requirement clarification]
 /swarm-cancel
 ```
 
@@ -195,7 +195,11 @@ suite skips this test unless explicitly enabled.
   A missing notice is retried during recovery when the root session can accept it.
 - Resume preserves requirements, findings, and history. Open findings or
   changes-requested feedback return to orchestrator triage before the builder
-  restarts. It does not bypass triage or the round limit.
+  restarts. To add a clarification to a blocked run, include it in the command,
+  for example `/swarm-resume Keep the existing output format.` The controller
+  saves the clarification and its file and skill attachments, then returns to
+  the orchestrator for plan review before work restarts. Resume does not bypass
+  triage or the round limit.
 - Cancel stops participants and leaves the task incomplete.
 - Start a message with `btw:` or `question:` for a side question, for example
   `btw: Why was this approach selected?`. Prefixes are case-insensitive and allow

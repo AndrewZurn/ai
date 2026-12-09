@@ -310,6 +310,8 @@ agents retrieve full requirements and evidence in bounded `swarm_context` pages.
 The complete audit ledger and integrity manifests stay out of chat.
 After implementation starts and before completion, new user input blocks
 the run until resumed so changed requirements cannot retain old approvals.
+On a blocked run, `/swarm-resume <clarification>` records the text as an updated
+requirement and returns to the orchestrator for plan review before work restarts.
 After `APPROVED`, ordinary messages leave the completed run unchanged; start a
 new `/swarm --plan <path>` for follow-up work. Candidate file changes can still
 invalidate approval.

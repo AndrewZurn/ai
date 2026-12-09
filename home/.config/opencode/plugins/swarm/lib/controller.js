@@ -971,8 +971,17 @@ export class SwarmController {
     }, signal);
   }
 
-  async control(sessionID, command, { runID, signal, operatorID } = {}) {
+  async control(sessionID, command, { runID, signal, operatorID, prompt } = {}) {
     signal?.throwIfAborted();
+    const hasClarification = command === "resume" &&
+      (prompt?.text?.trim() || prompt?.files?.length || prompt?.skills?.length);
+    if (hasClarification && !runID) {
+      // Bind user requirements before waiting for the lock; an enrollment
+      // already in progress can replace the run in the same root session.
+      const admitted = await this.ctx.storage.get(this.key);
+      requireThat(admitted, "No swarm run exists in this checkout.");
+      runID = admitted.id;
+    }
     let cancelling;
     if (["cancel", "interrupt"].includes(command)) {
       // Authorize before preemption, without waiting for the controller queue.
@@ -1009,7 +1018,7 @@ export class SwarmController {
         requireThat(this.run.phase === "BLOCKED", "Only a blocked run can resume.");
         requireThat(typeof this.run.plan?.content === "string" && this.run.plan.content.trim() &&
           this.run.plan.sha256, "This run has no saved plan snapshot. Start a new /swarm --plan <path> run.");
-        const reportResume = this.run.reportRequest && approvedReviews(this.run) &&
+        const reportResume = !hasClarification && this.run.reportRequest && approvedReviews(this.run) &&
           this.run.reportRequest.candidate === this.run.candidate.id &&
           this.run.reportRequest.requirements === this.requirementsDigest() &&
           (await this.fingerprint(this.directory)).digest === this.run.candidate.digest;
@@ -1021,6 +1030,8 @@ export class SwarmController {
         this.run.blockCause = null;
         this.run.planReadFailure = null;
         this.run.rootIdleID = (await this.idleMessage(sessionID))?.id ?? null;
+        // Save the clarification with the new plan-review turn, before dispatch.
+        if (hasClarification) this.recordClarification(prompt);
         if (this.run.plan && this.run.planReview?.approved !== this.requirementsDigest()) {
           await this.requestPlan();
         } else if (reportResume) {
@@ -1032,6 +1043,14 @@ export class SwarmController {
       await this.checkCandidate();
       return this.commit();
     }, signal);
+  }
+
+  recordClarification(prompt, messageID) {
+    const text = prompt.text ?? "";
+    this.run.requirements += `\n\nUser clarification:\n${text}`;
+    this.run.files = uniqueFiles([...this.run.files, ...files(prompt.files)]);
+    this.run.skills = uniqueSkills([...this.run.skills, ...skills(prompt.skills)]);
+    this.run.history.push({ at: this.now(), ...(messageID ? { messageID } : {}), clarification: text });
   }
 
   async externalPrompt(sessionID, messageID, prompt, metadata) {
@@ -1052,10 +1071,7 @@ export class SwarmController {
         return;
       }
       if (this.run.history.some(entry => entry.messageID === messageID)) return;
-      this.run.requirements += `\n\nUser clarification:\n${prompt.text}`;
-      this.run.files = uniqueFiles([...this.run.files, ...files(prompt.files)]);
-      this.run.skills = uniqueSkills([...this.run.skills, ...skills(prompt.skills)]);
-      this.run.history.push({ at: this.now(), messageID, clarification: prompt.text });
+      this.recordClarification(prompt, messageID);
       if (["PLAN_REVIEW", "CLARIFYING"].includes(this.run.phase)) {
         finishJob(this.job("orchestrator"));
         await this.requestPlan(false);

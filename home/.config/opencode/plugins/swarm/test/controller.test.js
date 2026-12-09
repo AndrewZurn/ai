@@ -2471,6 +2471,33 @@ test("successful resume clears the current block cause", async () => {
   assert.equal(f.state().phase, "BUILDING");
 });
 
+test("a queued resume clarification cannot be applied to a replacement blocked run", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  const original = f.state();
+
+  const reading = pauseOperation(f.gate.readPlan);
+  f.gate.readPlan = reading.wait;
+  const prompt = f.ctx.session.prompt;
+  f.ctx.session.prompt = async input => {
+    await prompt(input);
+    await f.ctx.session.interrupt({ sessionID: input.sessionID });
+  };
+  const starting = f.gate.start("ses_root", "Replacement task", {}, "PLAN.md");
+  await reading.entered;
+  const recovering = f.gate.reconcile();
+  const resuming = assert.rejects(f.gate.control("ses_root", "resume", {
+    prompt: { text: "Clarification for the original task" },
+  }), /The run changed/);
+  reading.release();
+  await Promise.all([starting, recovering, resuming]);
+
+  assert.notEqual(f.state().id, original.id);
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.equal(f.state().requirements, "Replacement task");
+});
+
 test("restart recovers handoff and never duplicates review dispatch", async () => {
   const f = fixture();
   await f.start();
@@ -3543,6 +3570,11 @@ test("missing report deadline can resume reporting without spending another code
   await f.gate.reconcile();
   assert.equal(f.state().phase, "BLOCKED");
   assert.match(f.state().reason, /reporting exceeded/);
+  const blocked = f.state();
+  await assert.rejects(f.gate.control("ses_root", "resume", {
+    prompt: { text: "Also validate empty inputs." },
+  }), /Round limit reached/);
+  assert.deepEqual(f.state(), blocked, "a rejected clarification must not alter the saved run");
   await f.gate.control("ses_root", "resume");
   assert.equal(f.state().phase, "REPORTING");
   assert.equal(f.state().round, 1);
