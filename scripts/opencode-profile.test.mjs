@@ -155,7 +155,7 @@ for (const profile of ["work", "personal"]) {
     const shared = JSON.parse(fs.readFileSync(path.join(f.repo, "config/opencode/common.json"), "utf8"));
     assert.deepEqual(f.config().plugins, shared.plugins);
     const options = f.config().plugins[0].options;
-    assert.equal(options.timeoutMinutes, 60);
+    assert.equal(options.timeoutMinutes, 180);
     assert.equal(options.operationTimeoutSeconds, 300);
     assert.equal(options.maxSubagentRetries, 3);
     assert(options.candidateIgnore.includes("**/test-results/**"));
@@ -816,6 +816,8 @@ test("test engineer preapproves local testing, not arbitrary shell commands or p
     "npm run check", "npm run check:types", "npm run lint", "npm run typecheck",
     "npm run build", "npm run dev", "npm run dev -- --host 127.0.0.1",
     "npm run start", "npm run preview -- --host 127.0.0.1", "npm start",
+    "docker compose -f compose.test.yml config",
+    "docker compose -f compose.test.yml up -d",
     "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 ./gradlew test",
     "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 ./gradlew check --offline",
   ]) assert.equal(effect("shell", command), "allow", command);
@@ -830,6 +832,7 @@ test("test engineer preapproves local testing, not arbitrary shell commands or p
     "bash -c 'touch source.js'", "bash scripts/link-home.sh", "sh script.sh",
     "git push", "git reset --hard", "git clean -fd", "git checkout -- source.js",
     "rm -rf build", "sudo true", "killall node", "docker compose up",
+    "docker compose --file compose.test.yml up", "docker ps",
     "TESTCONTAINERS_HOST_OVERRIDE=0.0.0.0 ./gradlew test",
     "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 unfamiliar-command",
   ]) assert.equal(effect("shell", command), "ask", command);

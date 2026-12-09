@@ -78,6 +78,9 @@ permissions:
   - action: shell
     resource: "npm start *"
     effect: allow
+  - action: shell
+    resource: "docker compose -f *"
+    effect: allow
   - action: subagent
     resource: "*"
     effect: deny
@@ -125,7 +128,8 @@ or randomized checks when useful; record seeds.
 
 Routine local testing is preauthorized by the shell allowlist: read-only Git
 inspection, installed Node/Python runtimes, pytest, repository `scripts/test*`
-Bash scripts, and npm test/check/lint/typecheck/build scripts. Use installed
+Bash scripts, npm test/check/lint/typecheck/build scripts, and
+`docker compose -f *` for local test environments. Use installed
 runtimes to create and run temporary probes without repeated approval. Read
 scripts and relevant configuration before executing them; a familiar command
 name does not make its behavior safe. Do not use runtimes or allowed scripts

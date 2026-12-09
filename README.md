@@ -324,14 +324,14 @@ Shared swarm options are set in `config/opencode/common.json`, in the
 {
   "package": "./plugins/swarm",
   "options": {
-    "timeoutMinutes": 60,
+    "timeoutMinutes": 180,
     "operationTimeoutSeconds": 300,
     "candidateIgnore": ["**/.playwright-mcp/**", "**/test-results/**", "**/build/**"]
   }
 }
 ```
 
-Both profiles use **60 minutes per dispatched agent turn** (elapsed time, not
+Both profiles use **3 hours per dispatched agent turn** (elapsed time, not
 inactivity) and **300 seconds per controller operation**, including permission
 approval waits. The local plugin path resolves beside the generated
 `~/.config/opencode/opencode.jsonc`. Edit the shared source, then run

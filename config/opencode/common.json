@@ -6,7 +6,7 @@
     {
       "package": "./plugins/swarm",
       "options": {
-        "timeoutMinutes": 60,
+        "timeoutMinutes": 180,
         "operationTimeoutSeconds": 300,
         "maxSubagentRetries": 3,
         "candidateIgnore": [

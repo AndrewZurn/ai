@@ -240,7 +240,7 @@ Set `candidateIgnore` in the swarm plugin's `options` (not `workflow.json`):
 {
   "package": "./plugins/swarm",
   "options": {
-    "timeoutMinutes": 60,
+    "timeoutMinutes": 180,
     "operationTimeoutSeconds": 300,
     "candidateIgnore": [
       "**/.playwright-mcp/**",
@@ -894,14 +894,14 @@ Without plugin options, defaults are **five candidate rounds**, **three shared
 subagent retries per run**,
 **30 minutes per dispatched turn**, and **60 seconds per controller operation**.
 This repository's `config/opencode/common.json` configures both machine profiles
-with **60 minutes per dispatched turn** and **300 seconds per controller
+with **3 hours per dispatched turn** and **300 seconds per controller
 operation**:
 
 ```json
 {
   "package": "./plugins/swarm",
   "options": {
-    "timeoutMinutes": 60,
+    "timeoutMinutes": 180,
     "operationTimeoutSeconds": 300,
     "maxSubagentRetries": 3
   }
