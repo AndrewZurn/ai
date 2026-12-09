@@ -116,6 +116,11 @@ export class SwarmController {
     return this.runtime.pending(sessionID).length === 0;
   }
 
+  unverifiedAdmission(job) {
+    return !job.inboxConfirmed && (job.admissionUncertain ||
+      (!job.consumed && job.admissionAttempted !== false));
+  }
+
   isActiveOrchestrator(session, run = this.run) {
     return session?.agent === "orchestrator" && session.location?.directory === run.location;
   }
@@ -180,8 +185,14 @@ export class SwarmController {
   }
 
   async messages(sessionID, type) {
-    return [...await this.ctx.session.context({ sessionID })].reverse()
-      .filter(message => !type || message.type === type);
+    const messages = [...await this.ctx.session.context({ sessionID })].reverse();
+    // Reuse host observations already needed for completion/enqueue recovery.
+    // Do not add an optional history dependency to an acknowledged submission.
+    const consumed = new Set(messages.filter(message => message.type === "user").map(message => message.id));
+    for (const job of this.run?.jobs ?? []) {
+      if (job.sessionID === sessionID && consumed.has(job.id)) job.consumed = true;
+    }
+    return messages.filter(message => !type || message.type === type);
   }
 
   async idleMessage(sessionID) {
@@ -295,7 +306,7 @@ export class SwarmController {
         : packet(this.run, role),
       ...(kind === "notification" && this.run.phase === "BLOCKED" && this.run.blockCause
         ? { blockCauseID: this.run.blockCause.id } : {}),
-      sent: false, done: false, priorIdleID,
+      sent: false, done: false, admissionAttempted: false, priorIdleID,
       ...(requiredReviewers(this.run).includes(role) ? {
         candidate: this.run.candidate?.id, requirements: this.requirementsDigest(),
       } : {}),
@@ -618,11 +629,17 @@ export class SwarmController {
     await this.save();
   }
 
-  async stopParticipants({ rootInboxConfirmed = false } = {}) {
+  async stopParticipants({ rootInboxConfirmed = false, participantInboxesConfirmed = false } = {}) {
+    const rootJobs = this.run.jobs.filter(job =>
+      job.sessionID === this.run.root && this.unverifiedAdmission(job));
     if (!this.settled(this.run.root)) this.run.rootStopRequired = true;
+    const rootAlreadyRequired = this.run.rootStopRequired;
+    // Fence before any root lookup can fail. Successful consumption observation
+    // may clear this provisional fence, but lookup failure must retain it.
+    if (rootJobs.length) this.run.rootStopRequired = true;
     const participants = [...new Set(this.run.jobs
       .filter(job => job.role !== "orchestrator").map(job => job.sessionID)
-      .concat(this.run.rootStopRequired ? [this.run.root] : []))];
+      .concat(this.run.rootStopRequired || rootJobs.length ? [this.run.root] : []))];
     const results = await Promise.allSettled(participants.map(async sessionID => {
       requireThat(this.settled(sessionID),
         `Session ${sessionID} has an unsettled admission; retry stopping it after the request settles.`);
@@ -630,16 +647,36 @@ export class SwarmController {
       try {
         session = await this.ctx.session.get({ sessionID });
       } catch (error) {
-        if (error?._tag === "SessionNotFoundError") return;
+        if (error?._tag === "SessionNotFoundError") {
+          for (const job of this.run.jobs.filter(job => job.sessionID === sessionID)) job.inboxConfirmed = true;
+          return;
+        }
         throw error;
       }
+      const uncertain = this.run.jobs.filter(job =>
+        job.sessionID === sessionID && this.unverifiedAdmission(job));
       if (sessionID === this.run.root) {
+        if (!rootAlreadyRequired && !rootInboxConfirmed) {
+          try {
+            const messages = await this.messages(sessionID, "user");
+            for (const job of uncertain) if (messages.some(message => message.id === job.id)) {
+              job.consumed = true;
+              job.admissionUncertain = false;
+            }
+          } catch { this.runtime.guard(); }
+          if (!uncertain.some(job => this.unverifiedAdmission(job))) {
+            this.run.rootStopRequired = false;
+            return;
+          }
+        }
+        this.run.rootStopRequired = true;
         // A root tool may be the caller. Do not deadlock by interrupting its own
         // turn: the operator must interrupt the root before retrying recovery.
         requireThat(!isBusy(session),
           "The orchestrator has an uncertain admission; interrupt its session before retrying.");
         requireThat(rootInboxConfirmed,
           "The orchestrator inbox is unconfirmed; use oc2-swarms interrupt/cancel to clear queued input.");
+        for (const job of uncertain) job.inboxConfirmed = true;
         this.run.rootStopRequired = false;
         return;
       }
@@ -648,6 +685,21 @@ export class SwarmController {
         `Session ${sessionID} has an unsettled admission; retry stopping it after the request settles.`);
       const stopped = await this.ctx.session.get({ sessionID });
       requireThat(!isBusy(stopped), `Session ${sessionID} is still running.`);
+      // Always attempt to stop execution first. Missing history must prevent
+      // reuse, not prevent an interrupt of a busy participant.
+      if (uncertain.length && !participantInboxesConfirmed) {
+        const messages = await this.messages(sessionID, "user");
+        for (const job of uncertain) {
+          if (messages.some(message => message.id === job.id)) {
+            job.sent = true;
+            job.consumed = true;
+            job.admissionUncertain = false;
+          }
+        }
+        requireThat(!uncertain.some(job => this.unverifiedAdmission(job)),
+          `Session ${sessionID} has an uncertain inbox; use oc2-swarms interrupt/cancel to confirm queued input is cleared.`);
+      }
+      if (participantInboxesConfirmed) for (const job of uncertain) job.inboxConfirmed = true;
     }));
     return results.flatMap((result, index) => result.status === "rejected"
       ? [{ sessionID: participants[index], reason: result.reason?.message ?? String(result.reason) }]
@@ -655,9 +707,14 @@ export class SwarmController {
   }
 
   async confirmParticipantStops(message, options) {
-    this.run.stopFailures = await this.stopParticipants(options);
-    await this.save();
+    await this.completeParticipantStops(options);
     requireThat(this.run.stopFailures.length === 0, message);
+  }
+
+  async completeParticipantStops(options) {
+    this.run.stopFailures = await this.stopParticipants(options);
+    this.run.stopsPending = false;
+    await this.save();
   }
 
   async block(reason, phase = "BLOCKED", notify = true) {
@@ -672,9 +729,9 @@ export class SwarmController {
     const notice = await this.ensureBlockNotification({ continuing, reason: firstReason, notify });
     // Persist the failure before cancellation: late reports can never approve.
     for (const job of this.run.jobs) if (job !== notice) cancelJob(job);
+    this.run.stopsPending = true;
     await this.save();
-    this.run.stopFailures = await this.stopParticipants();
-    await this.save();
+    await this.completeParticipantStops();
   }
 
   async ensureBlockNotification(block) {
@@ -688,15 +745,24 @@ export class SwarmController {
     if (block?.notify === false) this.run.blockCause.notify = false;
     // Only recovery adopts an untagged legacy notice. A new stop cancels it.
     const notice = this.run.jobs.find(job =>
-      job.role === "orchestrator" && job.kind === "notification" && !job.cancelled &&
+      job.role === "orchestrator" && job.kind === "notification" &&
+      (!job.cancelled || job.admissionAttempted === true ||
+        ["deadline", "uncertain", "unavailable"].includes(job.rejection?.code)) &&
       (job.blockCauseID === this.run.blockCause.id || (!block && !job.blockCauseID)));
     if (notice) {
       notice.blockCauseID = this.run.blockCause.id;
       return notice;
     }
     if (this.run.blockCause.notify === false || this.run.rootStopRequired || !this.settled(this.run.root)) return;
-    const root = await this.ctx.session.get({ sessionID: this.run.root }).catch(() => null);
-    if (this.isActiveOrchestrator(root)) return this.enqueue("orchestrator");
+    try {
+      const root = await this.ctx.session.get({ sessionID: this.run.root });
+      if (this.isActiveOrchestrator(root)) return await this.enqueue("orchestrator");
+    } catch {
+      this.runtime.guard();
+      // Notice preparation is best-effort. It must never prevent the block's
+      // cancellation/save/stop sequence or replay full block history on a sweep.
+      this.run.blockCause.noticeUnavailable ??= { at: this.now(), code: "unavailable" };
+    }
   }
 
   async checkCandidate() {
@@ -729,75 +795,189 @@ export class SwarmController {
     }
   }
 
-  async flush() {
-    await this.ensureBlockNotification();
-    // Retry and report-recovery reservations survive reload. Revalidate before
-    // admission; a saved reservation is not proof that permission is current.
-    for (const job of this.run.jobs.filter(job =>
-      (job.retryOf || job.reportRecoveryOf) && !job.sent && !job.finished && !job.cancelled)) {
-      try {
-        if (job.reportRecoveryOf) {
-          requireThat((this.run.phase === "REVIEWING" ||
-            (job.done && this.run.phase === "REVIEW_HANDOFF")) && !this.run.operatorStop &&
-            !this.run.rootStopRequired && job.candidate === this.run.candidate?.id &&
-            job.requirements === this.requirementsDigest() &&
-            (job.done ? this.run.reports[job.role]?.candidate === job.candidate : !this.run.reports[job.role]),
-          "Report-only recovery no longer matches the active review.");
-        }
-        requireThat(this.settled(job.sessionID),
-          `${job.role} has an unsettled admission; stop it before retry dispatch.`);
-        await this.authorize(job.sessionID, [job.role]);
-        if ((await this.messages(job.sessionID, "user")).some(message => message.id === job.id)) {
-          // Admission succeeded before the sent-flag write. Observe the existing
-          // execution instead of queuing its prompt again, even if it is busy.
-          job.sent = true;
-          continue;
-        }
-        requireThat(!job.done,
-          `${job.role} submitted without verifiable prompt admission; do not resend submitted work.`);
-        await this.authorizeDispatch([job.role]);
-        await this.checkCandidate();
-        if (terminal(this.run.phase)) return;
-        const session = await this.ctx.session.get({ sessionID: job.sessionID });
-        this.requireIdleAndSettled(session, job.sessionID, job.role, "retry dispatch");
-        requireThat(this.now() < job.deadline,
-          `${job.role} exceeded its deadline before retry dispatch.`);
-      } catch (error) {
-        this.runtime.guard();
-        await this.block(`Retry dispatch failed: ${error.message}`);
-        return;
-      }
+  dispatchRejection(job) {
+    const phases = {
+      plan_review: "PLAN_REVIEW", selection: "SELECTING",
+      triage: "TRIAGING", html_report: "REPORTING", notification: "BLOCKED",
+    };
+    const current = this.job(job.role) === job && job.round === this.run.round &&
+      !job.done && !job.cancelled && !job.finished;
+    const matches = job.role === "orchestrator"
+      ? this.run.phase === phases[job.kind] &&
+        (job.kind !== "notification" || (job.blockCauseID === this.run.blockCause?.id &&
+          this.run.blockCause?.notify !== false))
+      : !this.run.operatorStop && !this.run.rootStopRequired &&
+        (job.role === "builder" ? this.run.phase === "BUILDING"
+          : this.run.phase === "REVIEWING" && requiredReviewers(this.run).includes(job.role) &&
+            job.candidate === this.run.candidate?.id && job.requirements === this.requirementsDigest() &&
+            !this.run.reports[job.role]);
+    if (!current || !matches) return "obsolete";
+    if (!Number.isFinite(job.deadline) || this.now() >= job.deadline) return "deadline";
+  }
+
+  recordDispatchRejection(job, code) {
+    // Fixed fields only: no prompt, source, permission payload or SDK error.
+    if (!job.rejection) {
+      job.rejection = { at: this.now(), code, phase: this.run.phase };
+      this.run.history.push({
+        at: job.rejection.at, phase: "DISPATCH_REJECTED",
+        role: job.role, dispatch: job.id, reason: code,
+      });
     }
-    // Session IDs and prompt IDs are saved before dispatch. Both create and
-    // prompt are idempotent in V2, including after a crash between send/save.
-    const pending = this.run.jobs.filter(job => !job.sent && !job.done);
-    const results = await Promise.allSettled(pending.map(async job => {
-      if (job.role !== "orchestrator") {
+    cancelJob(job);
+  }
+
+  async rejectDispatch(job, code) {
+    this.recordDispatchRejection(job, code);
+    if (!terminal(this.run.phase) &&
+      (code === "deadline" || (job.role !== "orchestrator" && this.job(job.role) === job))) {
+      await this.block(code === "deadline"
+        ? `${job.role} exceeded its deadline before prompt admission.`
+        : `${job.role} dispatch no longer matches the active work.`);
+    } else await this.save();
+  }
+
+  async uncertainAdmission(job) {
+    job.admissionUncertain = true;
+    if (job.role === "orchestrator") this.run.rootStopRequired = true;
+    this.recordDispatchRejection(job, "uncertain");
+    if (!terminal(this.run.phase)) {
+      const unsettled = this.settled(job.sessionID) ? "" : "has an unsettled admission; ";
+      await this.block(`${job.role} ${unsettled}prompt admission is uncertain; confirm its native inbox before explicit recovery.`);
+    } else {
+      // A blocked notice is inactive until explicit inbox confirmation. Do not
+      // repeat full block snapshots and participant stops on every sweep.
+      await this.save();
+    }
+  }
+
+  async inspectDispatch(job) {
+    requireThat(this.settled(job.sessionID),
+      `${job.role} has an unsettled admission; stop it before dispatch.`);
+    if (job.role === "orchestrator" && this.run.rootStopRequired) return "paused";
+    if (job.role !== "orchestrator") {
+      if (!job.retryOf && !job.reportRecoveryOf && job.kind !== "report_only") {
         await this.ctx.session.create({
           id: job.sessionID, parentID: this.run.root, agent: job.role,
           title: `${job.role}: ${this.run.title ?? this.run.id}`,
-          // Preserve user session restrictions. The orchestrator's agent-only
-          // read-only rules are not copied; child rules and gate hooks apply.
           permissions: this.run.permissions,
           metadata: { reviewGate: this.run.id, role: job.role },
         });
-      } else {
-        const root = await this.ctx.session.get({ sessionID: job.sessionID }).catch(() => null);
-        if (!this.isActiveOrchestrator(root)) {
-          cancelJob(job);
-          return;
+      }
+      await this.authorize(job.sessionID, [job.role]);
+    } else if (!this.isActiveOrchestrator(await this.ctx.session.get({ sessionID: job.sessionID }))) {
+      return "inactive";
+    }
+    if (job.done && job.consumed && job.submittedDispatch === job.id) return "sent";
+    // Never-attempted work needs no history read. A context miss is meaningful
+    // only as uncertainty, never as proof that an attempted prompt was absent.
+    if (job.admissionAttempted !== false) {
+      if ((await this.messages(job.sessionID, "user")).some(message => message.id === job.id)) return "sent";
+      return "uncertain";
+    }
+    requireThat(!job.done, `${job.role} submitted without verifiable prompt admission.`);
+    return "new";
+  }
+
+  async flush() {
+    // Status/other tool commits can run before the recovery sweep. No prompt
+    // may pass a block whose durable participant-stop work is still pending.
+    if (this.run.stopsPending) return;
+    await this.ensureBlockNotification();
+    const ready = [];
+    // Reconcile every saved outbox entry before deadline/state checks. A prompt
+    // admitted before a lost sent-flag write is existing work, not a new dispatch.
+    for (const job of this.run.jobs.filter(job => !job.sent && !job.finished && !job.cancelled)) {
+      if (job.cancelled) continue;
+      // A notice from a previous blocked episode has no authority over resumed
+      // work. Retire it before any fallible session/history inspection.
+      if (job.role === "orchestrator" && job.kind === "notification") {
+        const rejection = this.dispatchRejection(job);
+        if (rejection === "obsolete" || (rejection === "deadline" && job.admissionAttempted === false)) {
+          await this.rejectDispatch(job, rejection);
+          continue;
         }
-        requireThat(!this.run.rootStopRequired && this.settled(job.sessionID),
-          "The orchestrator has an unsettled admission; stop it before another dispatch.");
+      }
+      let inspection;
+      try {
+        inspection = await this.inspectDispatch(job);
+      } catch (error) {
+        this.runtime.guard();
+        if (this.unverifiedAdmission(job)) await this.uncertainAdmission(job);
+        else if (terminal(this.run.phase) && job.kind === "notification") {
+          await this.rejectDispatch(job, "unavailable");
+        }
+        else await this.block(`Dispatch failed: ${error.message}`);
+        return;
+      }
+      // State transitions stay outside the inspection catch. A failed block
+      // write must not be caught and saved as a partially completed transition.
+      if (inspection === "paused") continue;
+      if (inspection === "inactive") {
+        if (job.kind === "notification") {
+          if (job.admissionAttempted === false && this.dispatchRejection(job) === "deadline") {
+            await this.rejectDispatch(job, "deadline");
+          }
+          continue;
+        }
+        this.recordDispatchRejection(job, "obsolete");
+        if (!terminal(this.run.phase)) await this.block("The orchestrator changed agent or location.");
+        else await this.save();
+        continue;
+      }
+      if (inspection === "sent") {
+        job.sent = true;
+        job.consumed = true;
+        continue;
+      }
+      if (inspection === "uncertain") {
+        await this.uncertainAdmission(job);
+        return;
+      }
+      let rejection = this.dispatchRejection(job);
+      if (rejection) {
+        await this.rejectDispatch(job, rejection);
+        if (terminal(this.run.phase) && job.kind !== "notification") return;
+        continue;
       }
       try {
-        if (job.retryOf || job.reportRecoveryOf) {
-          // Permissions and session creation can wait while identity changes.
-          // Revalidate agent, parent and location at the admission boundary.
-          const session = await this.authorize(job.sessionID, [job.role]);
-          this.requireIdleAndSettled(session, job.sessionID, job.role, "retry prompt admission");
-          requireThat(this.now() < job.deadline,
-            `${job.role} exceeded its deadline before retry prompt admission.`);
+        if (job.role !== "orchestrator") await this.authorizeDispatch([job.role]);
+      } catch (error) {
+        this.runtime.guard();
+        await this.block(`Dispatch failed: ${error.message}`);
+        return;
+      }
+      rejection = this.dispatchRejection(job);
+      if (rejection) {
+        await this.rejectDispatch(job, rejection);
+        if (terminal(this.run.phase) && job.kind !== "notification") return;
+      } else ready.push(job);
+    }
+    // Permissions are per role, but the checkout is shared. Verify it once for
+    // the batch, then recheck each identity and deadline at its prompt boundary.
+    if (ready.some(job =>
+      job.role !== "orchestrator" && !job.sent && !job.done && !job.cancelled)) {
+      await this.checkCandidate();
+      if (terminal(this.run.phase)) return;
+    }
+    const pending = ready.filter(job => !job.sent && !job.done && !job.cancelled);
+    if (pending.length) {
+      for (const job of pending) job.admissionAttempted = true;
+      // Persist IDs and uncertain-admission reservations before any prompt call,
+      // including notices created by recovery rather than by a normal commit.
+      await this.save();
+    }
+    const results = await Promise.allSettled(pending.map(async job => {
+      let admitting = false;
+      try {
+        // All prerequisite waits have finished. Recheck identity and allowance
+        // immediately before prompt submission, including ordinary work.
+        const session = await this.authorize(job.sessionID, [job.role]);
+        if (job.role !== "orchestrator") {
+          this.requireIdleAndSettled(session, job.sessionID, job.role, "prompt admission");
+        } else {
+          requireThat(!this.run.rootStopRequired && this.settled(job.sessionID),
+            "The orchestrator has an unsettled admission; stop it before another dispatch.");
         }
         await this.ctx.session.prompt({
           sessionID: job.sessionID, id: job.id, text: job.text,
@@ -806,19 +986,33 @@ export class SwarmController {
           }),
           metadata: { reviewGateInternal: true, run: this.run.id },
           delivery: "queue",
+        }, {
+          // The runtime defers SDK calls. Guard inside that callback so sibling
+          // microtasks cannot consume the remaining allowance before host entry.
+          before: () => {
+            const rejection = this.dispatchRejection(job);
+            if (rejection) {
+              job.admissionAttempted = false;
+              this.recordDispatchRejection(job, rejection);
+              throw new Error(`${job.role} rejected before prompt admission: ${rejection}.`);
+            }
+            admitting = true;
+          },
         });
       } catch (error) {
-        if (job.role === "orchestrator") this.run.rootStopRequired = true;
+        if (job.role === "orchestrator" && admitting) this.run.rootStopRequired = true;
+        if (!admitting) job.admissionAttempted = false;
         throw error;
       }
       job.sent = true;
     }));
-    await this.save();
     const failure = results.find(result => result.status === "rejected");
     if (failure && !terminal(this.run.phase)) {
+      // Never persist a cancelled required job while its run is still active.
+      // The rejection and BLOCKED transition must share the first durable write.
       await this.block(`Dispatch failed: ${failure.reason.message}`);
       // Leave the notification in the outbox for status/recovery to retry.
-    }
+    } else await this.save();
   }
 
   async start(sessionID, task, attachments = {}, plan, signal) {
@@ -914,12 +1108,26 @@ export class SwarmController {
         : ["orchestrator", "builder", ...requiredReviewers(this.run)];
       await this.authorize(sessionID, expectedRoles, ["status", "context"].includes(name));
       const role = participantRole(this.run, sessionID);
-      await this.checkCandidate();
-      if (name === "context") return this.commit(contextPage(this.run, input, role));
       if (["candidate", "report"].includes(name)) {
         requireThat(admitted && admitted === this.job(role)?.id && !this.job(role).cancelled,
           "Stale dispatch: this call belongs to a previous or undispatched turn.");
+        requireThat(this.job(role).sent || this.job(role).admissionAttempted !== false,
+          "Stale dispatch: this turn has not attempted prompt admission.");
+        if (!this.job(role).sent && !this.job(role).consumed &&
+          !(this.job(role).done && this.job(role).submittedDispatch === admitted)) {
+          const observed = (await this.messages(sessionID, "user")).some(message => message.id === admitted);
+          requireThat(observed,
+            "Unverifiable dispatch: prompt admission has not been observed in host context.");
+          if (observed) this.job(role).consumed = true;
+        }
       }
+      if (name === "candidate") {
+        const builder = this.job("builder");
+        requireThat(this.run.phase === "BUILDING" && !builder.done && !builder.finished,
+          "A candidate can only be submitted while BUILDING by an active builder.");
+      }
+      await this.checkCandidate();
+      if (name === "context") return this.commit(contextPage(this.run, input, role));
       if (turn) requireTurnPhase(turn, this.run.phase);
       const job = this.job(role);
       if (name === "report") {
@@ -940,19 +1148,32 @@ export class SwarmController {
         next.history.push({
           at: this.now(), candidate: next.candidate, reports: next.reports,
         });
-        candidate(next, input, await this.fingerprint(this.directory));
+        const fingerprint = await this.fingerprint(this.directory);
+        if (this.now() >= job.deadline) {
+          await this.block("builder submitted after its deadline during candidate fingerprinting.");
+          await this.flush();
+          return this.run;
+        }
+        candidate(next, input, fingerprint);
         if (!next.workflow && requiredReviewers(next).includes(uiReviewer) && !next.sessions[uiReviewer]) {
           await this.authorizeDispatch([uiReviewer]);
           next.sessions[uiReviewer] = id("ses");
         }
+        if (this.now() >= job.deadline) {
+          await this.block("builder submitted after its deadline during candidate authorization.");
+          await this.flush();
+          return this.run;
+        }
         this.run = next;
         this.job("builder").done = true;
+        this.job("builder").submittedDispatch = admitted;
         this.run.history.push({ at: this.now(), phase: "HANDOFF", candidate: next.candidate.id });
       } else if (name === "report") {
         const next = structuredClone(this.run);
         report(next, role, input);
         this.run = next;
         this.job(role).done = true;
+        this.job(role).submittedDispatch = admitted;
         if (this.job(role).kind === "report_only") {
           this.run.history.push({
             at: this.now(), phase: "REPORT_RECOVERY_REPORT", role,
@@ -1003,7 +1224,13 @@ export class SwarmController {
       if (operatorID) {
         requireThat(!this.run.operatorStop || this.run.operatorStop.id === operatorID,
           "Another operator stop is in progress; inspect and retry.");
-        this.run.operatorStop = { id: operatorID, action: command, created: this.now() };
+        const active = this.run.operatorStop?.nativeStops ?? [];
+        requireThat(active.length < 32, "Outstanding native stop attempts need explicit completion before more retries.");
+        const token = id("stop");
+        this.run.operatorStop = {
+          id: token, action: command, created: this.now(), inspectionReady: false,
+          nativeStops: [...active, token],
+        };
       }
       if (command === "cancel") {
         await this.block("Cancelled by the user. No approval was issued.", "CANCELLED", false);
@@ -1039,6 +1266,10 @@ export class SwarmController {
         } else {
           await this.buildOrTriage();
         }
+      }
+      if (operatorID && ["cancel", "interrupt"].includes(command)) {
+        this.run.operatorStop.inspectionReady = [this.run.root, ...this.run.jobs.map(job => job.sessionID)]
+          .every(session => this.settled(session));
       }
       await this.checkCandidate();
       return this.commit();
@@ -1086,6 +1317,9 @@ export class SwarmController {
   async reconcile() {
     return this.locked(async () => {
       if (!this.run) return;
+      if (terminal(this.run.phase) && this.run.stopsPending) {
+        await this.completeParticipantStops();
+      }
       const root = await this.ctx.session.get({ sessionID: this.run.root });
       if (!terminal(this.run.phase) && root.outcome === "interrupted" && !isBusy(root)) {
         const idle = await this.idleMessage(this.run.root);

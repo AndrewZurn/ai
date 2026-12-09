@@ -148,7 +148,11 @@ export function transport(timeout) {
         const body = JSON.parse(error.stdout);
         detail = `${body.type ?? body._tag ?? "API error"}: ${body.message ?? "Request failed"}`;
       } catch {}
-      throw new Error(clean(detail || error.stderr?.trim() || error.message).slice(0, 2000));
+      throw Object.assign(new Error(clean(detail || error.stderr?.trim() || error.message).slice(0, 2000)), {
+        // Without a server response, a terminated/failed client cannot certify
+        // that the native request has stopped producing effects.
+        uncertainNativeRequest: !detail && error.code !== "ENOENT",
+      });
     }
   };
 }
@@ -292,7 +296,7 @@ async function descendants(api, root) {
   return sessions;
 }
 
-async function stopSessions(api, root) {
+async function stopSessions(api, root, inspectInboxes = true) {
   const sessions = await descendants(api, root);
   return parallel(sessions, async sessionID => {
     const base = `/api/session/${encodeURIComponent(sessionID)}`;
@@ -304,7 +308,7 @@ async function stopSessions(api, root) {
     }
     const errors = [];
     let cancelledInputs = 0;
-    try {
+    if (inspectInboxes) try {
       const inbox = await api("get", `${base}/inbox`);
       for (const item of inbox.data) {
         await api("delete", `${base}/inbox/${encodeURIComponent(item.id)}`);
@@ -314,10 +318,9 @@ async function stopSessions(api, root) {
     try { await api("post", `${base}/interrupt?resume=false`); }
     catch (error) { errors.push(`Interruption: ${error.message}`); }
     try {
-      const [session, remaining] = await Promise.all([
-        api("get", base), api("get", `${base}/inbox`),
-      ]);
-      if (session.data.time.busy > (session.data.time.idle ?? 0) || remaining.data.length)
+      const session = await api("get", base);
+      const remaining = inspectInboxes ? await api("get", `${base}/inbox`) : null;
+      if (session.data.time.busy > (session.data.time.idle ?? 0) || remaining?.data.length)
         errors.push("Execution or queued input is still present; retry interrupt.");
     } catch (error) { errors.push(`Stop verification: ${error.message}`); }
     return { sessionID, stopped: errors.length === 0, cancelledInputs,
@@ -360,14 +363,50 @@ export async function run(argv, {
   }
   const input = { runID: snapshot.runID, action: options.action };
   if (snapshot.runID) snapshot = await rpc(api, snapshot.directory, "control", input);
-  const stopped = options.action === "resume" ? [] : await stopSessions(api, snapshot.root);
+  const operationID = snapshot.operatorStop?.id;
+  // An outstanding admission can enqueue after an empty-inbox inspection.
+  // Keep the operator fence and require a new control/inspection sequence.
+  const pendingAdmissions = snapshot.operatorStop?.inspectionReady === false ||
+    snapshot.sessions?.some(session => session.pendingAdmissions?.length > 0);
+  let uncertainNativeRequest = false;
+  let nativeMutationStarted = false;
+  const nativeAPI = async (...args) => {
+    if (args[0] !== "get") nativeMutationStarted = true;
+    try { return await api(...args); }
+    catch (error) {
+      if (error.uncertainNativeRequest) uncertainNativeRequest = true;
+      throw error;
+    }
+  };
+  let stopped;
+  try {
+    stopped = options.action === "resume" ? [] : await stopSessions(nativeAPI, snapshot.root, !pendingAdmissions);
+  } catch (error) {
+    // Failed discovery issued no stop/delete requests. It cannot retain a
+    // native-effects lease, but still supplies no inbox-clearance evidence.
+    if (snapshot.runID && options.action !== "resume" && !nativeMutationStarted) {
+      await rpc(api, snapshot.directory, "finishStop", {
+        runID: snapshot.runID, operationID, requestsSettled: true,
+      });
+    }
+    throw error;
+  }
   // Recheck the ledger after native interruptions have settled root/child turns.
   // This is a second bounded confirmation, not a polling loop.
   let confirmationError;
-  if (snapshot.runID && options.action !== "resume" && !stopped.some(session => !session.stopped)) {
+  if (snapshot.runID && options.action !== "resume" && !uncertainNativeRequest) {
+    try {
+      snapshot = await rpc(api, snapshot.directory, "finishStop", {
+        runID: snapshot.runID, operationID, requestsSettled: true,
+      });
+    } catch (error) { confirmationError = error.message; }
+  }
+  if (snapshot.runID && options.action !== "resume" && !pendingAdmissions &&
+    !uncertainNativeRequest && !confirmationError && !stopped.some(session => !session.stopped)) {
     try {
       snapshot = await rpc(api, snapshot.directory, "confirm", {
-        runID: snapshot.runID, operationID: snapshot.operatorStop.id, rootInboxEmpty: true,
+        runID: snapshot.runID, operationID,
+        rootInboxEmpty: true, participantInboxesEmpty: true,
       });
     }
     catch (error) { confirmationError = error.message; }
@@ -375,9 +414,15 @@ export async function run(argv, {
   const failures = stopped.filter(session => !session.stopped);
   const resumed = options.action !== "resume" || resumedPhases.has(snapshot.phase);
   const confirmed = resumed && Boolean(snapshot.runID) && !snapshot.operatorStop && !confirmationError &&
-    !failures.length && !(snapshot.stopFailures?.length);
+    !pendingAdmissions && !failures.length && !(snapshot.stopFailures?.length);
   const result = {
     ...snapshot, stopped, ledgerConfirmed: confirmed,
+    ...(pendingAdmissions ? {
+      confirmationError: "Admissions were pending at the operator fence; retry after they settle, before native inbox inspection.",
+    } : {}),
+    ...(uncertainNativeRequest ? {
+      confirmationError: "A native request has uncertain completion; its stop attempt remains fenced until explicitly confirmed settled.",
+    } : {}),
     ...(confirmationError ? { confirmationError } : {}),
   };
   if (options.json) output(JSON.stringify(result, null, 2));

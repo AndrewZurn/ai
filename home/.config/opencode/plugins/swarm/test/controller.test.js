@@ -214,6 +214,770 @@ function pauseOperation(operation) {
   };
 }
 
+async function reserveDispatch(f, action, matches) {
+  const flush = f.gate.flush.bind(f.gate);
+  f.gate.flush = async () => {
+    if (f.gate.run.jobs.some(job => !job.sent && !job.done && matches(job))) {
+      throw new Error("crash before dispatch");
+    }
+    return flush();
+  };
+  try {
+    await assert.rejects(action(), /crash before dispatch/);
+  } finally {
+    f.gate.flush = flush;
+  }
+  return f.state().jobs.findLast(job => !job.sent && !job.done && matches(job));
+}
+
+for (const kind of ["plan_review", "work", "selection", "triage", "html_report", "notification"]) {
+  test(`an expired ordinary ${kind} outbox entry is never admitted after reload`, async () => {
+    let clock = 1000;
+    const f = fixture({ now: () => clock, autoPlan: false, autoSelect: false, autoReport: false });
+    let action = () => f.start();
+    if (kind !== "plan_review") {
+      await f.start();
+      action = () => f.tool("plan", planInput(f));
+    }
+    if (["selection", "triage", "html_report"].includes(kind)) {
+      await action();
+      await f.tool("candidate", candidateInput(), "builder");
+      action = () => f.finish("builder");
+      if (kind !== "selection") {
+        await action();
+        await f.tool("select", selectionInput(f));
+        for (const role of reviewers.slice(0, -1)) {
+          await f.tool("report", reportInput(f), role);
+        }
+        action = () => f.tool("report", reportInput(f, {
+          verdict: kind === "triage" ? "changes_requested" : "approve",
+        }), reviewers.at(-1));
+      }
+    }
+    if (kind === "notification") {
+      action = () => f.gate.locked(async () => {
+        await f.gate.block("Test block");
+        await f.gate.flush();
+      });
+    }
+    const job = await reserveDispatch(f, action, job => job.kind === kind);
+    clock = job.deadline; // Equality is expired, not one final admission opportunity.
+    await f.restart().reconcile();
+    const rejected = f.state().jobs.find(entry => entry.id === job.id);
+    assert(!f.deliveries.has(job.id));
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.deepEqual(rejected.rejection, { at: clock, code: "deadline",
+      phase: kind === "notification" ? "BLOCKED" : {
+        plan_review: "PLAN_REVIEW", work: "BUILDING", selection: "SELECTING",
+        triage: "TRIAGING", html_report: "REPORTING",
+      }[kind] });
+    const evidence = contextDocument(f.state(), "history", "orchestrator").events
+      .filter(entry => entry.phase === "DISPATCH_REJECTED" && entry.dispatch === job.id);
+    assert.deepEqual(evidence, [{
+      at: clock, phase: "DISPATCH_REJECTED", role: job.role, dispatch: job.id, reason: "deadline",
+    }]);
+    const count = f.state().jobs.length;
+    await f.gate.reconcile();
+    await f.gate.reconcile();
+    assert.equal(f.state().jobs.length, count, "rejected notices must not renew themselves");
+    assert.deepEqual(contextDocument(f.state(), "history", "orchestrator").events
+      .filter(entry => entry.phase === "DISPATCH_REJECTED" && entry.dispatch === job.id), evidence);
+    assert(!f.deliveries.has(job.id));
+  });
+}
+
+for (const stage of ["session-create", "permission", "fingerprint", "final-identity"]) {
+  test(`ordinary reviewer admission rechecks its deadline after ${stage} waits`, async () => {
+    let clock = 1000;
+    const f = fixture({ now: () => clock, autoSelect: false });
+    await f.start();
+    await f.tool("candidate", candidateInput(), "builder");
+    await f.finish("builder");
+    const job = await reserveDispatch(f, () => f.tool("select", selectionInput(f)),
+      job => job.role === reviewers[0]);
+    const gate = f.restart();
+    let operation;
+    if (stage === "session-create") {
+      operation = pauseOperation(f.ctx.session.create);
+      f.ctx.session.create = operation.wait;
+    } else if (stage === "permission") {
+      operation = pauseOperation();
+      f.ctx.permission.assert = operation.wait;
+    } else if (stage === "fingerprint") {
+      operation = pauseOperation(gate.snapshot);
+      gate.snapshot = operation.wait;
+    } else {
+      const authorize = gate.authorize.bind(gate);
+      operation = pauseOperation((...args) => authorize(...args));
+      let calls = 0;
+      gate.authorize = (...args) => {
+        if (++calls === reviewers.length + 1) return operation.wait(...args);
+        return authorize(...args);
+      };
+    }
+    // Flush directly so only admission prerequisites, not sweep work, are paused.
+    const flushing = gate.locked(() => gate.flush());
+    await operation.entered;
+    clock = job.deadline;
+    operation.release();
+    await flushing;
+    assert.equal(f.state().phase, "BLOCKED");
+    assert(!f.deliveries.has(job.id));
+    assert.equal(f.state().jobs.find(entry => entry.id === job.id).rejection.code, "deadline");
+  });
+}
+
+for (const change of ["round", "candidate", "requirements", "phase", "replacement"]) {
+  test(`ordinary reviewer outbox rejects obsolete ${change} without new admission`, async () => {
+    const f = fixture({ autoSelect: false });
+    await f.start();
+    await f.tool("candidate", candidateInput(), "builder");
+    await f.finish("builder");
+    const job = await reserveDispatch(f, () => f.tool("select", selectionInput(f)),
+      job => job.role === reviewers[0]);
+    const run = f.state();
+    if (change === "round") run.round++;
+    if (change === "candidate") run.candidate.id = "new-candidate";
+    if (change === "requirements") run.requirements += "\nNew requirement";
+    if (change === "phase") run.phase = "TRIAGING";
+    if (change === "replacement") run.jobs.push({
+      ...structuredClone(job), id: "msg_replacement", text: "Current work",
+    });
+    f.data.set(f.gate.key, run);
+    await f.restart().locked(() => f.gate.flush());
+    assert(!f.deliveries.has(job.id));
+    assert.equal(f.state().jobs.find(entry => entry.id === job.id).rejection.code, "obsolete");
+    if (change === "replacement") {
+      assert(f.deliveries.has("msg_replacement"), "discard old work without blocking its valid replacement");
+    } else assert.equal(f.state().phase, "BLOCKED");
+  });
+}
+
+const lostSentCases = ["work", "retry", "report_only"]
+  .flatMap(kind => [false, true].map(compacted => ({ kind, compacted })));
+for (const { kind, compacted } of lostSentCases) {
+  test(`lost ${kind} sent flag is reconciled before expiry (${compacted ? "compacted" : "retained"} prompt)`, async () => {
+    const f = fixture({ autoFinish: false });
+    if (kind === "work") {
+      await f.gate.start("ses_root", "Task", {}, "PLAN.md");
+    } else await f.start();
+    let action = () => f.tool("plan", planInput(f));
+    if (kind === "retry") {
+      await failParticipant(f, "builder");
+      action = () => f.gate.reconcile();
+    }
+    if (kind === "report_only") {
+      await f.tool("candidate", candidateInput(), "builder");
+      await f.finish("builder");
+      action = () => f.finish("test-engineer");
+    }
+    const role = kind === "report_only" ? "test-engineer" : "builder";
+    failNextWrite(f, run => run.jobs.some(job => job.role === role && job.sent &&
+      (kind === "retry" ? job.retryOf : kind === "report_only" ? job.kind === kind : true)),
+    "lost sent flag");
+    await assert.rejects(action(), /lost sent flag/);
+    const job = f.state().jobs.findLast(job => job.role === role);
+    assert.equal(job.sent, false);
+    assert(f.deliveries.has(job.id));
+    rejectDuplicatePrompt(f, job.id);
+    f.gate.flush = async () => { throw new Error("crash after submission"); };
+    await assert.rejects(f.tool(kind === "report_only" ? "report" : "candidate",
+      kind === "report_only" ? reportInput(f) : candidateInput(), role), /crash after submission/);
+    const session = f.sessions.get(job.sessionID);
+    session.time.idle = session.time.busy + 1;
+    f.messages.get(session.id).push({
+      type: "idle", id: "msg_ontime_lost_sent", outcome: "succeeded",
+      time: { created: job.deadline - 1 },
+    });
+    if (kind === "report_only") {
+      // Peers also finished on time; recovery must not time them out instead.
+      for (const peer of reviewers.filter(peer => peer !== role)) {
+        f.gate.flush = async () => {};
+        await f.tool("report", reportInput(f), peer);
+        const other = f.sessions.get(f.state().sessions[peer]);
+        const peerJob = f.state().jobs.findLast(entry => entry.role === peer);
+        other.time.idle = other.time.busy + 1;
+        f.messages.get(other.id).push({
+          type: "idle", id: `msg_ontime_${peer}`, outcome: "succeeded",
+          time: { created: peerJob.deadline - 1 },
+        });
+      }
+    }
+    if (compacted) {
+      f.messages.set(job.sessionID, f.messages.get(job.sessionID).filter(message => message.id !== job.id));
+    }
+    f.advance(31 * 60 * 1000);
+    await f.restart().reconcile();
+    const recovered = f.state().jobs.find(entry => entry.id === job.id);
+    assert(recovered.sent && recovered.finished);
+    assert.equal(recovered.rejection, undefined);
+    assert.equal(recovered.completionID, "msg_ontime_lost_sent");
+    assert.equal(f.state().phase, kind === "report_only" ? "REPORTING" : "REVIEWING");
+  });
+}
+
+test("final-boundary rejection and BLOCKED are persisted atomically across a crash", async () => {
+  let clock = 1000;
+  const f = fixture({ now: () => clock, autoPlan: false });
+  await f.start();
+  const job = await reserveDispatch(f, () => f.tool("plan", planInput(f)), job => job.role === "builder");
+  const gate = f.restart();
+  const authorize = gate.authorize.bind(gate);
+  const identity = pauseOperation((...args) => authorize(...args));
+  let calls = 0;
+  gate.authorize = (...args) => ++calls === 2 ? identity.wait(...args) : authorize(...args);
+  failNextWrite(f, run => run.jobs.some(entry => entry.id === job.id && entry.rejection),
+    "crash after rejection persistence", { afterSave: true });
+  const flushing = gate.locked(() => gate.flush());
+  const rejected = assert.rejects(flushing, /crash after rejection persistence/);
+  await identity.entered;
+  clock = job.deadline;
+  identity.release();
+  await rejected;
+  assert.equal(f.state().phase, "BLOCKED");
+  assert(!f.deliveries.has(job.id));
+  await f.restart().reconcile();
+  assert.equal(f.state().phase, "BLOCKED");
+  await f.gate.control("ses_root", "resume");
+  assert.equal(f.state().phase, "BUILDING");
+});
+
+test("a recovery-created notice persists its identity before an uncertain sent-flag write", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.locked(async () => {
+    f.gate.run.rootStopRequired = true;
+    await f.gate.block("Test block");
+  });
+  const run = f.state();
+  run.rootStopRequired = false;
+  f.data.set(f.gate.key, run);
+  failNextWrite(f, run => run.jobs.some(job => job.kind === "notification" && job.sent),
+    "notice sent flag lost");
+  await assert.rejects(f.restart().reconcile(), /notice sent flag lost/);
+  const notice = f.state().jobs.at(-1);
+  assert.equal(notice.kind, "notification");
+  assert.equal(notice.admissionAttempted, true);
+  assert(!notice.sent && f.deliveries.has(notice.id));
+  rejectDuplicatePrompt(f, notice.id);
+  const count = f.deliveries.size;
+  f.sessions.get("ses_root").agent = "build";
+  await f.restart().reconcile();
+  assert(!f.state().jobs.find(job => job.id === notice.id).cancelled,
+    "an agent switch must retain the attempted notice as the episode deduplication record");
+  f.sessions.get("ses_root").agent = "orchestrator";
+  await f.restart().reconcile();
+  assert.equal(f.deliveries.size, count);
+  assert.equal(f.state().jobs.filter(job => job.kind === "notification").length, 1);
+  assert(f.state().jobs.find(job => job.id === notice.id).sent);
+});
+
+test("a late duplicate candidate cannot revoke a completed approval", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  await approveReviewers(f);
+  const approved = f.state();
+  assert.equal(approved.phase, "APPROVED");
+  f.advance(31 * 60 * 1000);
+  f.gate.snapshot = () => assert.fail("reject a finished builder before fingerprinting");
+  await assert.rejects(f.tool("candidate", candidateInput(), "builder"), /only be submitted while BUILDING/);
+  assert.deepEqual(f.state(), approved);
+});
+
+const inboxCases = ["orchestrator", "builder"]
+  .flatMap(role => [false, true].map(historyFails => ({ role, historyFails })));
+for (const { role, historyFails } of inboxCases) {
+  test(`${role} native inbox remains fenced after ${historyFails ? "failed" : "empty"} history lookup`, async () => {
+    const f = fixture({ autoPlan: false });
+    if (role === "builder") await f.start();
+    const prompt = f.ctx.session.prompt;
+    let queued;
+    f.ctx.session.prompt = async input => {
+      if (input.sessionID === "ses_root" && role === "builder") return prompt(input);
+      queued = input;
+      // Admission succeeded, but the host has not moved the inbox entry to context.
+      return input;
+    };
+    failNextWrite(f, run => run.jobs.some(job => job.role === role && job.sent), "lost inbox sent flag");
+    await assert.rejects(role === "orchestrator" ? f.start() : f.tool("plan", planInput(f)),
+      /lost inbox sent flag/);
+    const job = f.state().jobs.findLast(job => job.role === role);
+    assert.equal(queued.id, job.id);
+    assert.equal(job.admissionAttempted, true);
+    f.ctx.session.prompt = async input => {
+      assert.notEqual(input.id, job.id, "a context miss must not repeat native inbox admission");
+      return prompt(input);
+    };
+    if (historyFails) {
+      const context = f.ctx.session.context;
+      f.ctx.session.context = async input => {
+        if (input.sessionID === job.sessionID) {
+          f.ctx.session.context = context;
+          throw new Error("history unavailable");
+        }
+        return context(input);
+      };
+    }
+    await f.restart().reconcile();
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.match(f.state().reason, /admission is uncertain/);
+    if (role === "orchestrator") assert.equal(f.state().rootStopRequired, true);
+    const count = f.deliveries.size;
+    await assert.rejects(f.gate.control("ses_root", "resume"), /could not be confirmed stopped/);
+    assert.equal(f.deliveries.size, count, "idle execution alone must not permit inbox reuse");
+    const operator = testOperator(f);
+    const stopped = await operator.control("interrupt");
+    await assert.rejects(operator.confirm(stopped.operatorStop.id, true, false), /descendant inbox/);
+    // Emulate the CLI clearing queued inputs and stopping root and descendants.
+    queued = null;
+    await f.ctx.session.interrupt({ sessionID: "ses_root" });
+    await operator.confirm(stopped.operatorStop.id);
+    await f.gate.control("ses_root", "resume");
+    assert.equal(f.state().phase, role === "builder" ? "BUILDING" : "PLAN_REVIEW");
+    assert(f.state().jobs.at(-1).sent);
+  });
+}
+
+for (const role of ["builder", reviewers[0]]) {
+  test(`${role} cannot certify a never-sent attempt reservation as prompt admission`, async () => {
+    const f = fixture({ autoPlan: false, autoSelect: false });
+    await f.start();
+    let action = () => f.tool("plan", planInput(f));
+    if (role !== "builder") {
+      await action();
+      await f.tool("candidate", candidateInput(), "builder");
+      await f.finish("builder");
+      action = () => f.tool("select", selectionInput(f));
+    }
+    const reserved = await reserveDispatch(f, action, job => job.role === role);
+    failNextWrite(f, run => run.jobs.some(job => job.id === reserved.id && job.admissionAttempted),
+      "crash after attempt reservation", { afterSave: true });
+    await assert.rejects(f.restart().locked(() => f.gate.flush()), /crash after attempt reservation/);
+    const before = f.state();
+    assert(!f.deliveries.has(reserved.id));
+    assert(before.jobs.find(job => job.id === reserved.id).admissionAttempted);
+    await assert.rejects(f.tool(role === "builder" ? "candidate" : "report",
+      role === "builder" ? candidateInput() : reportInput(f), role), /Unverifiable dispatch/);
+    assert.deepEqual(f.state(), before);
+  });
+}
+
+test("an uncertain block notice becomes inactive without repeating block history or stops", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.locked(async () => {
+    f.gate.run.rootStopRequired = true;
+    await f.gate.block("Original blocker");
+  });
+  const run = f.state();
+  run.rootStopRequired = false;
+  f.data.set(f.gate.key, run);
+  const prompt = f.ctx.session.prompt;
+  f.ctx.session.prompt = async input => input.sessionID === "ses_root" ? input : prompt(input);
+  failNextWrite(f, run => run.jobs.some(job => job.kind === "notification" && job.sent),
+    "lost notice flag");
+  await assert.rejects(f.restart().reconcile(), /lost notice flag/);
+  let stops = 0;
+  const interrupt = f.ctx.session.interrupt;
+  f.ctx.session.interrupt = input => { stops++; return interrupt(input); };
+  await f.restart().reconcile();
+  const blocked = f.state();
+  assert(blocked.rootStopRequired);
+  assert.equal(blocked.jobs.at(-1).rejection.code, "uncertain");
+  assert.equal(stops, 0, "the existing blocked episode must not repeat participant stops");
+  f.advance(31 * 60 * 1000);
+  await f.gate.reconcile();
+  await f.gate.reconcile();
+  assert.deepEqual(f.state(), blocked, "expiry must not renew or repeat an uncertain notice");
+  assert.equal(stops, 0);
+});
+
+test("an obsolete notice cannot inspect failing history or block resumed work", async () => {
+  const f = fixture();
+  await f.start();
+  const notice = await reserveDispatch(f, () => f.gate.locked(async () => {
+    await f.gate.block("Test block");
+    await f.gate.flush();
+  }), job => job.kind === "notification");
+  const context = f.ctx.session.context;
+  // Resume itself reads root idle history; fail history only in its flush.
+  const flush = f.gate.flush.bind(f.gate);
+  f.gate.flush = async () => {
+    f.ctx.session.context = async input => {
+      if (input.sessionID === "ses_root") throw new Error("old notice history unavailable");
+      return context(input);
+    };
+    return flush();
+  };
+  await f.gate.control("ses_root", "resume");
+  assert.equal(f.state().phase, "BUILDING");
+  assert.equal(f.state().jobs.find(job => job.id === notice.id).rejection.code, "obsolete");
+  assert(f.deliveries.has(f.state().jobs.at(-1).id));
+});
+
+test("a transient root lookup failure blocks a required turn instead of silently cancelling it", async () => {
+  const f = fixture({ autoPlan: false });
+  const job = await reserveDispatch(f, () => f.start(), job => job.kind === "plan_review");
+  const get = f.ctx.session.get;
+  f.ctx.session.get = async input => {
+    f.ctx.session.get = get;
+    throw new Error("temporary lookup failure");
+  };
+  await f.restart().locked(() => f.gate.flush());
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.match(f.state().reason, /temporary lookup failure/);
+  assert(!f.deliveries.has(job.id));
+  await f.gate.control("ses_root", "resume");
+  assert.equal(f.state().phase, "PLAN_REVIEW");
+  assert(f.state().jobs.at(-1).sent);
+});
+
+test("parallel reviewer admission verifies its shared candidate only once per batch", async () => {
+  const f = fixture({ autoSelect: false });
+  await f.start();
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  await reserveDispatch(f, () => f.tool("select", selectionInput(f)), job => job.role === reviewers[0]);
+  let snapshots = 0;
+  const snapshot = f.gate.snapshot;
+  f.gate.snapshot = (...args) => { snapshots++; return snapshot(...args); };
+  await f.gate.locked(() => f.gate.flush());
+  assert.equal(snapshots, 1);
+  for (const role of reviewers) {
+    assert(f.state().jobs.findLast(job => job.role === role).sent);
+  }
+});
+
+test("deadline expiry in the runtime microtask gap prevents actual host prompt entry", async () => {
+  let clock = 1000;
+  const f = fixture({ now: () => clock, autoSelect: false });
+  await f.start();
+  await f.tool("candidate", candidateInput(), "builder");
+  await f.finish("builder");
+  const job = await reserveDispatch(f, () => f.tool("select", selectionInput(f)),
+    job => job.role === reviewers[0]);
+  clock = job.deadline - 1;
+  const wait = f.gate.runtime.wait.bind(f.gate.runtime);
+  f.gate.runtime.wait = (label, ...args) => {
+    if (label === "session.prompt") queueMicrotask(() => { clock = job.deadline; });
+    return wait(label, ...args);
+  };
+  let hostCalls = 0;
+  f.ctx.session.prompt = async () => { hostCalls++; };
+  await f.gate.locked(() => f.gate.flush());
+  assert.equal(hostCalls, 0);
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.equal(f.state().jobs.find(entry => entry.id === job.id).rejection.code, "deadline");
+});
+
+for (const historyFails of [false, true]) {
+  test(`stop attempts interrupt a busy child even with ${historyFails ? "unreadable" : "missing"} admission history`, async () => {
+    const f = fixture();
+    await f.start();
+    const run = f.state();
+    const job = run.jobs.at(-1);
+    job.sent = false;
+    f.data.set(f.gate.key, run);
+    f.messages.set(job.sessionID, []);
+    if (historyFails) {
+      const context = f.ctx.session.context;
+      f.ctx.session.context = input => {
+        if (input.sessionID === job.sessionID) throw new Error("history unavailable");
+        return context(input);
+      };
+    }
+    const interrupt = f.ctx.session.interrupt;
+    let stops = 0;
+    f.ctx.session.interrupt = input => { stops++; return interrupt(input); };
+    const failures = await f.gate.locked(() => f.gate.stopParticipants());
+    assert.equal(stops, 1);
+    assert.equal(failures.length, 1, "stopping execution must not certify an unverified inbox");
+    const session = f.sessions.get(job.sessionID);
+    assert(session.time.idle > session.time.busy);
+  });
+}
+
+test("notice preparation failure cannot suppress peer cancellation and stop attempts", async () => {
+  const f = fixture({ autoFinish: false });
+  await reviewReady(f);
+  const run = f.state();
+  const job = run.jobs.find(job => job.role === reviewers[0]);
+  job.sent = false;
+  f.data.set(f.gate.key, run);
+  f.messages.set(job.sessionID, []);
+  const context = f.ctx.session.context;
+  f.ctx.session.context = input => {
+    if (input.sessionID === "ses_root") throw new Error("notice idle lookup unavailable");
+    return context(input);
+  };
+  await f.gate.locked(() => f.gate.flush());
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.equal(f.state().blockCause.noticeUnavailable.code, "unavailable");
+  for (const role of reviewers) {
+    assert(f.state().jobs.findLast(job => job.role === role).cancelled);
+    const session = f.sessions.get(f.state().sessions[role]);
+    assert(session.time.idle > session.time.busy, `${role} must be interrupted despite notice failure`);
+  }
+});
+
+test("a never-attempted block notice needs no history lookup and cannot replay block work", async () => {
+  const f = fixture();
+  await f.start();
+  const job = await reserveDispatch(f, () => f.gate.locked(async () => {
+    await f.gate.block("Original blocker");
+    await f.gate.flush();
+  }), job => job.kind === "notification");
+  const before = f.state();
+  f.ctx.session.context = async () => assert.fail("never-attempted notice needs no admission history");
+  let stops = 0;
+  f.ctx.session.interrupt = async () => { stops++; };
+  await f.gate.locked(() => f.gate.flush());
+  assert(f.deliveries.has(job.id));
+  f.advance(31 * 60 * 1000);
+  await f.gate.reconcile();
+  await f.gate.reconcile();
+  assert.deepEqual(f.state().history, before.history);
+  assert.equal(stops, 0);
+});
+
+test("operator confirmation cannot use native inspection begun with outstanding admissions", async () => {
+  const f = fixture();
+  await f.start();
+  let pending = true;
+  const sessionID = f.state().sessions.builder;
+  f.gate.runtime.pending = id => id === sessionID && pending ? ["session.prompt"] : [];
+  const operator = testOperator(f);
+  const stopped = await operator.control("interrupt");
+  assert.equal(stopped.operatorStop.inspectionReady, false);
+  pending = false; // An old request can now enqueue after a stale empty-inbox inspection.
+  await f.ctx.session.interrupt({ sessionID: "ses_root" });
+  await assert.rejects(operator.confirm(stopped.operatorStop.id), /pending at the operator fence/);
+  assert(f.state().operatorStop, "stale confirmation must retain the operator fence");
+  const fresh = await operator.control("interrupt");
+  assert.equal(fresh.operatorStop.inspectionReady, true);
+  assert.notEqual(fresh.operatorStop.id, stopped.operatorStop.id);
+  await assert.rejects(operator.confirm(stopped.operatorStop.id), /operator stop changed/);
+  await operator.confirm(fresh.operatorStop.id);
+  assert.equal(f.state().operatorStop, undefined);
+});
+
+for (const role of ["orchestrator", "builder"]) {
+  test(`${role} host acceptance does not certify a queued prompt as consumed`, async () => {
+    const f = fixture({ autoPlan: false });
+    if (role === "builder") await f.start();
+    const queued = [];
+    f.ctx.session.prompt = async input => { queued.push(input.id); return input; };
+    if (role === "builder") await f.tool("plan", planInput(f));
+    else await f.start();
+    const job = f.state().jobs.findLast(job => job.role === role);
+    assert(job.sent && !job.consumed);
+    await f.gate.control("ses_root", role === "builder" ? "interrupt" : "cancel");
+    assert(f.state().stopFailures.length > 0);
+    if (role === "builder") {
+      await assert.rejects(f.gate.control("ses_root", "resume"), /could not be confirmed stopped/);
+    } else {
+      await assert.rejects(f.start(), /could not be confirmed stopped/);
+      assert(f.state().rootStopRequired);
+    }
+    assert.deepEqual(queued, [job.id], "no replacement may queue behind accepted-but-unconsumed work");
+  });
+}
+
+test("recovery finishes participant stops after a crash at the first block write", async () => {
+  const f = fixture({ autoFinish: false });
+  await reviewReady(f);
+  const peer = f.state().sessions[reviewers[1]];
+  let stops = 0;
+  const interrupt = f.ctx.session.interrupt;
+  f.ctx.session.interrupt = input => { stops++; return interrupt(input); };
+  failNextWrite(f, run => run.phase === "BLOCKED" && run.stopsPending,
+    "crash before stop attempts", { afterSave: true });
+  await assert.rejects(f.gate.locked(() => f.gate.block("Test block")), /crash before stop attempts/);
+  assert(f.state().stopsPending);
+  assert.equal(stops, 0);
+  const session = f.sessions.get(peer);
+  assert(session.time.busy > (session.time.idle ?? 0));
+  const historyLength = f.state().history.length;
+  await f.restart().reconcile();
+  assert(!f.state().stopsPending);
+  assert(stops > 0);
+  assert(session.time.idle > session.time.busy);
+  assert.equal(f.state().history.length, historyLength, "stop recovery does not repeat block history");
+  assert.deepEqual(f.state().stopFailures, []);
+});
+
+test("status before stop recovery cannot queue a notice behind unconsumed root input", async () => {
+  let clock = 1000;
+  const f = fixture({ now: () => clock, autoPlan: false });
+  const inbox = [];
+  f.ctx.session.prompt = async input => { inbox.push(input.id); return input; };
+  await f.start();
+  const original = f.state().jobs.at(-1);
+  clock = original.deadline;
+  failNextWrite(f, run => run.phase === "BLOCKED" && run.stopsPending,
+    "crash before stop recovery", { afterSave: true });
+  await assert.rejects(f.gate.reconcile(), /crash before stop recovery/);
+  assert(f.state().stopsPending);
+  await f.restart().tool("status", {}, "ses_root");
+  assert.deepEqual(inbox, [original.id]);
+  assert(f.state().stopsPending);
+  await f.gate.reconcile();
+  assert(!f.state().stopsPending);
+  assert(f.state().rootStopRequired);
+  assert.deepEqual(inbox, [original.id]);
+});
+
+for (const kind of ["retry", "report_only"]) {
+  test(`a missing original session cannot be recreated for ${kind} continuation`, async () => {
+    const f = fixture();
+    let job;
+    if (kind === "retry") {
+      const id = await crashAfterRetryReservation(f);
+      job = f.state().jobs.find(job => job.id === id);
+    } else {
+      await reviewReady(f);
+      job = await reserveDispatch(f, () => f.finish("test-engineer"), job => job.kind === "report_only");
+    }
+    f.sessions.delete(job.sessionID);
+    f.messages.delete(job.sessionID);
+    const get = f.ctx.session.get;
+    f.ctx.session.get = input => {
+      if (!f.sessions.has(input.sessionID)) throw Object.assign(new Error("missing original session"),
+        { _tag: "SessionNotFoundError" });
+      return get(input);
+    };
+    let creations = 0;
+    f.ctx.session.create = async () => { creations++; };
+    await f.restart().locked(() => f.gate.flush());
+    assert.equal(f.state().phase, "BLOCKED");
+    assert(!f.sessions.has(job.sessionID));
+    assert(!f.deliveries.has(job.id));
+    assert.equal(creations, 0, "continuations require their original session");
+  });
+}
+
+test("an expired never-attempted notice keeps its episode ID across an agent switch", async () => {
+  let clock = 1000;
+  const f = fixture({ now: () => clock });
+  await f.start();
+  const job = await reserveDispatch(f, () => f.gate.locked(async () => {
+    await f.gate.block("Original blocker");
+    await f.gate.flush();
+  }), job => job.kind === "notification");
+  clock = job.deadline;
+  f.sessions.get("ses_root").agent = "build";
+  await f.restart().reconcile();
+  assert.equal(f.state().jobs.find(entry => entry.id === job.id).rejection.code, "deadline");
+  f.sessions.get("ses_root").agent = "orchestrator";
+  await f.gate.reconcile();
+  assert.equal(f.state().jobs.filter(job => job.kind === "notification").length, 1);
+  assert(!f.deliveries.has(job.id));
+});
+
+test("an outstanding native stop pass prevents confirmation by a newer retry", async () => {
+  const f = fixture();
+  await f.start();
+  const operator = testOperator(f);
+  const first = await operator.control("interrupt");
+  const second = await operator.control("interrupt");
+  await f.ctx.session.interrupt({ sessionID: "ses_root" });
+  await assert.rejects(operator.confirm(second.operatorStop.id), /Native stop attempts are still outstanding/);
+  await assert.rejects(f.gate.control("ses_root", "resume"), /operator stop is awaiting confirmation/);
+  await operator.finish(first.operatorStop.id);
+  await operator.confirm(second.operatorStop.id);
+  await f.gate.control("ses_root", "resume");
+  assert.equal(f.state().phase, "BUILDING");
+});
+
+test("a failed root stop lookup keeps an acknowledged but unconsumed inbox fenced from notices", async () => {
+  let clock = 1000;
+  const f = fixture({ now: () => clock, autoPlan: false });
+  const inbox = [];
+  f.ctx.session.prompt = async input => { inbox.push(input.id); return input; };
+  await f.start();
+  const original = f.state().jobs.at(-1);
+  const get = f.ctx.session.get;
+  const stop = f.gate.stopParticipants.bind(f.gate);
+  let insideStop = false;
+  f.gate.stopParticipants = async (...args) => {
+    insideStop = true;
+    try { return await stop(...args); }
+    finally { insideStop = false; }
+  };
+  f.ctx.session.get = input => {
+    if (insideStop && input.sessionID === "ses_root") throw new Error("root lookup unavailable");
+    return get(input);
+  };
+  clock = original.deadline;
+  await f.gate.reconcile();
+  assert.equal(f.state().phase, "BLOCKED");
+  assert(f.state().rootStopRequired);
+  assert(f.state().stopFailures.some(failure => failure.sessionID === "ses_root"));
+  await f.gate.reconcile();
+  assert.deepEqual(inbox, [original.id], "a notice must not queue behind unverified root input");
+});
+
+for (const role of ["builder", reviewers[0]]) {
+  test(`optional history observation cannot reject an acknowledged ${role} submission`, async () => {
+    const f = fixture({ autoFinish: false });
+    if (role === "builder") await f.start();
+    else await reviewReady(f);
+    const job = f.state().jobs.findLast(job => job.role === role);
+    assert(job.sent);
+    f.ctx.session.context = async () => { throw new Error("history unavailable"); };
+    await f.tool(role === "builder" ? "candidate" : "report",
+      role === "builder" ? candidateInput() : reportInput(f), role);
+    assert(f.state().jobs.find(entry => entry.id === job.id).done);
+    if (role === "builder") assert.equal(f.state().phase, "HANDOFF");
+    else assert.equal(f.state().reports[role].verdict, "approve");
+  });
+}
+
+test("notice expiry during an inactive-root lookup retains the same episode deadline", async () => {
+  let clock = 1000;
+  const f = fixture({ now: () => clock });
+  await f.start();
+  const job = await reserveDispatch(f, () => f.gate.locked(async () => {
+    await f.gate.block("Original blocker");
+    await f.gate.flush();
+  }), job => job.kind === "notification");
+  clock = job.deadline - 1;
+  const lookup = pauseOperation(f.ctx.session.get);
+  f.ctx.session.get = lookup.wait;
+  const flushing = f.gate.locked(() => f.gate.flush());
+  await lookup.entered;
+  clock = job.deadline;
+  f.sessions.get("ses_root").agent = "build";
+  lookup.release();
+  await flushing;
+  assert.equal(f.state().jobs.find(entry => entry.id === job.id).rejection.code, "deadline");
+  f.sessions.get("ses_root").agent = "orchestrator";
+  await f.gate.reconcile();
+  const notices = f.state().jobs.filter(job => job.kind === "notification");
+  assert.deepEqual(notices.map(job => [job.id, job.deadline]), [[job.id, job.deadline]]);
+  assert(!f.deliveries.has(job.id));
+});
+
+test("candidate fingerprinting that reaches the deadline cannot mutate the candidate ledger", async () => {
+  let clock = 1000;
+  const f = fixture({ now: () => clock });
+  await f.start();
+  const before = f.state();
+  const fingerprint = pauseOperation(f.gate.snapshot);
+  f.gate.snapshot = fingerprint.wait;
+  const submitting = f.tool("candidate", candidateInput(), "builder");
+  await fingerprint.entered;
+  clock = before.jobs.at(-1).deadline;
+  fingerprint.release();
+  await submitting;
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.equal(f.state().candidate, null);
+  assert.equal(f.state().round, before.round);
+  assert.deepEqual(f.state().findings, before.findings);
+  assert.deepEqual(f.state().reports, before.reports);
+  assert(!f.state().history.some(entry => entry.phase === "HANDOFF"));
+});
+
 const chainWorkflow = () => ({ version: 1, reviewers: {
   checks: { required: true, description: "Collect evidence." },
   final: { required: true, description: "Reconcile evidence.", after: ["checks"] },
@@ -230,9 +994,17 @@ function testOperator(f) {
   const context = { error: (_, message) => { throw new Error(message); } };
   return {
     control: action => handlers.control({ runID: f.state().id, action }, context),
-    confirm: (operationID, rootInboxEmpty = true) => handlers.confirm({
-      runID: f.state().id, operationID, ...(rootInboxEmpty ? { rootInboxEmpty } : {}),
+    finish: operationID => handlers.finishStop({
+      runID: f.state().id, operationID, requestsSettled: true,
     }, context),
+    confirm: async (operationID, rootInboxEmpty = true, participantInboxesEmpty = true) => {
+      await handlers.finishStop({ runID: f.state().id, operationID, requestsSettled: true }, context);
+      return handlers.confirm({
+        runID: f.state().id, operationID,
+        ...(rootInboxEmpty ? { rootInboxEmpty } : {}),
+        ...(participantInboxesEmpty ? { participantInboxesEmpty } : {}),
+      }, context);
+    },
   };
 }
 
@@ -555,7 +1327,7 @@ test("report-only recovery survives an uncertain sent-flag write without duplica
   assert.equal(f.state().history.filter(entry => entry.phase === "REPORT_RECOVERY").length, 1);
 });
 
-for (const stage of ["permission", "session-create"]) {
+for (const stage of ["permission", "final-identity"]) {
   for (const identity of ["agent", "parent", "location"]) {
     test(`report-only admission rechecks ${identity} after a ${stage} wait`, async () => {
       const f = fixture();
@@ -573,11 +1345,11 @@ for (const stage of ["permission", "session-create"]) {
           if (++assertions === 2) changeIdentity();
         };
       } else {
-        const create = f.ctx.session.create;
-        f.ctx.session.create = async input => {
-          const result = await create(input);
-          if (input.id === sessionID) changeIdentity();
-          return result;
+        const authorize = f.gate.authorize.bind(f.gate);
+        let assertions = 0;
+        f.gate.authorize = (...args) => {
+          if (args[0] === sessionID && ++assertions === 3) changeIdentity();
+          return authorize(...args);
         };
       }
       await f.finish("test-engineer");
@@ -801,14 +1573,16 @@ test("an expired durable retry is never admitted after reload", async () => {
   assert(!f.deliveries.has(saved));
 });
 
-test("a slow session-create check cannot admit a retry past its deadline", async () => {
+test("a slow final identity check cannot admit a retry past its deadline", async () => {
   const f = fixture();
   await f.start();
   await failParticipant(f, "builder");
-  const create = f.ctx.session.create;
-  f.ctx.session.create = async input => {
-    f.advance(31 * 60 * 1000);
-    return create(input);
+  const authorize = f.gate.authorize.bind(f.gate);
+  let assertions = 0;
+  f.gate.authorize = async (...args) => {
+    const session = await authorize(...args);
+    if (++assertions === 3) f.advance(31 * 60 * 1000);
+    return session;
   };
   await f.gate.reconcile();
   assert.equal(f.state().phase, "BLOCKED");

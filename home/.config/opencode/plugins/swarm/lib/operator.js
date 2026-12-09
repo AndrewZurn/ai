@@ -23,7 +23,18 @@ export const operatorDefinition = {
       errors,
     },
     confirm: {
-      input: object({ runID: string, operationID: string, rootInboxEmpty: { type: "boolean", const: true } }),
+      input: object({
+        runID: string, operationID: string,
+        rootInboxEmpty: { type: "boolean", const: true },
+        participantInboxesEmpty: { type: "boolean", const: true },
+      }),
+      output: snapshotSchema,
+      errors,
+    },
+    finishStop: {
+      input: object({
+        runID: string, operationID: string, requestsSettled: { type: "boolean", const: true },
+      }),
       output: snapshotSchema,
       errors,
     },
@@ -35,8 +46,7 @@ export const operatorDefinition = {
 export function registerOperator(ctx, gate, definition) {
   const read = signal => gate.runtime.wait("operator inspect",
     () => gate.ctx.storage.get(gate.key), undefined, signal);
-  const inspect = async (_, context) => {
-    const run = await read(context.signal);
+  const view = run => {
     if (!run) return null;
     return {
       runID: run.id, root: run.root, directory: run.directory,
@@ -52,10 +62,11 @@ export function registerOperator(ctx, gate, definition) {
       })),
     };
   };
+  const inspect = async (_, context) => view(await read(context.signal));
   const handle = action => async (input, context) => {
     try {
-      await action(input, context);
-      return inspect({}, context);
+      const receipt = await action(input, context);
+      return receipt ?? inspect({}, context);
     } catch (error) {
       return context.error("conflict", error.message, { reason: error.message });
     }
@@ -67,27 +78,48 @@ export function registerOperator(ctx, gate, definition) {
         ["resume", "interrupt", "cancel"].includes(input.action), "Invalid operator action.");
       const run = await read(context.signal);
       requireThat(run?.id === input.runID, "The run changed; select the current run and retry.");
-      await gate.control(run.root, input.action, {
+      const receipt = await gate.control(run.root, input.action, {
         runID: input.runID, signal: context.signal,
         ...(input.action === "resume" ? {} : {
           operatorID: run.operatorStop?.id ?? randomUUID(),
         }),
       });
+      // Do not re-read outside the transaction: another retry may already have
+      // issued a different native-stop token by the time this response is sent.
+      return view(receipt);
+    }),
+    finishStop: handle(async (input, context) => {
+      requireThat(input.requestsSettled === true, "Native stop requests must be settled before completion.");
+      await gate.locked(async () => {
+        requireThat(gate.run?.id === input.runID && gate.run.operatorStop,
+          "The run or operator stop changed; inspect and retry.");
+        // Old attempts may finish after a newer retry, but the fence stays until
+        // every issued native pass has finished. Never expire these implicitly.
+        gate.run.operatorStop.nativeStops = (gate.run.operatorStop.nativeStops ?? [])
+          .filter(token => token !== input.operationID);
+        await gate.save();
+      }, context.signal);
     }),
     confirm: handle(async (input, context) => {
       requireThat(input.rootInboxEmpty === true,
         "Native root inbox inspection must confirm that no queued input remains.");
+      requireThat(input.participantInboxesEmpty === true,
+        "Native descendant inbox inspection must confirm that no queued input remains.");
       await gate.locked(async () => {
         requireThat(gate.run?.id === input.runID &&
           gate.run.operatorStop?.id === input.operationID,
         "The run or operator stop changed; inspect and retry.");
+        requireThat(gate.run.operatorStop.inspectionReady === true,
+          "Admissions were pending at the operator fence; retry interrupt/cancel before fresh native inbox inspection.");
+        requireThat(!gate.run.operatorStop.nativeStops?.length,
+          "Native stop attempts are still outstanding; finish them before confirmation or resume.");
         const root = await gate.ctx.session.get({ sessionID: gate.run.root });
         requireThat(!isBusy(root), "The orchestrator is still running; retry interrupt.");
         // The Promise plugin API has no inbox methods. This authenticated
-        // operator acknowledgement follows the CLI's native inbox inspection;
-        // ordinary status/resume paths cannot clear an uncertain root fence.
+        // operator acknowledgement follows the CLI's root/descendant inbox
+        // inspection; ordinary resume cannot clear an uncertain inbox fence.
         await gate.confirmParticipantStops("Participant stops are not confirmed; retry interrupt.",
-          { rootInboxConfirmed: true });
+          { rootInboxConfirmed: true, participantInboxesConfirmed: true });
         delete gate.run.operatorStop;
         await gate.save();
       }, context.signal);

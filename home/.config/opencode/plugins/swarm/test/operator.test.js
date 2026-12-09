@@ -15,7 +15,9 @@ function fixture() {
   const gate = {
     key: "active", runtime,
     ctx: { storage: { get: async () => structuredClone(saved) } },
-    control: async (...args) => { calls.push(args); saved.phase = "CANCELLED"; },
+    control: async (...args) => {
+      calls.push(args); saved.phase = "CANCELLED"; return structuredClone(saved);
+    },
   };
   registerOperator({ rpc: { register: (definition, methods) => {
     assert.equal(definition, operatorDefinition);
@@ -66,4 +68,16 @@ test("an operator inspection can be aborted while storage is unavailable", async
   const rejected = assert.rejects(inspecting, /operator disconnected/);
   abort.abort(new Error("operator disconnected"));
   await rejected;
+});
+
+test("concurrent controls return their own transaction tokens instead of the latest ledger token", async () => {
+  const f = fixture();
+  let sequence = 0;
+  f.gate.control = async () => {
+    f.saved.operatorStop = { id: `stop_${++sequence}`, inspectionReady: true };
+    return structuredClone(f.saved);
+  };
+  const receipts = await Promise.all([1, 2].map(() =>
+    f.handlers.control({ runID: f.saved.id, action: "interrupt" }, f.context)));
+  assert.deepEqual(receipts.map(receipt => receipt.operatorStop.id), ["stop_1", "stop_2"]);
 });

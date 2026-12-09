@@ -28,6 +28,7 @@ async function fixture(t) {
     session: {
       hook: async () => {},
       get: async () => ({ agent: "orchestrator", location: { directory }, time: {} }),
+      context: async () => [],
       prompt: async () => {
         assert(ready, "prompt admission must not run before plugin setup returns");
         admissions++;
@@ -40,10 +41,12 @@ async function fixture(t) {
   };
   const key = new SwarmController(ctx, directory).key;
   storage.set(key, {
-    id: "run_saved", root: "ses_root", location: directory, phase: "BLOCKED",
+    id: "run_saved", root: "ses_root", location: directory, phase: "BLOCKED", round: 0,
     sessions: {}, history: [], candidate: null, jobs: [{
       id: "msg_saved", sessionID: "ses_root", role: "orchestrator",
       kind: "notification", text: "Saved status", sent: false, done: false,
+      admissionAttempted: false,
+      round: 0, created: Date.now(), deadline: Date.now() + 30 * 60_000,
     }],
   });
   return {
@@ -116,7 +119,8 @@ test("event storms coalesce into one running recovery and at most one follow-up"
   await consumed.promise;
   release.resolve();
   await f.recovered.promise;
-  assert.equal(reads, 3, "initial reconcile + notification check + one follow-up reconcile");
+  assert.equal(reads, 4,
+    "initial reconcile + notice reconciliation/admission checks + one follow-up reconcile");
   assert.equal(f.admissions, 1, "the durable prompt is admitted once");
 });
 

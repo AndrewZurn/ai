@@ -24,6 +24,7 @@ function fixture() {
     stopFailures: [], sessions: [{ sessionID: "ses_root" }, { sessionID: "ses_child" }],
   };
   const failures = new Set();
+  let operations = 0;
   const api = async (method, endpoint, options = {}) => {
     calls.push({ method, endpoint, ...options });
     if (failures.has(endpoint)) throw new Error("simulated API failure");
@@ -38,11 +39,24 @@ function fixture() {
         if (action === "resume" && saved.operatorStop) throw new Error("Operator stop awaits confirmation.");
         if (action === "resume" && saved.phase !== "BLOCKED") throw new Error("Only a blocked run can resume.");
         saved.phase = { interrupt: "BLOCKED", resume: "BUILDING", cancel: "CANCELLED" }[action];
-        if (action !== "resume") saved.operatorStop = { id: "operator_test", action };
+        if (action !== "resume") {
+          const id = `operator_${++operations}`;
+          saved.operatorStop = {
+            id, action, inspectionReady: true,
+            nativeStops: [...(saved.operatorStop?.nativeStops ?? []), id],
+          };
+        }
+      }
+      if (endpoint.endsWith("/finishStop")) {
+        assert.equal(options.data.input.requestsSettled, true);
+        saved.operatorStop.nativeStops = saved.operatorStop.nativeStops
+          .filter(id => id !== options.data.input.operationID);
       }
       if (endpoint.endsWith("/confirm")) {
         assert.equal(options.data.input.operationID, saved.operatorStop.id);
         assert.equal(options.data.input.rootInboxEmpty, true);
+        assert.equal(options.data.input.participantInboxesEmpty, true);
+        if (saved.operatorStop.nativeStops.length) throw new Error("Native stop attempts are still outstanding.");
         delete saved.operatorStop;
       }
       return { output: structuredClone(saved) };
@@ -95,6 +109,72 @@ test("no arguments lists loaded swarms without sending a model turn or mutation"
   assert(rows[0].sessions.every(s => s.modelSource === "session"));
   assert(!f.calls.some(c => c.endpoint.includes("/message?")));
   assert(f.calls.every(c => c.method === "get" || c.endpoint.endsWith("/inspect")));
+});
+
+test("pending admissions require a fresh operator fence before native inbox inspection", async () => {
+  const f = fixture();
+  const api = async (...args) => {
+    const result = await f.api(...args);
+    if (args[1].endsWith("/control")) {
+      result.output.operatorStop.inspectionReady = false;
+      result.output.sessions[1].pendingAdmissions = ["session.prompt"];
+    }
+    return result;
+  };
+  assert.equal(await run(["interrupt", "run_test", "--json"], {
+    api, output: line => f.lines.push(line), isRepository: async () => true,
+  }), 2);
+  assert(f.saved.operatorStop);
+  assert(!f.calls.some(call => call.endpoint.includes("/inbox") || call.endpoint.endsWith("/confirm")));
+  for (const sessionID of ["ses_root", "ses_child", "ses_nested"]) {
+    assert(f.calls.some(call => call.endpoint === `/api/session/${sessionID}/interrupt?resume=false`),
+      `${sessionID} still needs an execution interrupt while inbox confirmation is withheld`);
+  }
+  assert.match(JSON.parse(f.lines[0]).confirmationError, /Admissions were pending/);
+});
+
+test("a delayed native pass keeps concurrent retry and resume fenced until it finishes", async () => {
+  const f = fixture();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const api = async (...args) => {
+    if (args[1].endsWith("/control")) {
+      const result = await f.api(...args);
+      result.output.operatorStop.inspectionReady = false;
+      return result;
+    }
+    if (args[1].includes("/interrupt?")) {
+      entered.resolve();
+      await release.promise;
+      assert.equal(f.saved.phase, "BLOCKED", "old native requests must finish before resume");
+    }
+    return f.api(...args);
+  };
+  const first = run(["interrupt", "run_test", "--json"], {
+    api, output: () => {}, isRepository: async () => true,
+  });
+  await entered.promise;
+  assert.equal(await f.invoke(["interrupt", "run_test", "--json"]), 2);
+  assert.match(JSON.parse(f.lines.at(-1)).confirmationError, /still outstanding/);
+  await assert.rejects(f.invoke(["resume", "run_test"]), /stop awaits confirmation/);
+  release.resolve();
+  assert.equal(await first, 2);
+  assert.equal(await f.invoke(["interrupt", "run_test", "--json"]), 0);
+  assert.equal(await f.invoke(["resume", "run_test"]), 0);
+});
+
+test("uncertain native transport completion retains the native-attempt fence", async () => {
+  const f = fixture();
+  const api = (...args) => {
+    if (args[1].includes("/interrupt?")) throw Object.assign(new Error("transport timed out"),
+      { uncertainNativeRequest: true });
+    return f.api(...args);
+  };
+  assert.equal(await run(["interrupt", "run_test", "--json"], {
+    api, output: line => f.lines.push(line), isRepository: async () => true,
+  }), 2);
+  assert.equal(f.saved.operatorStop.nativeStops.length, 1);
+  assert(!f.calls.some(call => call.endpoint.endsWith("/finishStop") || call.endpoint.endsWith("/confirm")));
 });
 
 test("list displays each participant's provider, model and optional variant", async () => {
@@ -316,6 +396,8 @@ test("descendant pagination preserves the parent filter and rejects unrelated re
   await assert.rejects(run(["interrupt", "ses_root"], { api, output: () => {} }), /unrelated parent/);
   assert(pages.every(page => page.searchParams.get("parentID") === "ses_root"));
   assert(!f.calls.some(c => c.endpoint.includes("interrupt?") || c.method === "delete"));
+  assert.deepEqual(f.saved.operatorStop.nativeStops, [], "completed discovery cannot strand a native-effects lease");
+  assert.equal(await f.invoke(["interrupt", "ses_root", "--json"]), 0);
 });
 
 test("partial stop failures are reported while other participants are still stopped", async () => {

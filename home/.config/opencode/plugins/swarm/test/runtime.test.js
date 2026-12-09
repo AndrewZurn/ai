@@ -17,6 +17,26 @@ test("bounded calls pass cancellation to the SDK and release the queue on timeou
   assert.equal(await runtime.locked(async () => "queue released"), "queue released");
 });
 
+test("SDK entry guards run inside the deferred callback and are not forwarded to the SDK", async () => {
+  const runtime = new ControllerRuntime("runtime-entry-guard");
+  let clock = 99;
+  let calls = 0;
+  const ctx = runtime.context({ session: { prompt: async (_, options) => {
+    calls++;
+    assert.equal(options.before, undefined);
+    assert(clock < 100);
+  } } });
+  const before = () => assert(clock < 100, "deadline reached before host entry");
+  const queued = ctx.session.prompt({ sessionID: "ses_child" }, { before });
+  clock = 100;
+  await assert.rejects(queued, /deadline reached before host entry/);
+  assert.equal(calls, 0);
+  assert.deepEqual(runtime.pending("ses_child"), []);
+  clock = 99;
+  await ctx.session.prompt({ sessionID: "ses_child" }, { before });
+  assert.equal(calls, 1);
+});
+
 test("per-request signals bound a title update even if the SDK ignores cancellation", async () => {
   const runtime = new ControllerRuntime("runtime-title-update", 1000);
   const entered = Promise.withResolvers();

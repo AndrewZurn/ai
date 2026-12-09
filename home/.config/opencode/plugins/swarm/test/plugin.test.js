@@ -395,7 +395,7 @@ for (const configured of [false, true]) {
     assert.equal(run.maxSubagentRetries, configured ? 1 : 3);
     assert.deepEqual([...timeouts], [configured ? 300_000 : 60_000]);
     const job = run.jobs.at(-1);
-    assert.equal(job.deadline - job.created, (configured ? 60 : 30) * 60_000);
+    assert.equal(job.deadline - job.created, (options.timeoutMinutes ?? 30) * 60_000);
   });
 }
 

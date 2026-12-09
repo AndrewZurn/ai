@@ -225,6 +225,87 @@ suite skips this test unless explicitly enabled.
 - Start a new `/swarm` explicitly after cancellation, approval, or a blocker if
   a new run/budget is needed. The old run is archived in plugin storage.
 
+### Deadline admission and recovery roadmap
+
+All queued prompts, including ordinary work and controller notices, are checked
+against the current job, round, phase and deadline before admission, including
+after asynchronous prerequisites and inside the runtime's deferred SDK callback.
+Reviewer work must also match the candidate
+and requirements. Recovery first reconciles an already admitted prompt by its
+saved ID or dispatch-bound structured submission; a lost sent flag must not
+cause another prompt submission or reject an on-time completion merely because
+recovery runs later. Admission attempts and IDs are saved before sending, including
+recovery-created notices. If a prior attempt has neither context nor submission
+evidence, recovery blocks instead of assuming a context miss means non-admission.
+Legacy outboxes without attempt state use this same conservative policy.
+Unsent submissions must show their prompt ID in host context before they can
+become durable admission evidence; a saved attempt reservation is not proof.
+Host acceptance (`sent`) is not proof that queued input was consumed. Before
+session reuse, prompt consumption must be observed or the native inbox must be
+confirmed clear. Uncertain root and child inboxes require explicit operator stop confirmation
+before reuse, including when history inspection fails. The operator utility
+does not inspect inboxes for confirmation until controller admissions settle,
+but still attempts root and descendant execution interrupts while admissions
+are pending. It then checks and clears all inboxes and acknowledges both root
+and descendants. A fence
+created with pending admissions requires a fresh operator retry and inspection;
+a later idle state cannot validate an older inbox check. Each operator retry
+issues a fresh confirmation token, so an old acknowledgement remains invalid
+after a retry becomes ready. Each native stop pass also retains its own durable
+fence until `finishStop` acknowledges that its requests have settled. Concurrent
+retries cannot confirm or resume while an older native pass can still act.
+There are at most 32 outstanding passes. A crashed client or uncertain transport
+failure retains its fence; do not release it merely because time has elapsed.
+An authenticated operator may use `finishStop` with the exact run/attempt ID and
+`requestsSettled: true` only after verifying that the old native requests can no
+longer act. This acknowledges that pass, not inbox clearance or permission to
+resume; a fresh stop/inspection/confirmation is still required.
+Idle execution alone
+is not enough. Stop attempts still interrupt active children when history is
+missing or unreadable; inbox uncertainty continues to prevent reuse.
+Uncertain block notices stay
+inactive and retain their episode ID across agent switches and recovery sweeps.
+Rejection and blocking are saved together; obsolete notices are discarded before
+session inspection. Shared candidate verification runs once per admission batch.
+Candidate submission
+rechecks the builder deadline after fingerprinting and legacy UI authorization.
+Rejected queued work retains one fixed-field `DISPATCH_REJECTED` history event
+per job (`deadline`, `obsolete`, `uncertain` or `unavailable`), without prompt
+or source contents. Notice preparation cannot prevent peer cancellation and stop
+attempts. Never-attempted notices need no admission-history lookup. Expired
+block notices are not replaced with fresh allowances.
+The initial block write includes a stop-pending marker; recovery finishes omitted
+participant stop attempts before clearing it, without another block-history
+snapshot. Retry and report-only continuations require their original sessions;
+they cannot recreate an empty conversation after a session is removed.
+Already acknowledged candidate/report submissions do not depend on an optional
+history read. Consumption evidence is retained from history reads already needed
+for completion and enqueue recovery. Unsent submissions still require positive
+host evidence.
+
+This is only the deadline-admission slice of the context/recovery work:
+
+- **Resume allowance (not implemented here):** preserve remaining time across
+  explicit resume; expired allowances require a recorded extension or a new run.
+  Current explicit resume still creates fresh jobs and deadlines.
+- **Context records:** authoritative current state with role-scoped immutable
+  references and complete history access, not lossy summaries. Measure operational
+  ledger input on sanitized replay; target at least a 50% reduction without losing
+  current-state coverage.
+- **Process reconciliation:** track owned processes and verify installed
+  interruption behavior before changing cleanup. Idle sessions alone do not
+  establish that their background processes stopped.
+- **Command checkpoints:** bind reusable results to source, environment and
+  runtime compatibility. Keep implemented findings distinct from owner-verified
+  findings; builder evidence must not replace independent reviewer execution.
+- **Investigation:** measure compaction/blocking durations, avoidable command
+  repetition and unload triggers separately for builder and orchestrator.
+  Compaction counts and accumulated response bytes alone do not establish cause.
+
+These later slices must preserve independent reviews, owner decisions, approval
+gates, fingerprints, durable retry reservations and audit history. Different
+models, longer timeouts or disabled compaction are not substitutes.
+
 Models remain in machine profiles. The builder's base system prompt,
 instructions, and permissions derive from the resolved `build` agent.
 Orchestrator and reviewer prompts remain model-neutral. The default primary
