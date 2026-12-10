@@ -803,6 +803,21 @@ test("test engineer preapproves local testing, not arbitrary shell commands or p
   const effect = (action, resource) => rules.filter(rule =>
     matches(rule.action, action) && matches(rule.resource, resource)).at(-1)?.effect;
 
+  for (const tmpdir of [
+    "/private/var/folders/_m/30vlc0bd0gbbfz6383pdzzc80000gn/T/opencode",
+    "/another/session/temp",
+  ]) {
+    const prefix = `TMPDIR=${tmpdir} TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1`;
+    assert.equal(effect("shell",
+      `${prefix} ./scripts/run-test ./gradlew --offline --console=plain pipelineTest pipelineIntegrationTest pipelinePackageCheck --rerun-tasks`),
+      "allow");
+    for (const command of [
+      `TMPDIR=${tmpdir} TESTCONTAINERS_HOST_OVERRIDE=0.0.0.0 ./scripts/run-test ./gradlew test`,
+      `${prefix} ./scripts/other-test ./gradlew test`,
+      `${prefix} ./scripts/run-test unfamiliar-command`,
+    ]) assert.equal(effect("shell", command), "ask", command);
+  }
+
   for (const command of [
     "git status", "git status --short",
     "git diff --no-ext-diff --no-textconv --cached -- src/app.js",

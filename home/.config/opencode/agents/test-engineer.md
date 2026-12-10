@@ -100,6 +100,9 @@ permissions:
     resource: "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 ./gradlew *"
     effect: allow
   - action: shell
+    resource: "TMPDIR=* TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 ./scripts/run-test ./gradlew *"
+    effect: allow
+  - action: shell
     resource: "/usr/libexec/java_home *"
     effect: allow
 ---
