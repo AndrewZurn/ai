@@ -32,14 +32,26 @@ export class ControllerRuntime {
     this.lifetime.abort(operationError("SWARM_RELOAD", "Swarm plugin unloaded; retry after reload."));
   }
 
-  bind(runID) {
+  bind(runID, stopRevision = 0, blockID = null) {
     const scope = state.scope.getStore();
-    if (scope?.key === this.key) scope.active.runID = runID;
+    if (scope?.key === this.key) {
+      scope.active.runID = runID;
+      scope.active.stopRevision = stopRevision;
+      scope.active.blockID = blockID;
+    }
   }
 
-  interrupt(runID) {
+  refreshBound(runID, stopRevision, blockID) {
+    const scope = state.scope.getStore();
+    if (runID && scope?.key === this.key && scope.active.runID === runID)
+      this.bind(runID, stopRevision, blockID);
+  }
+
+  interrupt(runID, stopRevision, blockID) {
     const active = state.queues.get(this.key)?.active;
     if (!runID || active?.runID !== runID) return false;
+    if (stopRevision !== undefined && active.stopRevision !== stopRevision) return false;
+    if (blockID !== undefined && active.blockID !== blockID) return false;
     active.controller.abort(operationError("SWARM_CANCELLED", "Swarm operation cancelled by the user."));
     return true;
   }
@@ -133,7 +145,7 @@ export class ControllerRuntime {
                 before?.();
                 return resource[method](input,
                   domain === "storage" ? undefined : { ...requestOptions, signal });
-              }, domain === "session" && ["create", "prompt"].includes(method)
+              }, domain === "session" && ["create", "prompt", "interrupt"].includes(method)
                 ? input.sessionID ?? input.id : undefined, options.signal);
             };
           },

@@ -3,13 +3,10 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { operatorControl, recoveryAPI } from "../../home/.config/opencode/plugins/swarm/lib/operator-client.js";
 
 const execute = promisify(execFile);
 const terminal = new Set(["APPROVED", "CANCELLED"]);
-const resumedPhases = new Set([
-  "PLAN_REVIEW", "CLARIFYING", "BUILDING", "HANDOFF", "SELECTING", "REVIEWING",
-  "REVIEW_HANDOFF", "TRIAGING", "REPORTING", "APPROVED",
-]);
 const clean = value => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 const missing = error => error.status === 404 || /SessionNotFoundError|\b404\b/.test(error.message);
 const commands = {
@@ -269,65 +266,6 @@ async function targetRun(options, api, isRepository) {
   return matches[0];
 }
 
-async function descendants(api, root) {
-  const sessions = [root];
-  const visited = new Set(sessions);
-  for (let i = 0; i < sessions.length; i++) {
-    let cursor;
-    do {
-      const query = new URLSearchParams({
-        parentID: sessions[i], limit: "100", ...(cursor ? { cursor } : {}),
-      });
-      const page = await api("get", `/api/session?${query}`);
-      for (const child of page.data) {
-        if (child.parentID !== sessions[i])
-          throw new Error("Session pagination returned an unrelated parent; refusing to stop any sessions.");
-        if (!visited.has(child.id)) {
-          visited.add(child.id);
-          sessions.push(child.id);
-        }
-      }
-      if (sessions.length > 1000) throw new Error("More than 1000 descendants; refusing an unbounded operation.");
-      const next = page.cursor?.next;
-      if (next && next === cursor) throw new Error("Session pagination did not advance.");
-      cursor = next;
-    } while (cursor);
-  }
-  return sessions;
-}
-
-async function stopSessions(api, root, inspectInboxes = true) {
-  const sessions = await descendants(api, root);
-  return parallel(sessions, async sessionID => {
-    const base = `/api/session/${encodeURIComponent(sessionID)}`;
-    try {
-      await api("get", base);
-    } catch (error) {
-      const absent = missing(error);
-      return { sessionID, stopped: absent, error: absent ? undefined : error.message };
-    }
-    const errors = [];
-    let cancelledInputs = 0;
-    if (inspectInboxes) try {
-      const inbox = await api("get", `${base}/inbox`);
-      for (const item of inbox.data) {
-        await api("delete", `${base}/inbox/${encodeURIComponent(item.id)}`);
-        cancelledInputs++;
-      }
-    } catch (error) { errors.push(`Inbox cancellation: ${error.message}`); }
-    try { await api("post", `${base}/interrupt?resume=false`); }
-    catch (error) { errors.push(`Interruption: ${error.message}`); }
-    try {
-      const session = await api("get", base);
-      const remaining = inspectInboxes ? await api("get", `${base}/inbox`) : null;
-      if (session.data.time.busy > (session.data.time.idle ?? 0) || remaining?.data.length)
-        errors.push("Execution or queued input is still present; retry interrupt.");
-    } catch (error) { errors.push(`Stop verification: ${error.message}`); }
-    return { sessionID, stopped: errors.length === 0, cancelledInputs,
-      ...(errors.length ? { error: errors.join("; ") } : {}) };
-  });
-}
-
 export async function run(argv, {
   api,
   output = console.log,
@@ -361,70 +299,10 @@ export async function run(argv, {
     output(JSON.stringify(snapshot, null, 2));
     return modelUnavailable(snapshot) ? 2 : 0;
   }
-  const input = { runID: snapshot.runID, action: options.action };
-  if (snapshot.runID) snapshot = await rpc(api, snapshot.directory, "control", input);
-  const operationID = snapshot.operatorStop?.id;
-  // An outstanding admission can enqueue after an empty-inbox inspection.
-  // Keep the operator fence and require a new control/inspection sequence.
-  const pendingAdmissions = snapshot.operatorStop?.inspectionReady === false ||
-    snapshot.sessions?.some(session => session.pendingAdmissions?.length > 0);
-  let uncertainNativeRequest = false;
-  let nativeMutationStarted = false;
-  const nativeAPI = async (...args) => {
-    if (args[0] !== "get") nativeMutationStarted = true;
-    try { return await api(...args); }
-    catch (error) {
-      if (error.uncertainNativeRequest) uncertainNativeRequest = true;
-      throw error;
-    }
-  };
-  let stopped;
-  try {
-    stopped = options.action === "resume" ? [] : await stopSessions(nativeAPI, snapshot.root, !pendingAdmissions);
-  } catch (error) {
-    // Failed discovery issued no stop/delete requests. It cannot retain a
-    // native-effects lease, but still supplies no inbox-clearance evidence.
-    if (snapshot.runID && options.action !== "resume" && !nativeMutationStarted) {
-      await rpc(api, snapshot.directory, "finishStop", {
-        runID: snapshot.runID, operationID, requestsSettled: true,
-      });
-    }
-    throw error;
-  }
-  // Recheck the ledger after native interruptions have settled root/child turns.
-  // This is a second bounded confirmation, not a polling loop.
-  let confirmationError;
-  if (snapshot.runID && options.action !== "resume" && !uncertainNativeRequest) {
-    try {
-      snapshot = await rpc(api, snapshot.directory, "finishStop", {
-        runID: snapshot.runID, operationID, requestsSettled: true,
-      });
-    } catch (error) { confirmationError = error.message; }
-  }
-  if (snapshot.runID && options.action !== "resume" && !pendingAdmissions &&
-    !uncertainNativeRequest && !confirmationError && !stopped.some(session => !session.stopped)) {
-    try {
-      snapshot = await rpc(api, snapshot.directory, "confirm", {
-        runID: snapshot.runID, operationID,
-        rootInboxEmpty: true, participantInboxesEmpty: true,
-      });
-    }
-    catch (error) { confirmationError = error.message; }
-  }
+  const result = await operatorControl(recoveryAPI(api, snapshot.directory), snapshot, options.action);
+  const { stopped, ledgerConfirmed: confirmed } = result;
+  snapshot = result;
   const failures = stopped.filter(session => !session.stopped);
-  const resumed = options.action !== "resume" || resumedPhases.has(snapshot.phase);
-  const confirmed = resumed && Boolean(snapshot.runID) && !snapshot.operatorStop && !confirmationError &&
-    !pendingAdmissions && !failures.length && !(snapshot.stopFailures?.length);
-  const result = {
-    ...snapshot, stopped, ledgerConfirmed: confirmed,
-    ...(pendingAdmissions ? {
-      confirmationError: "Admissions were pending at the operator fence; retry after they settle, before native inbox inspection.",
-    } : {}),
-    ...(uncertainNativeRequest ? {
-      confirmationError: "A native request has uncertain completion; its stop attempt remains fenced until explicitly confirmed settled.",
-    } : {}),
-    ...(confirmationError ? { confirmationError } : {}),
-  };
   if (options.json) output(JSON.stringify(result, null, 2));
   else {
     output(`${options.action}: ${clean(snapshot.runID ?? snapshot.root)} — ${clean(snapshot.phase)}`);

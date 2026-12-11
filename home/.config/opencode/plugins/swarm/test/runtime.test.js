@@ -98,6 +98,20 @@ test("unresolved admissions survive reload but clear only when the SDK call sett
   assert.deepEqual(next.pending("ses_child"), []);
 });
 
+test("a timed-out server interrupt stays fenced across reload until its underlying promise settles", async () => {
+  const runtime = new ControllerRuntime("runtime-interrupt", 10);
+  const release = Promise.withResolvers();
+  const ctx = runtime.context({ session: { interrupt: () => release.promise } });
+  await assert.rejects(runtime.locked(() => ctx.session.interrupt({ sessionID: "ses_child", resume: false })),
+    /session.interrupt timed out/);
+  const next = new ControllerRuntime("runtime-interrupt");
+  assert.deepEqual(next.pending("ses_child"), ["session.interrupt"]);
+  release.resolve();
+  await release.promise;
+  await Promise.resolve();
+  assert.deepEqual(next.pending("ses_child"), []);
+});
+
 test("aborted queued work cannot run after the previous transaction completes", async () => {
   const runtime = new ControllerRuntime("runtime-queued");
   const entered = Promise.withResolvers();
@@ -113,4 +127,35 @@ test("aborted queued work cannot run after the previous transaction completes", 
   await first;
   await rejected;
   assert.equal(ran, false);
+});
+
+test("preemption binds to both the active run and its stop revision", async () => {
+  const runtime = new ControllerRuntime("runtime-revision", 1000);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const ctx = runtime.context({ session: { get: async () => { entered.resolve(); return release.promise; } } });
+  const waiting = runtime.locked(async () => {
+    runtime.bind("run_current", 4, "block_current");
+    await ctx.session.get({ sessionID: "ses_root" });
+  });
+  const rejected = assert.rejects(waiting, /cancelled by the user/);
+  await entered.promise;
+  assert.equal(runtime.interrupt("run_current", 3), false);
+  assert.equal(runtime.interrupt("run_other", 4), false);
+  assert.equal(runtime.interrupt("run_current", 4, "block_old"), false);
+  assert.equal(runtime.interrupt("run_current", 4, "block_current"), true);
+  await rejected;
+  release.resolve();
+});
+
+test("refreshing metadata cannot bind enrollment to a previous run", async () => {
+  const runtime = new ControllerRuntime("runtime-enrollment-bind");
+  await runtime.locked(async () => {
+    runtime.bind(null);
+    runtime.refreshBound("run_previous", 3, "old_block");
+    assert.equal(runtime.interrupt("run_previous", 3), false);
+    runtime.bind("run_new");
+    runtime.refreshBound("run_new", 2, "new_block");
+    assert.equal(runtime.interrupt("run_previous", 3), false);
+  });
 });

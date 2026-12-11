@@ -179,8 +179,25 @@ credentials, package installs, or shared-service
 changes. `SWARM_OPENCODE_BIN` can select an installed executable. The normal
 suite skips this test unless explicitly enabled.
 
+The opt-in TUI smoke test also needs an installed V2 binary (`opencode2` by
+default) and Python 3's standard-library PTY support:
+
+```sh
+SWARM_TUI_INTEGRATION=1 node --test home/.config/opencode/plugins/swarm/test/tui-integration.test.js
+```
+
+It loads the production TUI entrypoint in an isolated HOME/database and private
+loopback service. Synthetic model metadata and a blocking context hook keep a
+test-owned root busy without calling a model. The test types both slash commands,
+verifies the clarification confirmation, declines both dialogs, and checks that
+the busy root was not interrupted. A separate idle probe session verifies native
+client response shapes and inbox/interrupt argument encoding. It uses no real
+credentials, downloads, package installs, or shared-service changes.
+
 ```text
 /swarm-status
+/swarm-continue [requirement clarification]
+/swarm-interrupt
 /swarm-resume [requirement clarification]
 /swarm-cancel
 ```
@@ -193,13 +210,70 @@ suite skips this test unless explicitly enabled.
   cause for the current blocked episode separate from the latest reason; later
   prompts can update requirements without queuing duplicate block notifications.
   A missing notice is retried during recovery when the root session can accept it.
+- **TUI recovery:** `/swarm-continue [requirement clarification]` confirms a stop
+  of the root and descendants, cancels queued input, verifies empty inboxes, and
+  continues the same blocked run. Run it from the swarm's root session, even if
+  the orchestrator is busy. A confirmation dialog warns that undelivered user
+  messages will be removed. At the review limit it grants exactly **one** extra
+  round; before exhaustion it keeps the remaining allowance. Reporting with
+  matching approvals needs no extra round. For example:
+  `/swarm-continue Keep the existing output format and add a regression test.`
+  The text is saved as a requirement clarification and returns to plan review
+  before implementation; existing reviewer ownership and findings remain.
+  This command accepts text, not file or skill attachments. Use `/swarm-resume`
+  after a confirmed stop when attachments are required.
+  `/swarm-interrupt` provides the stop-and-verify operation without continuing.
+  Both commands run in the TUI, not as agent turns, and use the connected service
+  (including remote services). They do not invoke a local shell or CLI.
+  Partial stop failures leave the run fenced; they do not grant rounds or record
+  the pending clarification. Retry after checking the reported stop errors.
+  Confirmation and continuation consume the exact stop token under one workflow
+  lock. A later pause invalidates an older continuation; a block ID alone cannot
+  resume work. A durable stop revision also invalidates commands whose dialogs
+  predate a later completed pause. Recovery waits for all interrupts, rechecks
+  descendant membership, then verifies every session's idle state and empty
+  inbox.
+  Continuation rechecks root agent/location before each native mutation; switch
+  back to Orchestrator before retrying if that identity changed.
+  **Cooperative recovery contract:** do not submit input, cancel inbox items,
+  switch agents, or start other work in the sessions while recovery runs.
+  Wait for any existing manual prompt submission to finish before starting.
+  The host cannot atomically fence external admissions or bind a native
+  interrupt to an agent selection. Concurrent activity can invalidate empty
+  inbox checks; an interrupt already in transit can stop newly selected work.
+  The dialog discloses these limits. Strict pre-enqueue tracking is intentionally
+  absent because the host cannot reliably report every rejected or externally
+  cancelled admission; retaining those IDs could permanently block recovery.
+  Queue preemption matches the active run, stop revision, and (for blocked
+  commands) the blocked episode, so the TUI can stop a stuck permission wait
+  without letting an older dialog preempt newly resumed work.
+  Unsettled server-side interrupts and ambiguous native mutation failures
+  (including gateway errors) retain their leases. Retrying cannot clear an older
+  uncertain attempt; use the explicit settled-attempt recovery described below.
+  The client reserves a native-pass lease only after receiving its exact stop
+  token (`beginStop`), so preemption before the control reply cannot orphan an
+  unissued lease. Client and server require the same recovery protocol version
+  **before control can change the run**. Reload both plugin parts and use the
+  updated terminal utility; mixed versions fail without issuing native stops.
+  A failed response *after* continuation can have committed the clarification;
+  inspect `/swarm-status` before retrying. Keep clarification text for retries.
+  `/reload` loads the updated server and TUI plugin; no profile change is needed.
 - Resume preserves requirements, findings, and history. Open findings or
   changes-requested feedback return to orchestrator triage before the builder
   restarts. To add a clarification to a blocked run, include it in the command,
   for example `/swarm-resume Keep the existing output format.` The controller
   saves the clarification and its file and skill attachments, then returns to
   the orchestrator for plan review before work restarts. Resume does not bypass
-  triage or the round limit.
+  triage or required reviews. The round limit is a pause point, not a lifetime
+  cap: explicitly resuming an exhausted run grants another full `maxRounds`
+  allowance (eight by default). Candidate numbering, findings, and history
+  continue unchanged. A resume before exhaustion keeps the remaining allowance;
+  report-only recovery does not renew it. Participant stop checks still apply.
+  New runs save their allowance at enrollment. Older runs without a saved
+  allowance adopt the current plugin setting on their first exhausted resume,
+  so an existing five-round run can continue without a new enrollment.
+  Status exposes the cumulative `maxRounds` ceiling, `roundBudget` allowance,
+  and `roundsRemaining`; history records each `ROUND_BUDGET_EXTENDED` event.
 - Cancel stops participants and leaves the task incomplete.
 - Start a message with `btw:` or `question:` for a side question, for example
   `btw: Why was this approach selected?`. Prefixes are case-insensitive and allow
@@ -972,8 +1046,8 @@ filter; unrelated records abort the stop before native mutations.
 No service restart, dependency installation, database edits, or session deletion
 is performed. `OPENCODE_SWARMS_BIN` overrides the default `opencode2` executable.
 
-Without plugin options, defaults are **five candidate rounds**, **three shared
-subagent retries per run**,
+Without plugin options, defaults are **eight candidate rounds per allowance**,
+**three shared subagent retries per run**,
 **30 minutes per dispatched turn**, and **60 seconds per controller operation**.
 This repository's `config/opencode/common.json` configures both machine profiles
 with **3 hours per dispatched turn** and **300 seconds per controller
@@ -1003,7 +1077,10 @@ extending the old turn.
 Plugin options `maxRounds` (positive integer), `maxSubagentRetries` (nonnegative
 integer), `timeoutMinutes` (positive number), and `operationTimeoutSeconds`
 (positive number) override the fallback
-limits for new runs/dispatches and controller operations. A limit, unavailable
+limits for new runs/dispatches and controller operations. Explicitly resuming an
+exhausted round allowance renews it; it does not reset the run's shared subagent
+retry budget. Reload and automatic recovery never renew round allowances.
+A limit, unavailable
 agent, provider/permission failure, malformed or absent report, interruption,
 or unverifiable candidate never counts as approval. Provider spend is not
 metered by this plugin; the round/deadline limits bound workflow turns, not cost.

@@ -20,7 +20,7 @@ function fixture() {
   const messages = new Map();
   const inboxes = new Map([["ses_root", [{ id: "msg_root" }]], ["ses_child", [{ id: "msg_child" }]]]);
   const saved = {
-    runID: "run_test", root: "ses_root", directory: "/repo", phase: "BUILDING",
+    runID: "run_test", root: "ses_root", directory: "/repo", phase: "BUILDING", protocolVersion: 2,
     stopFailures: [], sessions: [{ sessionID: "ses_root" }, { sessionID: "ses_child" }],
   };
   const failures = new Set();
@@ -109,6 +109,16 @@ test("no arguments lists loaded swarms without sending a model turn or mutation"
   assert(rows[0].sessions.every(s => s.modelSource === "session"));
   assert(!f.calls.some(c => c.endpoint.includes("/message?")));
   assert(f.calls.every(c => c.method === "get" || c.endpoint.endsWith("/inspect")));
+});
+
+test("a new client rejects an old server before creating a stop fence or sending native mutations", async () => {
+  const f = fixture();
+  delete f.saved.protocolVersion;
+  await assert.rejects(f.invoke(["interrupt", "run_test"]), /Unsupported recovery protocol/);
+  assert(!f.calls.some(call => call.endpoint.endsWith("/control") || call.endpoint.endsWith("/beginStop") ||
+    call.endpoint.includes("/interrupt?") || call.method === "delete"));
+  assert.equal(f.saved.phase, "BUILDING");
+  assert.equal(f.saved.operatorStop, undefined);
 });
 
 test("pending admissions require a fresh operator fence before native inbox inspection", async () => {

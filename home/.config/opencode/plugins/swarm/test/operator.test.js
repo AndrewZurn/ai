@@ -46,11 +46,11 @@ test("operator inspection bypasses a wedged workflow queue and does not expose p
 
 test("operator controls reject stale IDs and forward the exact run and caller signal", async () => {
   const f = fixture();
-  await assert.rejects(f.handlers.control({ runID: "stale", action: "cancel" }, f.context), /run changed/);
+  await assert.rejects(f.handlers.control({ runID: "stale", action: "cancel", protocolVersion: 2 }, f.context), /run changed/);
   await assert.rejects(f.handlers.control({ runID: "run_test", action: "delete" }, f.context), /Invalid operator/);
   assert.equal(f.calls.length, 0);
   const abort = new AbortController();
-  const snapshot = await f.handlers.control({ runID: "run_test", action: "cancel" },
+  const snapshot = await f.handlers.control({ runID: "run_test", action: "cancel", protocolVersion: 2 },
     { ...f.context, signal: abort.signal });
   assert.equal(snapshot.phase, "CANCELLED");
   assert.equal(f.calls[0][0], "ses_root");
@@ -78,6 +78,36 @@ test("concurrent controls return their own transaction tokens instead of the lat
     return structuredClone(f.saved);
   };
   const receipts = await Promise.all([1, 2].map(() =>
-    f.handlers.control({ runID: f.saved.id, action: "interrupt" }, f.context)));
+    f.handlers.control({ runID: f.saved.id, action: "interrupt", protocolVersion: 2 }, f.context)));
   assert.deepEqual(receipts.map(receipt => receipt.operatorStop.id), ["stop_1", "stop_2"]);
+});
+
+test("continuation requires a guarded stop instead of a standalone continue RPC", async () => {
+  const f = fixture();
+  await f.handlers.control({
+    runID: "run_test", action: "interrupt", protocolVersion: 2, expectedBlockID: "block_test", expectedStopRevision: 0,
+    continueAfterStop: true,
+  }, f.context);
+  assert.equal(f.calls[0][1], "interrupt");
+  assert.equal(f.calls[0][2].expectedBlockID, "block_test");
+  assert.equal(f.calls[0][2].continueAfterStop, true);
+  assert.equal(typeof f.calls[0][2].operatorID, "string");
+  await assert.rejects(f.handlers.control({
+    runID: "run_test", action: "continue",
+  }, f.context), /Invalid operator action/);
+  await assert.rejects(f.handlers.control({
+    runID: "run_test", action: "interrupt", protocolVersion: 2, continueAfterStop: true,
+  }, f.context), /identify the blocked run/);
+  await assert.rejects(f.handlers.control({
+    runID: "run_test", action: "interrupt", protocolVersion: 2, clarification: "Must not be silently lost",
+  }, f.context), /Only continuation/);
+});
+
+test("an old client is rejected before control can mutate or preempt the run", async () => {
+  const f = fixture();
+  await assert.rejects(f.handlers.control({
+    runID: "run_test", action: "interrupt",
+  }, f.context), /Unsupported recovery protocol/);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.saved.phase, "BUILDING");
 });

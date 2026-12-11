@@ -393,14 +393,16 @@ for (const configured of [false, true]) {
     const run = f.active();
     assert.deepEqual(run.candidateIgnore, options.candidateIgnore ?? []);
     assert.equal(run.maxSubagentRetries, configured ? 1 : 3);
+    assert.equal(run.maxRounds, options.maxRounds ?? 8);
+    assert.equal(run.roundBudget, options.maxRounds ?? 8);
     assert.deepEqual([...timeouts], [configured ? 300_000 : 60_000]);
     const job = run.jobs.at(-1);
     assert.equal(job.deadline - job.created, (options.timeoutMinutes ?? 30) * 60_000);
   });
 }
 
-test("slash enrollment, registered tools and reloads complete a two-round repair and publish one report", async t => {
-  const f = await pluginHost(t);
+test("slash enrollment, exhausted resume and reloads complete a two-round repair and publish one report", async t => {
+  const f = await pluginHost(t, { maxRounds: 1 });
   const file = path.join(f.directory, "code.js");
   await fs.writeFile(file, "candidate\n");
   await f.load();
@@ -498,6 +500,14 @@ test("slash enrollment, registered tools and reloads complete a two-round repair
     await report("specification-reviewer");
     await f.load();
     if (!repair) {
+      assert.equal(f.active().phase, "BLOCKED");
+      assert.equal(f.active().maxRounds, 1);
+      assert.equal(f.active().htmlReport, null);
+      await f.command("swarm-resume");
+      assert.equal(f.active().phase, "TRIAGING");
+      assert.equal(f.active().maxRounds, 2);
+      assert.equal(f.active().round, 1);
+      assert.equal(JSON.parse(f.synthetics.at(-1).text).roundsRemaining, 1);
       assert.equal(await f.permission("builder", "edit", ["code.js"]), "deny");
       const triage = { request: f.active().triageRequest.id, candidate, summary: "Handle empty input",
         decisions: [{ findingID, action: "fix", reason: "Required guard" }] };

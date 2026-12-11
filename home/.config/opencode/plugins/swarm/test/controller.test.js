@@ -11,6 +11,7 @@ import { operatorDefinition, registerOperator } from "../lib/operator.js";
 import { contextDocument, statusView } from "../lib/views.js";
 import { readPlan } from "../lib/plan.js";
 import { readWorkflow } from "../lib/workflow.js";
+import { setupControls } from "../lib/tui-controls.js";
 
 export function fixture(options = {}) {
   const data = new Map();
@@ -993,7 +994,12 @@ function testOperator(f) {
     f.gate, operatorDefinition);
   const context = { error: (_, message) => { throw new Error(message); } };
   return {
-    control: action => handlers.control({ runID: f.state().id, action }, context),
+    control: async (action, extra = {}) => {
+      const receipt = await handlers.control({ runID: f.state().id, action, protocolVersion: 2, ...extra }, context);
+      return action === "resume" ? receipt : handlers.beginStop({
+        runID: receipt.runID, operationID: receipt.operatorStop.id,
+      }, context);
+    },
     finish: operationID => handlers.finishStop({
       runID: f.state().id, operationID, requestsSettled: true,
     }, context),
@@ -3342,8 +3348,534 @@ test("a blocked reviewer and the round limit cannot become implicit approval", a
   }), reviewers[0]);
   for (const role of reviewers.slice(1)) await g.tool("report", reportInput(g), role);
   assert.equal(g.state().phase, "BLOCKED");
-  await assert.rejects(g.gate.control("ses_root", "resume"), /Round limit/);
+  assert.equal(g.state().htmlReport, null);
+  await g.gate.control("ses_root", "resume");
+  assert.equal(g.state().phase, "TRIAGING");
+  assert.equal(g.state().maxRounds, 2);
+  assert.equal(g.state().findings[0].status, "open");
+  assert.equal(g.state().htmlReport, null);
 });
+
+async function rejectRepair(f) {
+  const existing = f.state().findings[0];
+  await f.tool("report", reportInput(f, {
+    verdict: "changes_requested",
+    ...(existing ? {
+      decisions: [{ findingID: existing.id, outcome: "rejected", reason: "The reproduction still fails." }],
+    } : { findings: [finding] }),
+  }), reviewers[0]);
+  await approveReviewers(f, reviewers.slice(1));
+}
+
+async function submitRepair(f) {
+  await f.tool("triage", triageInput(f));
+  await f.tool("candidate", candidateInput([{
+    findingID: f.state().findings[0].id, action: "fixed", reason: "Added an empty-input guard.",
+  }]), "builder");
+  await f.finish("builder");
+}
+
+function controllerTui(f) {
+  let handlers;
+  registerOperator({ rpc: { register: (_, methods) => { handlers = methods; } } }, f.gate, operatorDefinition);
+  const context = { error: (_, message) => { throw new Error(message); } };
+  const commands = new Map();
+  const alerts = [];
+  const inboxes = new Map();
+  const client = {
+    rpc: () => Object.fromEntries(Object.entries(handlers).map(([name, handle]) =>
+      [name, input => handle(input, context)])),
+    session: {
+      get: input => f.ctx.session.get(input),
+      list: async ({ parentID }) => ({
+        data: [...f.sessions.values()].filter(session => session.parentID === parentID), cursor: {},
+      }),
+      interrupt: f.ctx.session.interrupt,
+      inbox: {
+        list: async ({ sessionID }) => inboxes.get(sessionID) ?? [],
+        cancel: async ({ sessionID, inboxID }) => {
+          inboxes.set(sessionID, inboxes.get(sessionID).filter(item => item.id !== inboxID));
+        },
+      },
+    },
+  };
+  setupControls({
+    client,
+    keymap: { layer: factory => factory().commands.forEach(command => commands.set(command.id, command)) },
+    ui: {
+      router: { current: () => ({ type: "session", sessionID: "ses_root" }) },
+      toast: { show: () => {} },
+      dialog: { confirm: async () => true, alert: async value => { alerts.push(value.message); } },
+    },
+  }, operatorDefinition);
+  return {
+    inboxes, alerts, client,
+    continue: input => commands.get("swarm.continue").run(input),
+    interrupt: () => commands.get("swarm.interrupt").run(),
+  };
+}
+
+for (const clarification of ["", "Keep the existing API and test an empty request."]) {
+  test(`TUI recovery continues the same five-round run with uncertain inboxes (${clarification ? "clarified" : "unchanged"})`, async () => {
+    const f = fixture({ maxRounds: 5 });
+    await reviewReady(f);
+    for (let round = 1; round <= 5; round++) {
+      if (round > 1) await submitRepair(f);
+      await rejectRepair(f);
+    }
+    const original = f.state();
+    assert.equal(original.phase, "BLOCKED");
+    // Recreate the observed incident: root and child admissions cannot be
+    // certified through history alone, and the root is still running.
+    const uncertain = f.state();
+    uncertain.rootStopRequired = true;
+    for (const job of uncertain.jobs) {
+      job.consumed = false;
+      job.inboxConfirmed = false;
+      job.admissionUncertain = true;
+    }
+    f.data.set(f.gate.key, uncertain);
+    for (const [sessionID, history] of f.messages) {
+      f.messages.set(sessionID, history.filter(message =>
+        !uncertain.jobs.some(job => job.id === message.id)));
+    }
+    f.sessions.get("ses_root").time.idle = 0;
+    const ui = controllerTui(f);
+    for (const sessionID of f.sessions.keys()) ui.inboxes.set(sessionID, [{ id: `queued_${sessionID}` }]);
+    await ui.continue(clarification);
+    assert.deepEqual(ui.alerts, []);
+    const resumed = f.state();
+    assert.equal(resumed.phase, clarification ? "PLAN_REVIEW" : "TRIAGING");
+    assert.equal(resumed.id, original.id);
+    assert.equal(resumed.maxRounds, 6);
+    assert.equal(resumed.roundBudget, 5);
+    assert.equal(resumed.round, 5);
+    assert.equal(resumed.operatorStop, undefined);
+    assert.deepEqual(resumed.stopFailures, []);
+    assert.equal(resumed.rootStopRequired, false);
+    assert.deepEqual(resumed.findings, original.findings);
+    assert.deepEqual(resumed.plan, original.plan);
+    assert.equal(resumed.htmlReport, null);
+    assert.equal(resumed.history.filter(entry => entry.phase === "ROUND_BUDGET_EXTENDED").length, 1);
+    assert(resumed.history.some(entry => entry.phase === "ROUND_BUDGET_EXTENDED" &&
+      entry.command === "continue" && entry.additionalRounds === 1));
+    if (clarification) {
+      assert.equal(resumed.history.filter(entry => entry.clarification === clarification).length, 1);
+      assert.match(resumed.requirements, /Keep the existing API/);
+      assert.notEqual(resumed.planReview.approved, resumed.planReview.requirements);
+      await f.approvePlan();
+      assert.equal(f.state().phase, "TRIAGING");
+    } else assert.equal(resumed.requirements, original.requirements);
+    assert([...ui.inboxes.values()].every(inbox => inbox.length === 0));
+    const beforeDuplicate = f.state();
+    await ui.continue(clarification);
+    assert.deepEqual(f.state(), beforeDuplicate);
+    assert.match(ui.alerts.at(-1), /Only a blocked run/);
+  });
+}
+
+test("continue cannot extend rounds or record clarification before participant stops are confirmed", async () => {
+  const f = fixture({ maxRounds: 1 });
+  await reviewReady(f);
+  await rejectRepair(f);
+  const original = f.state();
+  f.ctx.session.interrupt = async () => { throw new Error("Stop unavailable"); };
+  const ui = controllerTui(f);
+  await ui.continue("New requirement.");
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.equal(f.state().maxRounds, 1);
+  assert.equal(f.state().requirements, original.requirements);
+  assert(!f.state().history.some(entry => entry.phase === "ROUND_BUDGET_EXTENDED"));
+  assert.match(ui.alerts[0], /Recovery is incomplete/);
+  assert(f.state().operatorStop);
+});
+
+test("a stale blocked-episode continuation cannot preempt resumed work", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  const blocked = f.state();
+  await assert.rejects(f.gate.control("ses_root", "continue", {
+    expectedBlockID: blocked.blockCause.id,
+  }), /exact native-stop confirmation/);
+  await f.gate.control("ses_root", "resume");
+  const active = f.state();
+  let preemptions = 0;
+  const interrupt = f.gate.runtime.interrupt.bind(f.gate.runtime);
+  f.gate.runtime.interrupt = (...args) => { preemptions++; return interrupt(...args); };
+  await assert.rejects(f.gate.control("ses_root", "interrupt", {
+    expectedBlockID: blocked.blockCause.id,
+  }), /blocked run changed/);
+  assert.deepEqual(f.state(), active);
+  assert.equal(preemptions, 0);
+});
+
+test("a later client pause invalidates an older continuation's exact stop token", async () => {
+  const f = fixture({ maxRounds: 1 });
+  await reviewReady(f);
+  await rejectRepair(f);
+  const before = f.state();
+  const a = controllerTui(f);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const rpc = a.client.rpc;
+  a.client.rpc = (...args) => {
+    const api = rpc(...args);
+    return { ...api, confirm: async input => {
+      entered.resolve();
+      await release.promise;
+      return api.confirm(input);
+    } };
+  };
+  const continuing = a.continue("Old clarification");
+  await entered.promise;
+  const b = controllerTui(f);
+  await b.interrupt();
+  assert.deepEqual(b.alerts, []);
+  assert.equal(f.state().operatorStop, undefined);
+  release.resolve();
+  await continuing;
+  assert.match(a.alerts[0], /run or operator stop changed/);
+  assert.equal(f.state().maxRounds, 1);
+  assert.equal(f.state().requirements, before.requirements);
+  assert.equal(f.state().phase, "BLOCKED");
+});
+
+test("a later confirmed pause supersedes a continuation still waiting for its first stop token", async () => {
+  const f = fixture({ maxRounds: 1 });
+  await reviewReady(f);
+  await rejectRepair(f);
+  const before = f.state();
+  const a = controllerTui(f);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const rpc = a.client.rpc;
+  const get = f.ctx.session.get;
+  a.client.rpc = (...args) => {
+    const api = rpc(...args);
+    return { ...api, control: input => {
+      f.ctx.session.get = async request => {
+        f.ctx.session.get = get;
+        entered.resolve();
+        await release.promise;
+        return get(request);
+      };
+      return api.control(input);
+    } };
+  };
+  const continuing = a.continue("Obsolete clarification.");
+  await entered.promise;
+  const b = controllerTui(f);
+  await b.interrupt();
+  assert.deepEqual(b.alerts, []);
+  assert.equal(f.state().blockCause.id, before.blockCause.id);
+  assert.equal(f.state().operatorStop, undefined);
+  assert(f.state().stopRevision > (before.stopRevision ?? 0));
+  release.resolve();
+  await continuing;
+  assert.match(a.alerts[0], /later stop superseded/);
+  assert.equal(f.state().requirements, before.requirements);
+  assert.equal(f.state().maxRounds, 1);
+  assert.equal(f.state().phase, "BLOCKED");
+});
+
+test("preempting a stop before its control reply cannot strand an unissued native-pass lease", async () => {
+  const f = fixture();
+  await f.start();
+  const a = controllerTui(f);
+  const get = f.ctx.session.get;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let first = true;
+  f.ctx.session.get = async input => {
+    if (first && input.sessionID === f.state().sessions.builder && f.state().operatorStop) {
+      first = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return get(input);
+  };
+  const stopping = a.interrupt();
+  await entered.promise;
+  assert.deepEqual(f.state().operatorStop.nativeStops, []);
+  const b = controllerTui(f);
+  await b.interrupt();
+  await stopping;
+  release.resolve();
+  assert.deepEqual(b.alerts, []);
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.equal(f.state().operatorStop, undefined);
+  assert(a.alerts.some(message => /cancelled by the user/.test(message)));
+});
+
+test("native confirmation requires explicit reservation after the control receipt", async () => {
+  const f = fixture();
+  await f.start();
+  let handlers;
+  registerOperator({ rpc: { register: (_, methods) => { handlers = methods; } } }, f.gate, operatorDefinition);
+  const context = { error: (_, message) => { throw new Error(message); } };
+  const receipt = await handlers.control({ runID: f.state().id, action: "interrupt", protocolVersion: 2 }, context);
+  const operationID = receipt.operatorStop.id;
+  assert.deepEqual(receipt.operatorStop.nativeStops, []);
+  const input = {
+    runID: receipt.runID, operationID, rootInboxEmpty: true, participantInboxesEmpty: true,
+  };
+  await assert.rejects(handlers.confirm(input, context), /native stop pass was not reserved/);
+  const reservation = { runID: receipt.runID, operationID };
+  await handlers.beginStop(reservation, context);
+  await handlers.beginStop(reservation, context);
+  assert.deepEqual(f.state().operatorStop.nativeStops, [operationID]);
+  await handlers.finishStop({ runID: receipt.runID, operationID, requestsSettled: true }, context);
+  await assert.rejects(handlers.beginStop(reservation, context), /already settled/);
+  assert.deepEqual(f.state().operatorStop.nativeStops, []);
+  await f.ctx.session.interrupt({ sessionID: "ses_root", resume: false });
+  await handlers.confirm(input, context);
+  assert.equal(f.state().operatorStop, undefined);
+});
+
+test("cooperative recovery does not permanently register rejected or already-cancelled external input", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  // The host may reject later hooks or cancel this item without delivering it.
+  // No strict pre-enqueue registry remains to mistake that absence for a leak.
+  await f.gate.externalPrompt(f.state().sessions.builder, "msg_never_delivered", { text: "External input" });
+  const ui = controllerTui(f);
+  await ui.continue();
+  assert.deepEqual(ui.alerts, []);
+  assert.equal(f.state().phase, "BUILDING");
+});
+
+for (const initiallyBlocked of [false, true]) {
+  test(`the TUI interrupt preempts a wedged operation at the selected revision (${initiallyBlocked ? "blocked" : "active"})`, async () => {
+    const f = fixture({ operationTimeout: 1000 });
+    await f.start();
+    if (initiallyBlocked) await f.gate.control("ses_root", "interrupt");
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    f.ctx.permission.assert = async () => { entered.resolve(); await release.promise; };
+    const waiting = f.gate.locked(() => f.gate.ctx.permission.assert({ action: "synthetic" }));
+    const rejected = assert.rejects(waiting, /cancelled by the user/);
+    await entered.promise;
+    const ui = controllerTui(f);
+    await ui.interrupt();
+    await rejected;
+    release.resolve();
+    assert.deepEqual(ui.alerts, []);
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.equal(f.state().operatorStop, undefined);
+  });
+}
+
+test("a guarded continuation stop rejects a switched root before mutating the run", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  const before = f.state();
+  f.sessions.get("ses_root").agent = "build";
+  const operator = testOperator(f);
+  await assert.rejects(operator.control("interrupt", {
+    expectedBlockID: before.blockCause.id, expectedStopRevision: before.stopRevision, continueAfterStop: true,
+  }), /back to Orchestrator/);
+  assert.deepEqual(f.state(), before);
+});
+
+test("a pending server interrupt prevents TUI reuse even when later native interrupts succeed", async () => {
+  const f = fixture({ operationTimeout: 10 });
+  await f.start();
+  const raw = f.ctx.session.interrupt;
+  const release = Promise.withResolvers();
+  let held = false;
+  f.ctx.session.interrupt = async input => {
+    if (!held && input.sessionID !== "ses_root") {
+      held = true;
+      await release.promise;
+    }
+    return raw(input);
+  };
+  await f.gate.control("ses_root", "interrupt");
+  assert(held);
+  assert(f.gate.runtime.pending(f.state().sessions.builder).includes("session.interrupt"));
+  const ui = controllerTui(f);
+  await ui.continue();
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.match(ui.alerts[0], /Admissions were pending/);
+  release.resolve();
+  await release.promise;
+  await Promise.resolve();
+  await ui.continue();
+  assert.equal(f.state().phase, "BUILDING");
+});
+
+test("a gateway timeout cannot release a native stop lease or permit a successful retry to resume", async () => {
+  const f = fixture({ maxRounds: 1 });
+  await reviewReady(f);
+  await rejectRepair(f);
+  const ui = controllerTui(f);
+  const raw = ui.client.session.interrupt;
+  let first = true;
+  let lateInterrupt;
+  ui.client.session.interrupt = async input => {
+    if (first && input.sessionID === "ses_root") {
+      first = false;
+      lateInterrupt = () => raw(input);
+      throw Object.assign(new Error("Upstream request still running"), { status: 504 });
+    }
+    return raw(input);
+  };
+  await ui.continue("Do not lose this clarification");
+  const firstToken = f.state().operatorStop.id;
+  assert(f.state().operatorStop.nativeStops.includes(firstToken));
+  await ui.continue("Do not lose this clarification");
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.equal(f.state().maxRounds, 1);
+  assert(f.state().operatorStop.nativeStops.includes(firstToken));
+  assert(!f.state().requirements.includes("Do not lose this clarification"));
+  await lateInterrupt();
+  assert.equal(f.state().phase, "BLOCKED");
+});
+
+test("atomic native confirmation does not issue more server interrupts before new work", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  const raw = f.ctx.session.interrupt;
+  let confirming = false;
+  f.ctx.session.interrupt = input => {
+    assert(!confirming, "confirmation must only verify already-stopped participants");
+    return raw(input);
+  };
+  const ui = controllerTui(f);
+  const rpc = ui.client.rpc;
+  ui.client.rpc = (...args) => {
+    const api = rpc(...args);
+    return { ...api, confirm: input => { confirming = true; return api.confirm(input); } };
+  };
+  await ui.continue();
+  assert.deepEqual(ui.alerts, []);
+  assert.equal(f.state().phase, "BUILDING");
+});
+
+test("the default allowance is eight and a resume before exhaustion does not renew it", async () => {
+  const f = fixture();
+  await f.start();
+  assert.equal(f.state().maxRounds, 8);
+  assert.equal(f.state().roundBudget, 8);
+  await f.gate.control("ses_root", "interrupt");
+  await f.gate.control("ses_root", "resume");
+  assert.equal(f.state().maxRounds, 8);
+  assert.equal(f.state().roundBudget, 8);
+  assert(!f.state().history.some(entry => entry.phase === "ROUND_BUDGET_EXTENDED"));
+});
+
+test("explicit resumes renew full enrolled allowances, preserving findings and review history", async () => {
+  const f = fixture({ maxRounds: 2 });
+  await reviewReady(f);
+  const original = f.state();
+  for (let round = 1; round <= 6; round++) {
+    if (round > 1) await submitRepair(f);
+    await rejectRepair(f);
+    assert.equal(f.state().round, round);
+    assert.equal(f.state().htmlReport, null);
+    if (round % 2) {
+      assert.equal(f.state().phase, "TRIAGING");
+      continue;
+    }
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.equal(f.state().maxRounds, round);
+    const before = f.state();
+    const deliveries = f.deliveries.size;
+    // Changing live options cannot change the enrolled allowance on recovery.
+    await f.restart({ maxRounds: 10 }).reconcile();
+    assert.equal(f.state().phase, "BLOCKED");
+    assert.equal(f.state().maxRounds, round);
+    assert.equal(f.deliveries.size, deliveries);
+    await f.gate.control("ses_root", "resume");
+    const resumed = f.state();
+    assert.equal(resumed.phase, "TRIAGING");
+    assert.equal(resumed.id, original.id);
+    assert.equal(resumed.round, round);
+    assert.equal(resumed.maxRounds, round + 2);
+    assert.equal(resumed.roundBudget, 2);
+    assert.equal(resumed.subagentRetriesUsed, before.subagentRetriesUsed);
+    assert.deepEqual(resumed.plan, original.plan);
+    assert.deepEqual(resumed.findings, before.findings);
+    assert.deepEqual(resumed.reports, before.reports);
+    assert.deepEqual(resumed.history.slice(0, before.history.length), before.history);
+    assert.deepEqual(contextDocument(resumed, "history", "orchestrator").events
+      .filter(entry => entry.phase === "ROUND_BUDGET_EXTENDED").at(-1), {
+      at: resumed.history.findLast(entry => entry.phase === "ROUND_BUDGET_EXTENDED").at,
+      phase: "ROUND_BUDGET_EXTENDED", round,
+      previousMaxRounds: round, maxRounds: round + 2, roundBudget: 2,
+    });
+    await assert.rejects(f.gate.control("ses_root", "resume"), /Only a blocked run/);
+    assert.equal(f.state().maxRounds, round + 2);
+  }
+  await submitRepair(f);
+  await assert.rejects(f.tool("report", reportInput(f), reviewers[0]), /open findings/);
+  await f.tool("report", reportInput(f, {
+    decisions: [{ findingID: f.state().findings[0].id, outcome: "resolved",
+      reason: "Verified the reproduction and the regression test." }],
+  }), reviewers[0]);
+  assert.equal(f.state().phase, "REVIEWING");
+  assert.equal(f.state().htmlReport, null);
+  await approveReviewers(f, reviewers.slice(1));
+  assert.equal(f.state().phase, "APPROVED");
+  assert(f.state().htmlReport.path);
+  assert.equal(f.state().round, 7);
+  assert.equal(reviewRounds(f.state()).length, 7);
+});
+
+test("a saved five-round run adopts the current eight-round allowance on exhausted resume", async () => {
+  const f = fixture({ maxRounds: 5 });
+  await reviewReady(f);
+  for (let round = 1; round <= 5; round++) {
+    if (round > 1) await submitRepair(f);
+    await rejectRepair(f);
+  }
+  const legacy = f.state();
+  assert.equal(legacy.phase, "BLOCKED");
+  delete legacy.roundBudget;
+  f.data.set(f.gate.key, legacy);
+  await f.restart({ maxRounds: undefined }).control("ses_root", "resume");
+  assert.equal(f.state().phase, "TRIAGING");
+  assert.equal(f.state().round, 5);
+  assert.equal(f.state().maxRounds, 13);
+  assert.equal(f.state().roundBudget, 8);
+  await f.restart({ maxRounds: 3 }).reconcile();
+  assert.equal(f.state().roundBudget, 8);
+  assert.equal(f.state().maxRounds, 13);
+});
+
+for (const blocker of ["identity", "operator-stop", "participant-stop", "cancelled"]) {
+  test(`round renewal cannot bypass ${blocker}`, async () => {
+    const f = fixture({ maxRounds: 1 });
+    await reviewReady(f);
+    await rejectRepair(f);
+    const blocked = f.state();
+    let sessionID = "ses_root";
+    let expected;
+    if (blocker === "identity") {
+      sessionID = blocked.sessions.builder;
+      expected = /cannot perform/;
+    } else if (blocker === "operator-stop") {
+      blocked.operatorStop = { id: "stop_pending" };
+      f.data.set(f.gate.key, blocked);
+      expected = /awaiting confirmation/;
+    } else if (blocker === "participant-stop") {
+      f.ctx.session.interrupt = async () => { throw new Error("Stop unavailable"); };
+      expected = /could not be confirmed stopped/;
+    } else {
+      await f.gate.control("ses_root", "cancel");
+      expected = /Only a blocked run/;
+    }
+    const deliveries = f.deliveries.size;
+    await assert.rejects(f.gate.control(sessionID, "resume"), expected);
+    assert.equal(f.state().maxRounds, 1);
+    assert(!f.state().history.some(entry => entry.phase === "ROUND_BUDGET_EXTENDED"));
+    assert.equal(f.deliveries.size, deliveries);
+  });
+}
 
 for (const phase of [
   "PLAN_REVIEW", "CLARIFYING", "BUILDING", "REVIEWING", "REPORTING", "BLOCKED", "APPROVED", "CANCELLED",
@@ -4093,6 +4625,55 @@ test("a cancellation authorized for an old run cannot preempt replacement enroll
   assert.equal(f.state().phase, "PLAN_REVIEW");
 });
 
+test("archiving the old run does not rebind replacement enrollment to an old cancellation", async () => {
+  const f = fixture({ autoPlan: false });
+  await f.start();
+  await f.gate.control("ses_root", "cancel");
+  const original = f.state().id;
+  const authorized = Promise.withResolvers();
+  const releaseAuthorization = Promise.withResolvers();
+  const get = f.ctx.session.get;
+  f.ctx.session.get = async input => {
+    if (input.sessionID === "ses_root") {
+      authorized.resolve();
+      await releaseAuthorization.promise;
+    }
+    return get(input);
+  };
+  const oldCancellation = f.gate.control("ses_root", "cancel");
+  const rejected = assert.rejects(oldCancellation, /run changed/);
+  await authorized.promise;
+  f.sessions.set("ses_replacement", {
+    id: "ses_replacement", agent: "orchestrator", location: { directory: "/repo" }, time: {},
+  });
+  f.messages.set("ses_replacement", []);
+  const archiving = Promise.withResolvers();
+  const releaseArchive = Promise.withResolvers();
+  const set = f.ctx.storage.set;
+  f.ctx.storage.set = async (key, value) => {
+    if (key === `${f.gate.key}/${original}`) {
+      archiving.resolve();
+      await releaseArchive.promise;
+    }
+    return set(key, value);
+  };
+  const replacement = f.gate.start("ses_replacement", "New task", {}, "PLAN.md");
+  await archiving.promise;
+  const attempted = Promise.withResolvers();
+  const interrupt = f.gate.runtime.interrupt.bind(f.gate.runtime);
+  f.gate.runtime.interrupt = (...args) => {
+    const result = interrupt(...args);
+    attempted.resolve(result);
+    return result;
+  };
+  releaseAuthorization.resolve();
+  assert.equal(await attempted.promise, false);
+  releaseArchive.resolve();
+  await replacement;
+  await rejected;
+  assert.notEqual(f.state().id, original);
+  assert.equal(f.state().root, "ses_replacement");
+});
 test("operator stop leases prevent run reuse until an exact, verified confirmation", async () => {
   const f = fixture();
   await f.start();
@@ -4344,19 +4925,42 @@ test("missing report deadline can resume reporting without spending another code
   await f.gate.reconcile();
   assert.equal(f.state().phase, "BLOCKED");
   assert.match(f.state().reason, /reporting exceeded/);
-  const blocked = f.state();
-  await assert.rejects(f.gate.control("ses_root", "resume", {
-    prompt: { text: "Also validate empty inputs." },
-  }), /Round limit reached/);
-  assert.deepEqual(f.state(), blocked, "a rejected clarification must not alter the saved run");
   await f.gate.control("ses_root", "resume");
   assert.equal(f.state().phase, "REPORTING");
   assert.equal(f.state().round, 1);
+  assert.equal(f.state().maxRounds, 1);
+  assert(!f.state().history.some(entry => entry.phase === "ROUND_BUDGET_EXTENDED"));
   assert.notEqual(f.state().reportRequest.id, old.request);
   await assert.rejects(f.tool("report_html", old), /Stale HTML/);
   await f.tool("report_html", htmlInput(f));
   assert.equal(f.state().phase, "APPROVED");
   assert.equal(f.state().jobs.filter(job => job.role === "builder").length, 1);
+});
+
+test("a clarification at the final reporting round renews the allowance and requires new reviews", async () => {
+  const f = fixture({ autoReport: false, maxRounds: 1 });
+  await reportingReady(f);
+  const old = htmlInput(f);
+  f.advance(31 * 60 * 1000);
+  await f.gate.reconcile();
+  await f.gate.control("ses_root", "resume", {
+    prompt: { text: "Also validate empty inputs." },
+  });
+  assert.equal(f.state().phase, "PLAN_REVIEW");
+  assert.equal(f.state().maxRounds, 2);
+  assert.match(f.state().requirements, /Also validate empty inputs/);
+  await assert.rejects(f.tool("report_html", old), /not accepting an HTML report/);
+  await f.approvePlan();
+  assert.equal(f.state().phase, "BUILDING");
+  assert.deepEqual(f.state().reports, {});
+  assert.equal(f.state().htmlReport, null);
+  await f.tool("candidate", candidateInput(), "builder");
+  assert.equal(f.state().round, 2);
+  await f.finish("builder");
+  await approveReviewers(f);
+  assert.equal(f.state().phase, "REPORTING");
+  await f.tool("report_html", htmlInput(f));
+  assert.equal(f.state().phase, "APPROVED");
 });
 
 test("new requirements during reporting cannot reuse the previous review approvals", async () => {

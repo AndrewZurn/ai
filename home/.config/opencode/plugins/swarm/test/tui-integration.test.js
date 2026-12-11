@@ -1,0 +1,261 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const exec = promisify(execFile);
+
+// Opt-in. Uses only an installed binary, Python's standard-library PTY, an
+// isolated HOME/database, and a loopback server. A synthetic context hook keeps
+// the root busy without ever calling a model or starting a shell process.
+// No providers, package installs, real credentials, or shared-service requests.
+test("the real TUI discovers recovery commands and parses clarification while the root is busy", {
+  skip: process.env.SWARM_TUI_INTEGRATION !== "1", timeout: 90_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-tui-live-")));
+  const home = path.join(directory, "home");
+  const project = path.join(directory, "project");
+  const plugin = path.join(project, "swarm");
+  const monitor = path.join(project, "monitor");
+  const config = path.join(home, ".config/opencode");
+  await fs.mkdir(config, { recursive: true });
+  await fs.mkdir(monitor, { recursive: true });
+  await fs.cp(fileURLToPath(new URL("../", import.meta.url)), plugin, { recursive: true });
+  execFileSync("git", ["init", "-q", project]);
+  // Keep the production package export and TUI entrypoint byte-for-byte.
+  // Replace only server behavior: declining a dialog must never call control.
+  await fs.writeFile(path.join(plugin, "index.ts"), `
+import { Model, Plugin, Provider } from "@opencode/plugin";
+import { Rpc } from "@opencode/plugin/rpc";
+import fs from "node:fs/promises";
+import { operatorDefinition } from "./lib/operator-protocol.js";
+export default Plugin.define({
+  id: "swarm-smoke",
+  async setup(ctx) {
+    const providerID = Provider.ID.make("swarm-smoke");
+    const modelID = Model.ID.make("synthetic");
+    await ctx.provider.transform(editor => {
+      for (const entry of editor.list()) editor.remove(entry.provider.id);
+      const model = Model.Info.default(providerID, modelID);
+      model.limit.context = 128000;
+      model.limit.output = 4096;
+      editor.add({
+        info: { ...Provider.Info.empty(providerID), activation: "enabled",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "http://127.0.0.1:1/v1" } },
+        models: [model],
+      });
+    });
+    await ctx.model.transform(editor => editor.default.set(providerID, modelID));
+    await ctx.session.hook("context", async () => {
+      await fs.writeFile(${JSON.stringify(path.join(project, "context-entered"))}, "busy");
+      await new Promise(() => {});
+    });
+    await ctx.session.hook("title", event => { event.result = { title: "Swarm smoke" }; });
+    const methods = Object.fromEntries(Object.keys(operatorDefinition.methods).map(name => [name, async () => {
+      await fs.appendFile(${JSON.stringify(path.join(project, "calls.jsonl"))}, JSON.stringify({name}) + "\\n");
+      if (name !== "inspect") throw new Error("Declined recovery must never mutate");
+      const root = JSON.parse(await fs.readFile(${JSON.stringify(path.join(project, "root.json"))}, "utf8"));
+      return { runID: "run_smoke", root: root.id, phase: "BLOCKED", blockID: "block_smoke", stopRevision: 0, protocolVersion: 2,
+        round: 5, maxRounds: 5, sessions: [], stopFailures: [] };
+    }]));
+    await ctx.rpc.register(Rpc.define(operatorDefinition), methods);
+  }
+});
+`);
+  await fs.writeFile(path.join(monitor, "package.json"), JSON.stringify({
+    name: "swarm-tui-smoke-monitor", type: "module", exports: { "./tui": "./tui.ts" },
+  }));
+  await fs.writeFile(path.join(monitor, "tui.ts"), `
+import { Plugin } from "@opencode/plugin/tui";
+import { Rpc } from "@opencode/plugin/rpc";
+import fs from "node:fs/promises";
+import { operatorDefinition } from "../swarm/lib/operator-protocol.js";
+import { clientRecoveryAPI } from "../swarm/lib/tui-controls.js";
+export default Plugin.define({ id: "swarm-smoke.monitor", setup(ctx) {
+  const timer = setInterval(async () => {
+    const commands = ctx.keymap.commands().map(command => command.id);
+    if (!commands.includes("swarm.continue") || !commands.includes("swarm.interrupt") ||
+        ctx.ui.router.current().type !== "session") return;
+    clearInterval(timer);
+    const sessionID = ctx.ui.router.current().sessionID;
+    const shapes = {
+      session: await ctx.client.session.get({ sessionID }),
+      children: await ctx.client.session.list({ parentID: sessionID, limit: 100 }),
+      inbox: await ctx.client.session.inbox.list({ sessionID }),
+    };
+    // Exercise native mutation argument encoding only on a separate idle test
+    // session. The busy root and both declined command paths remain untouched.
+    const probe = await ctx.client.session.create({ agent: "orchestrator" });
+    await ctx.client.session.prompt({ sessionID: probe.id, text: "Queued adapter probe", resume: false });
+    const adapter = clientRecoveryAPI(ctx.client, Rpc.define(operatorDefinition), shapes.session.location);
+    const queued = await adapter.listInbox(probe.id);
+    for (const item of queued) await adapter.cancelInbox(probe.id, item.id);
+    await adapter.interruptSession(probe.id);
+    shapes.adapter = { before: queued.length, after: await adapter.listInbox(probe.id),
+      session: await adapter.getSession(probe.id), children: await adapter.listChildren(sessionID) };
+    await fs.writeFile(${JSON.stringify(path.join(project, "native-shapes.json"))}, JSON.stringify(shapes));
+    await fs.writeFile(${JSON.stringify(path.join(project, "ready.json"))}, JSON.stringify(commands));
+  }, 50);
+  return () => clearInterval(timer);
+} });
+`);
+  await fs.writeFile(path.join(config, "opencode.json"), JSON.stringify({ update: "disable" }));
+  await fs.writeFile(path.join(config, "cli.json"), JSON.stringify({ plugins: [monitor] }));
+  await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify({
+    plugins: ["./swarm"], snapshots: false,
+    agents: { orchestrator: { mode: "primary" } },
+  }));
+  const env = {
+    PATH: process.env.PATH, HOME: home, TMPDIR: directory, TERM: "xterm-256color",
+    XDG_CONFIG_HOME: path.join(home, ".config"), XDG_DATA_HOME: path.join(home, ".local/share"),
+    XDG_CACHE_HOME: path.join(home, ".cache"), XDG_STATE_HOME: path.join(home, ".local/state"),
+    OPENCODE_DB: path.join(directory, "opencode.db"),
+  };
+  const binary = process.env.SWARM_OPENCODE_BIN ?? "opencode2";
+  const reservation = net.createServer();
+  reservation.listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const port = reservation.address().port;
+  await new Promise(resolve => reservation.close(resolve));
+  const url = `http://127.0.0.1:${port}`;
+  const server = spawn(binary, ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
+    cwd: project, env, stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  let password;
+  let root;
+  for (const stream of [server.stdout, server.stderr]) stream.on("data", chunk => {
+    output = (output + chunk).slice(-8000);
+    password = output.match(/server password (\S+)/)?.[1] ?? password;
+  });
+  async function api(method, endpoint, data, timeout = 5000) {
+    const args = ["api", method, endpoint, "--server", url];
+    if (data !== undefined) args.push("--data", JSON.stringify(data));
+    const { stdout } = await exec(binary, args, {
+      cwd: project, env: { ...env, OPENCODE_PASSWORD: password }, timeout,
+    });
+    return stdout.trim() ? JSON.parse(stdout) : null;
+  }
+  t.after(async () => {
+    if (root) await api("post", `/api/session/${root.id}/interrupt?resume=false`).catch(() => {});
+    if (server.exitCode === null && server.signalCode === null) {
+      const exited = once(server, "exit");
+      server.kill("SIGTERM");
+      const kill = setTimeout(() => server.kill("SIGKILL"), 5000);
+      try { await exited; } finally { clearTimeout(kill); }
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    if (password) try { await api("get", "/api/info"); break; } catch {}
+    assert.equal(server.exitCode, null, output.replace(/server password \S+/g, "server password [redacted]"));
+    await delay(100);
+  }
+  assert(password, "isolated service must become ready");
+  root = (await api("post", "/api/session", { agent: "orchestrator" })).data;
+  await fs.writeFile(path.join(project, "root.json"), JSON.stringify(root));
+  await api("post", `/api/session/${root.id}/prompt`, { text: "Synthetic busy root: do not call a model." });
+  let busy;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    busy = (await api("get", `/api/session/${root.id}`)).data;
+    const inContext = await fs.stat(path.join(project, "context-entered")).then(() => true, () => false);
+    if (inContext && busy.time.busy > (busy.time.idle ?? 0)) break;
+    await delay(50);
+  }
+  assert(busy.time.busy > (busy.time.idle ?? 0), "synthetic root must be busy before submitting slash commands");
+  await fs.stat(path.join(project, "context-entered"));
+  const driver = `
+import errno, fcntl, json, os, pty, re, select, signal, struct, subprocess, sys, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 140, 0, 0))
+child = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+os.close(slave)
+output = b""
+stage = 0
+sent = 0
+deadline = time.monotonic() + 35
+try:
+  while time.monotonic() < deadline:
+    readable, _, _ = select.select([master], [], [], 0.05)
+    if readable:
+      try:
+        data = os.read(master, 65536)
+        if not data: break
+        output += data
+      except OSError as error:
+        if error.errno == errno.EIO: break
+        raise
+    text = re.sub(rb"\\x1b\\[[0-?]*[ -/]*[@-~]", b"", output)
+    if stage == 0 and os.path.exists("ready.json"):
+      os.write(master, b"\\x15/swarm-continue preserve-smoke-contract.")
+      sent = time.monotonic()
+      stage = 0.5
+    elif stage == 0.5 and time.monotonic() - sent > 0.3:
+      os.write(master, b"\\r")
+      stage = 1
+    elif stage == 1 and b"Continue swarm?" in text:
+      # Search only text rendered after the dialog title. The command echo
+      # already contains the argument, so it cannot prove argument delivery.
+      dialog = text.split(b"Continue swarm?", 1)[1]
+      if b"clarification" not in dialog or b"preserve-smoke-contract." not in dialog:
+        continue
+      os.write(master, b"\\x1b")
+      sent = time.monotonic()
+      stage = 2
+    elif stage == 2 and time.monotonic() - sent > 0.5:
+      os.write(master, b"\\x15/swarm-interrupt")
+      sent = time.monotonic()
+      stage = 2.5
+    elif stage == 2.5 and time.monotonic() - sent > 0.3:
+      os.write(master, b"\\r")
+      stage = 3
+    elif stage == 3 and b"Interrupt swarm?" in text:
+      os.write(master, b"\\x1b")
+      sent = time.monotonic()
+      stage = 4
+    elif stage == 4 and time.monotonic() - sent > 0.5:
+      print(json.dumps({"stage": stage}))
+      break
+    if child.poll() is not None: break
+  else: pass
+  if stage != 4:
+    print(json.dumps({"stage": stage, "output": re.sub(rb" {2,}", b" ", text)[:12000].decode("utf8", "replace"),
+      "calls": open("calls.jsonl").read() if os.path.exists("calls.jsonl") else "none"}))
+    sys.exit(1)
+finally:
+  child.terminate()
+  try: child.wait(timeout=5)
+  except subprocess.TimeoutExpired:
+    child.kill()
+    child.wait()
+  os.close(master)
+`;
+  const result = await exec("python3", ["-c", driver, binary, "--server", url, "--session", root.id, project], {
+    cwd: project, env: { ...env, OPENCODE_PASSWORD: password }, timeout: 45_000, maxBuffer: 1024 * 1024,
+  }).catch(error => assert.fail(error.stdout || error.message));
+  assert.equal(JSON.parse(result.stdout).stage, 4);
+  const shapes = JSON.parse(await fs.readFile(path.join(project, "native-shapes.json"), "utf8"));
+  assert.equal(shapes.session.agent, "orchestrator");
+  assert(Array.isArray(shapes.children.data), "native session.list must return a page");
+  assert(Array.isArray(shapes.inbox), "native inbox.list must return an array");
+  assert.equal(shapes.adapter.before, 1);
+  assert.deepEqual(shapes.adapter.after, []);
+  assert.equal(shapes.adapter.session.agent, "orchestrator");
+  assert(Array.isArray(shapes.adapter.children.data));
+  const methods = (await fs.readFile(path.join(project, "calls.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert(methods.length >= 2);
+  assert(methods.every(call => call.name === "inspect"), "declining native TUI dialogs must not call any mutation RPC");
+  const after = (await api("get", `/api/session/${root.id}`)).data;
+  assert(after.time.busy > (after.time.idle ?? 0), "declined commands must not interrupt the busy root");
+  assert.equal(after.time.busy, busy.time.busy);
+  assert.deepEqual(after.time.idle, busy.time.idle);
+});

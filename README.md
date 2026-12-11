@@ -305,7 +305,16 @@ saved text/hash throughout execution, recovery and resume. Source-file changes
 do not refresh requirements. To adopt a revised plan, cancel an unfinished run
 and explicitly start a new `/swarm --plan <path>` run.
 Use `/swarm-status`, `/swarm-resume`, and `/swarm-cancel` to inspect or control
-the run. Status, resume, and handoffs reuse compact views of one durable ledger;
+the run. In the TUI, `/swarm-continue [clarification]` handles confirmed root/child
+stops and empty-inbox checks, then continues the same blocked run. It asks before
+cancelling queued input and grants one extra round at the review limit.
+Clarification text is saved and sent to plan review before work restarts.
+Recovery is cooperative: do not submit input, switch agents, cancel inbox items,
+or start other work in those sessions until the command finishes.
+Use `/swarm-interrupt` to pause safely without continuing. Both commands run
+outside agent turns, including while the orchestrator is busy; load them with
+`/reload`. Existing `/swarm-resume` full-allowance renewal behavior is unchanged.
+Status, resume, and handoffs reuse compact views of one durable ledger;
 agents retrieve full requirements and evidence in bounded `swarm_context` pages.
 The complete audit ledger and integrity manifests stay out of chat.
 After implementation starts and before completion, new user input blocks

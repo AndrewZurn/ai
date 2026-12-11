@@ -86,6 +86,8 @@ export function contextReference(run) {
 }
 
 function nextAction(run, role, assignment) {
+  if (run.phase === "BLOCKED" && run.round >= run.maxRounds)
+    return `Round ${run.round} of ${run.maxRounds} reached. Use /swarm-continue [clarification] in the TUI to confirm stops and grant one extra round, or /swarm-resume to grant another full round allowance. Findings and required reviews are preserved.`;
   if (["BLOCKED", "CANCELLED"].includes(run.phase))
     return "Report the blocker or cancellation. Only an explicit user resume can restart a blocked run.";
   if (run.phase === "APPROVED") return "Report the approved candidate and HTML path; mention browser failures.";
@@ -123,6 +125,7 @@ export function statusView(run, role = "orchestrator", assignment = false) {
   const owned = findings.filter(finding => ownsAll(role) || finding.reviewer === role);
   return {
     id: run.id, phase: run.phase, round: run.round, maxRounds: run.maxRounds,
+    roundBudget: run.roundBudget ?? null, roundsRemaining: Math.max(0, run.maxRounds - run.round),
     subagentRetries: { used: run.subagentRetriesUsed ?? 0, max: run.maxSubagentRetries ?? 0 },
     title: previewOrNull(run.title, 240),
     titleError: previewOrNull(run.titleError, 240),
@@ -196,7 +199,8 @@ export function acknowledgment(run, operation, role) {
   return {
     operation,
     ...pick(statusView(run, role), [
-      "id", "phase", "round", "contextRef", "requiredReviewers", "reviewerCount", "moreReviewers",
+      "id", "phase", "round", "maxRounds", "roundBudget", "roundsRemaining",
+      "contextRef", "requiredReviewers", "reviewerCount", "moreReviewers",
       "reason", "reportError", "blockCause", "htmlReport", "nextAction",
       "planReadFailure", "subagentRetries",
     ]),
@@ -219,6 +223,7 @@ export function contextDocument(run, section, role) {
     case "candidate": return candidateView(run.candidate);
     case "workflow": return {
       workflow: run.workflow, requiredReviewers: requiredReviewers(run),
+      roundBudget: run.roundBudget ?? null, maxRounds: run.maxRounds,
       candidateIgnore: run.candidateIgnore ?? [],
       maxSubagentRetries: run.maxSubagentRetries ?? 0,
       reportRecoveryEnabled: run.reportRecoveryEnabled === true,
@@ -245,6 +250,7 @@ export function contextDocument(run, section, role) {
           "at", "phase", "summary", "reason", "decision", "questions", "answers", "clarification",
           "role", "dispatch", "retryDispatch", "attempt",
           "recoveryDispatch", "outcome", "submitted", "verdict",
+          "round", "previousMaxRounds", "maxRounds", "roundBudget",
         ]),
         ...(entry.phase === "SUBAGENT_RETRY"
           ? { error: pick(entry.error, ["outcome", "type", "message", "status"]) } : {}),

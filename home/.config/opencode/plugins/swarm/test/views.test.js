@@ -85,6 +85,24 @@ test("plan diagnostics are compact in status and detailed only in owner history"
   assert.equal(statusView(run).planReadFailure, null);
 });
 
+test("status explains exhausted allowances and exposes renewed budget counters", () => {
+  const run = largeRun();
+  run.phase = "BLOCKED";
+  run.roundBudget = 8;
+  let status = statusView(run);
+  assert.equal(status.roundsRemaining, 0);
+  assert.equal(status.roundBudget, 8);
+  assert.match(status.nextAction, /\/swarm-resume to grant another full round allowance/);
+  run.maxRounds = 13;
+  run.phase = "TRIAGING";
+  status = statusView(run);
+  assert.equal(status.round, 5);
+  assert.equal(status.maxRounds, 13);
+  assert.equal(status.roundsRemaining, 8);
+  assert.equal(acknowledgment(run, "triage", "orchestrator").roundsRemaining, 8);
+  assert.equal(contextDocument(run, "workflow", "orchestrator").roundBudget, 8);
+});
+
 function readAll(run, section, role = "orchestrator") {
   const pages = [];
   let cursor = "";

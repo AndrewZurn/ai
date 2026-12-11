@@ -2,6 +2,7 @@
   "name": "opencode-swarm",
   "type": "module",
   "exports": {
-    ".": "./index.ts"
+    ".": "./index.ts",
+    "./tui": "./tui.ts"
   }
 }

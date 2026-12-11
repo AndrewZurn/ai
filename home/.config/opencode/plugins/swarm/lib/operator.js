@@ -1,45 +1,8 @@
-import { choice, object, requireThat, text } from "./protocol.js";
+import { requireThat } from "./protocol.js";
 import { isBusy } from "./controller.js";
 import { randomUUID } from "node:crypto";
-
-const snapshotSchema = {
-  anyOf: [{ type: "null" }, { type: "object", additionalProperties: true }],
-};
-const string = { type: "string" };
-const errors = { conflict: object({ reason: string }) };
-
-export const operatorDefinition = {
-  id: "swarm-operator",
-  events: {},
-  methods: {
-    inspect: {
-      errors: {},
-      input: { type: "object", additionalProperties: false },
-      output: snapshotSchema,
-    },
-    control: {
-      output: snapshotSchema,
-      input: object({ runID: text, action: choice(["resume", "interrupt", "cancel"]) }),
-      errors,
-    },
-    confirm: {
-      input: object({
-        runID: string, operationID: string,
-        rootInboxEmpty: { type: "boolean", const: true },
-        participantInboxesEmpty: { type: "boolean", const: true },
-      }),
-      output: snapshotSchema,
-      errors,
-    },
-    finishStop: {
-      input: object({
-        runID: string, operationID: string, requestsSettled: { type: "boolean", const: true },
-      }),
-      output: snapshotSchema,
-      errors,
-    },
-  },
-};
+import { operatorProtocolVersion } from "./operator-protocol.js";
+export { operatorDefinition } from "./operator-protocol.js";
 
 // This is an authenticated operator surface, not an agent tool. Inspection does
 // not acquire the workflow queue, recheck candidates, or enqueue model turns.
@@ -49,9 +12,12 @@ export function registerOperator(ctx, gate, definition) {
   const view = run => {
     if (!run) return null;
     return {
-      runID: run.id, root: run.root, directory: run.directory,
+      runID: run.id, root: run.root, directory: run.directory, rootDirectory: run.location,
+      protocolVersion: operatorProtocolVersion,
       phase: run.phase, reason: run.reason ?? null, round: run.round,
       maxRounds: run.maxRounds, rootStopRequired: run.rootStopRequired ?? false,
+      blockID: run.blockCause?.id ?? null,
+      stopRevision: run.stopRevision ?? 0,
       operatorStop: run.operatorStop ?? null,
       stopFailures: run.stopFailures ?? [],
       sessions: [...new Set([run.root, ...run.jobs.map(job => job.sessionID)])].map(sessionID => ({
@@ -73,13 +39,40 @@ export function registerOperator(ctx, gate, definition) {
   };
   return ctx.rpc.register(definition, {
     inspect,
+    beginStop: handle(async (input, context) => gate.locked(async () => {
+      requireThat(gate.run?.id === input.runID && gate.run.operatorStop?.id === input.operationID,
+        "The run or operator stop changed; inspect and retry.");
+      const active = gate.run.operatorStop.nativeStops ??= [];
+      if (!active.includes(input.operationID)) {
+        requireThat(gate.run.operatorStop.nativeStarted !== true,
+          "This native stop pass already settled; start a fresh interrupt instead of replaying beginStop.");
+        requireThat(active.length < 32, "Outstanding native stop attempts need explicit completion before more retries.");
+        active.push(input.operationID);
+      }
+      gate.run.operatorStop.nativeStarted = true;
+      await gate.save();
+      return view(gate.run);
+    }, context.signal)),
     control: handle(async (input, context) => {
       requireThat(input && typeof input.runID === "string" &&
         ["resume", "interrupt", "cancel"].includes(input.action), "Invalid operator action.");
+      requireThat(input.protocolVersion === operatorProtocolVersion,
+        "Unsupported recovery protocol; reload the swarm plugin and use the updated recovery client.");
+      requireThat(input.clarification === undefined || typeof input.clarification === "string",
+        "Clarification must be text.");
+      requireThat(input.clarification === undefined || input.action === "resume",
+        "Only continuation can carry a clarification.");
+      requireThat(!input.continueAfterStop || (input.action === "interrupt" &&
+        Object.hasOwn(input, "expectedBlockID") && Number.isSafeInteger(input.expectedStopRevision)),
+      "Continuation must identify the blocked run and stop revision.");
       const run = await read(context.signal);
       requireThat(run?.id === input.runID, "The run changed; select the current run and retry.");
       const receipt = await gate.control(run.root, input.action, {
         runID: input.runID, signal: context.signal,
+        ...(input.expectedBlockID !== undefined ? { expectedBlockID: input.expectedBlockID } : {}),
+        ...(input.expectedStopRevision !== undefined ? { expectedStopRevision: input.expectedStopRevision } : {}),
+        ...(input.clarification !== undefined ? { prompt: { text: input.clarification } } : {}),
+        ...(input.continueAfterStop ? { continueAfterStop: true } : {}),
         ...(input.action === "resume" ? {} : {
           operatorID: run.operatorStop?.id ?? randomUUID(),
         }),
@@ -90,7 +83,7 @@ export function registerOperator(ctx, gate, definition) {
     }),
     finishStop: handle(async (input, context) => {
       requireThat(input.requestsSettled === true, "Native stop requests must be settled before completion.");
-      await gate.locked(async () => {
+      return gate.locked(async () => {
         requireThat(gate.run?.id === input.runID && gate.run.operatorStop,
           "The run or operator stop changed; inspect and retry.");
         // Old attempts may finish after a newer retry, but the fence stays until
@@ -98,6 +91,7 @@ export function registerOperator(ctx, gate, definition) {
         gate.run.operatorStop.nativeStops = (gate.run.operatorStop.nativeStops ?? [])
           .filter(token => token !== input.operationID);
         await gate.save();
+        return view(gate.run);
       }, context.signal);
     }),
     confirm: handle(async (input, context) => {
@@ -105,14 +99,22 @@ export function registerOperator(ctx, gate, definition) {
         "Native root inbox inspection must confirm that no queued input remains.");
       requireThat(input.participantInboxesEmpty === true,
         "Native descendant inbox inspection must confirm that no queued input remains.");
-      await gate.locked(async () => {
+      return gate.locked(async () => {
         requireThat(gate.run?.id === input.runID &&
           gate.run.operatorStop?.id === input.operationID,
         "The run or operator stop changed; inspect and retry.");
         requireThat(gate.run.operatorStop.inspectionReady === true,
           "Admissions were pending at the operator fence; retry interrupt/cancel before fresh native inbox inspection.");
+        requireThat(gate.run.operatorStop.nativeStarted === true,
+          "The native stop pass was not reserved; use the updated recovery client.");
         requireThat(!gate.run.operatorStop.nativeStops?.length,
           "Native stop attempts are still outstanding; finish them before confirmation or resume.");
+        if (input.continuation) {
+          requireThat(gate.run.operatorStop.continueAfterStop && gate.run.phase === "BLOCKED" &&
+            gate.run.operatorStop.blockID === (gate.run.blockCause?.id ?? null),
+          "This stop cannot continue the current blocked episode; retry /swarm-continue.");
+          await gate.authorize(gate.run.root, ["orchestrator"]);
+        }
         const root = await gate.ctx.session.get({ sessionID: gate.run.root });
         requireThat(!isBusy(root), "The orchestrator is still running; retry interrupt.");
         // The Promise plugin API has no inbox methods. This authenticated
@@ -121,7 +123,16 @@ export function registerOperator(ctx, gate, definition) {
         await gate.confirmParticipantStops("Participant stops are not confirmed; retry interrupt.",
           { rootInboxConfirmed: true, participantInboxesConfirmed: true });
         delete gate.run.operatorStop;
-        await gate.save();
+        if (input.continuation) {
+          await gate.resumeStopped(gate.run.root, "continue", {
+            prompt: { text: input.continuation.clarification ?? "" }, stopsConfirmed: true,
+          });
+          await gate.checkCandidate();
+          await gate.commit();
+        } else await gate.save();
+        // Keep the exact stop transaction's result; a later inspection can
+        // describe a different block or operator stop by the time it is read.
+        return view(gate.run);
       }, context.signal);
     }),
   });

@@ -156,7 +156,7 @@ export async function setup(ctx, dependencies = {}) {
         async sessionID => enrollmentFailureView(await gate.enrollmentDiagnostic(sessionID)))
       reply("swarm-status", "Inspect the current swarm run", async sessionID =>
         statusView(await gate.tool("status", {}, sessionID)))
-      reply("swarm-resume", "Resume a blocked swarm run with an optional requirement clarification",
+      reply("swarm-resume", "Resume a blocked swarm, renewing an exhausted round allowance; optionally clarify requirements",
         async (sessionID, prompt) => statusView(await gate.control(sessionID, "resume", { prompt })))
       reply("swarm-cancel", "Cancel the current swarm run", async sessionID =>
         statusView(await gate.control(sessionID, "cancel")))
