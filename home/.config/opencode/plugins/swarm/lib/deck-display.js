@@ -39,24 +39,27 @@ const runningColors = ["#42d5df", "#be98ff", "#64a9ff"];
 const lightRunningColors = ["#087c89", "#7a46ae", "#265fbe"];
 
 export function progressBar(run, state, width, now, motion, light, reportWave = null) {
+  if (state === "APPROVED") {
+    const green = light ? "#27754f" : "#49bd87";
+    return { cells: waveFrame(width, 1, 1, motion ? (now % 4200) / 4200 : null),
+      accent: green, track: green, tail: light ? "#32865b" : "#78dba5", peak: light ? "#399667" : "#acf2c8" };
+  }
   const alert = state === "BLOCKED" || state === "INPUT NEEDED";
-  const approved = state === "APPROVED";
   const cancelled = state === "CANCELLED";
   const measured = ["REVIEWING", "REVIEW_HANDOFF"].includes(run.phase) ||
     ((alert || cancelled) && !!run.candidate);
-  const moving = motion && !approved && !cancelled;
+  const moving = motion && !cancelled;
   const cycle = Math.floor(now / 3000);
   const progress = !moving ? null : alert ? scanPosition(now) : measured ? reportWave : now / 3000 - cycle;
-  const received = approved ? 1 : measured ? run.submitted : 0;
-  const cells = waveFrame(width, received, approved ? 1 : run.total, progress);
+  const cells = waveFrame(width, measured ? run.submitted : 0, run.total, progress);
   const palette = light ? lightRunningColors : runningColors;
   const activityColor = moving && !measured ? cycle : Math.max(0, run.submitted - 1);
-  const accent = approved ? "#49bd87" : cancelled ? "#808080" : state === "BLOCKED" ? "#ef5757" :
+  const accent = cancelled ? "#808080" : state === "BLOCKED" ? "#ef5757" :
     state === "INPUT NEEDED" ? "#e8b640" : palette[activityColor % 3];
   // Tint the entire alert track, including an alert before any review exists.
   const track = state === "BLOCKED" ? "#ad4646" : state === "INPUT NEEDED" ? "#ac892f" :
     !measured && !cancelled ? accent : light ? "#6c7180" : "#697388";
-  return { cells, accent, track, peak: alert || light ? accent : "#ffffff" };
+  return { cells, accent, track, tail: accent, peak: alert || light ? accent : "#ffffff" };
 }
 
 // An absent anchor follows the tail. Stable IDs keep reading position when

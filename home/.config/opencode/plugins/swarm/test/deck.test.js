@@ -229,7 +229,7 @@ test("role-specific status distinguishes the worker from the coordinator", () =>
   assert.equal(rows().audit, "Approved");
 });
 
-test("bar keeps its width and report fill; alerts scan in sync and terminal states stop", () => {
+test("bar keeps its width and report fill; alerts scan in sync and cancellation stops motion", () => {
   for (const width of [10, 64]) {
     const meter = (phase, requests = [], now = 3000, motion = true) => {
       const run = { phase, submitted: 1, total: 2, candidate: "c1" };
@@ -249,10 +249,25 @@ test("bar keeps its width and report fill; alerts scan in sync and terminal stat
       assert.equal(still.cells.filter(c => c === "fill").length, width / 2);
       assert.deepEqual(still, meter(phase, [{}], 5000, false));
     }
-    assert.ok(meter("APPROVED").cells.every(c => c === "fill"));
-    assert.equal(meter("APPROVED").accent, "#49bd87");
     assert.deepEqual(meter("CANCELLED"), meter("CANCELLED", [], 1000));
     assert.equal(meter("CANCELLED").accent, "#808080");
+  }
+});
+
+test("approval shimmers over a full green bar and stays solid with motion disabled", () => {
+  for (const width of [10, 64]) {
+    for (const light of [false, true]) {
+      const frame = (now, motion = true) => progressBar({ phase: "APPROVED" }, "APPROVED", width, now, motion, light);
+      const mid = frame(2100);
+      assert.equal(frame(0).cells.indexOf("peak"), 0);
+      assert.equal(mid.cells.indexOf("peak"), width / 2);
+      assert.equal(mid.cells[width / 2 - 1], "tail");
+      assert.ok(!mid.cells.includes("track"));
+      assert.equal(new Set([mid.accent, mid.peak, mid.tail]).size, 3);
+      assert.deepEqual(frame(4200), frame(0));
+      assert.deepEqual(frame(0, false), frame(2100, false));
+      assert.ok(frame(0, false).cells.every(cell => cell === "fill"));
+    }
   }
 });
 

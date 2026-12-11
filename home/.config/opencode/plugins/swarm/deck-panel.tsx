@@ -162,7 +162,7 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
   const waveColor = () => (ctx.themeMode === "light" ? ["#087c89", "#7a46ae", "#265fbe"] :
     ["#42d5df", "#be98ff", "#64a9ff"])[Math.max(0, (run()?.submitted ?? 0) - 1) % 3]
   const moving = createMemo(() => !!run() && props.motion && !offline() &&
-    !["APPROVED", "CANCELLED"].includes(state()) && (hasAlert() || !isReview() || reportAt() > 0))
+    state() !== "CANCELLED" && (hasAlert() || !isReview() || reportAt() > 0))
   createEffect(() => {
     const ticking = !props.compact && run()?.rows.some(row => row.active && row.startedAt && !row.endedAt)
     if (offline() || (!moving() && !ticking)) return
@@ -179,8 +179,8 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
       clock(), moving(), ctx.themeMode === "light", reportAt() ? (clock() - reportAt()) / 900 : null)
   })
   const bar = () => <text><Index each={meter()?.cells}>{cell =>
-    <span fg={cell() === "track" ? meter()!.track : cell() === "peak" ? meter()!.peak : meter()!.accent}>
-      {cell() === "track" ? "─" : cell() === "peak" ? "█" : cell() === "tail" ? "▓" : "━"}
+    <span style={{ fg: cell() === "fill" ? meter()!.accent : meter()![cell()] }}>
+      {state() === "APPROVED" ? "━" : cell() === "track" ? "─" : cell() === "peak" ? "█" : cell() === "tail" ? "▓" : "━"}
     </span>
   }</Index></text>
   async function openSession(id?: string | null) {
@@ -276,15 +276,16 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
       { bind: "return", run: () => activate() }, { bind: "escape", run: () => ctx.ui.panel.close() },
     ] }))
   }
+  const coloredRails = () => hasAlert() || state() === "APPROVED"
+  const scanning = () => coloredRails() && moving()
+  const railBorder = () => coloredRails() && !scanning() ? meter()!.accent : ctx.theme.text.weak
   const rail = () => <box width={1} flexShrink={0} flexDirection="column">
-    <box flexGrow={hasAlert() && props.motion ? scanPosition(clock()) : 1} border={["left"]}
-      borderColor={hasAlert() && !props.motion ? color() : ctx.theme.text.weak} />
-    <Show when={hasAlert() && props.motion}><text fg={color()}>
-      <span fg={state() === "BLOCKED" ? "#b14444" : "#a88839"}>{"│\n"}</span>
-      {"┃\n┃\n"}<span fg={state() === "BLOCKED" ? "#b14444" : "#a88839"}>│</span>
+    <box flexGrow={scanning() ? scanPosition(clock()) : 1} border={["left"]} borderColor={railBorder()} />
+    <Show when={scanning()}><text fg={state() === "APPROVED" ? meter()!.peak : meter()!.accent}>
+      <span style={{ fg: meter()!.track }}>{"│\n"}</span>
+      {"┃\n┃\n"}<span style={{ fg: meter()!.track }}>│</span>
     </text></Show>
-    <box flexGrow={hasAlert() && props.motion ? 1 - scanPosition(clock()) : 1} border={["left"]}
-      borderColor={hasAlert() && !props.motion ? color() : ctx.theme.text.weak} />
+    <box flexGrow={scanning() ? 1 - scanPosition(clock()) : 1} border={["left"]} borderColor={railBorder()} />
   </box>
   const timeFor = row => duration(row.startedAt, row.endedAt ?? (row.active && !offline() ? clock() : null))
   const pad = n => String(n).padStart(2, "0")
@@ -347,7 +348,7 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
             }
             return <text id={`deck-${row.role}`} fg={waiting().includes(row.role) || focusedSignal()?.role === row.role || row.role === active() ? waveColor() : ctx.theme.text.base}
               onMouseDown={() => activate(row.role)}>{props.width < 68 ? `${label()}\n    ` : label().padEnd(31)}
-              <span fg={ink()}>{props.width < 68 ? `${status()} · ` : status().padEnd(23)}</span>
+              <span style={{ fg: ink() }}>{props.width < 68 ? `${status()} · ` : status().padEnd(23)}</span>
               {props.width < 68 ? timeFor(row) : timeFor(row).padStart(7)}</text>
           }}</For>
           <Show when={waiting().length}><text fg={waveColor()}>{`WAITING ON  ${waiting().map(pretty).join(", ")}`}</text></Show>

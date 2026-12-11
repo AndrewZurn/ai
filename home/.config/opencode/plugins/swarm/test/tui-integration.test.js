@@ -16,7 +16,7 @@ const exec = promisify(execFile);
 // isolated HOME/database, and a loopback server. A synthetic context hook keeps
 // the root busy without ever calling a model or starting a shell process.
 // No providers, package installs, real credentials, or shared-service requests.
-test("the real TUI discovers recovery commands and parses clarification while the root is busy", {
+test("the real TUI renders swarm bar colors and handles recovery commands while the root is busy", {
   skip: process.env.SWARM_TUI_INTEGRATION !== "1", timeout: 90_000,
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-tui-live-")));
@@ -58,12 +58,23 @@ export default Plugin.define({
       });
     });
     await ctx.model.transform(editor => editor.default.set(providerID, modelID));
-    await ctx.session.hook("context", async () => {
+    const gate = new SwarmController(ctx, ctx.location.directory);
+    await ctx.command.transform(editor => editor.add({
+      name: "smoke-approve", description: "Show the approved smoke candidate",
+      execute: async ({ sessionID }) => {
+        const run = await ctx.storage.get(gate.key);
+        await ctx.storage.set(gate.key, { ...run, phase: "APPROVED", candidate: { id: "c1" },
+          htmlReport: { candidate: "c1", path: "smoke.html" } });
+        gate.notifyDeck(sessionID);
+      },
+    }));
+    await ctx.session.hook("context", async ({ sessionID }) => {
+      await ctx.storage.set(gate.key, { id: "working", root: sessionID, phase: "BUILDING", jobs: [],
+        location: ctx.location.directory, directory: ctx.location.directory, round: 1, maxRounds: 5 });
       await fs.writeFile(${JSON.stringify(path.join(project, "context-entered"))}, "busy");
       await new Promise(() => {});
     });
     await ctx.session.hook("title", event => { event.result = { title: "Swarm smoke" }; });
-    const gate = new SwarmController(ctx, ctx.location.directory);
     await registerDeck(ctx, gate, Rpc.define(deckDefinition));
     const resume = await registerOperator({ session: ctx.session, rpc: { register: (definition, methods) =>
       ctx.rpc.register(definition, Object.fromEntries(Object.entries(methods).map(([name, handle]) =>
@@ -133,7 +144,7 @@ export default Plugin.define({ id: "swarm-smoke.monitor", setup(ctx) {
     agents: { orchestrator: { mode: "primary" } },
   }));
   const env = {
-    PATH: process.env.PATH, HOME: home, TMPDIR: directory, TERM: "xterm-256color",
+    PATH: process.env.PATH, HOME: home, TMPDIR: directory, TERM: "xterm-256color", COLORTERM: "truecolor",
     XDG_CONFIG_HOME: path.join(home, ".config"), XDG_DATA_HOME: path.join(home, ".local/share"),
     XDG_CACHE_HOME: path.join(home, ".cache"), XDG_STATE_HOME: path.join(home, ".local/state"),
     OPENCODE_DB: path.join(directory, "opencode.db"),
@@ -198,9 +209,15 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 140, 0, 0))
 child = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
 os.close(slave)
 output = b""
-stage = 0
+stage = -2
 sent = 0
-deadline = time.monotonic() + 35
+deadline = time.monotonic() + 45
+# Match a foreground escape followed by a bar glyph, not a similarly colored label.
+def bar_ink(rgb, glyph):
+  return re.search(rb"\\x1b\\[38;2;" + rgb + rb"m(?:\\x1b\\[48;[0-9;]+m)? *" + glyph.encode(), output)
+def api(method, path, *args):
+  return subprocess.check_output([sys.argv[1], "api", method, path, "--server", sys.argv[3], *args], timeout=5)
+form_path = "/api/session/" + sys.argv[5] + "/form"
 try:
   while time.monotonic() < deadline:
     readable, _, _ = select.select([master], [], [], 0.05)
@@ -213,7 +230,17 @@ try:
         if error.errno == errno.EIO: break
         raise
     text = re.sub(rb"\\x1b\\[[0-?]*[ -/]*[@-~]", b"", output)
-    if stage == 0 and os.path.exists("ready.json"):
+    words = text.replace(b" ", b"")
+    if stage == -2 and os.path.exists("ready.json") and all(bar_ink(rgb, "─") for rgb in
+        (b"66;213;223", b"190;152;255", b"100;169;255")):
+      form = json.loads(api("post", form_path, "--data", json.dumps({
+        "title": "Color check", "fields": [{"type": "boolean", "key": "ok"}]})))["data"]["id"]
+      stage = -1
+    elif stage == -1 and bar_ink(b"172;137;47", "─"):
+      api("delete", form_path + "/" + form)
+      sent = time.monotonic()
+      stage = 0
+    elif stage == 0 and time.monotonic() - sent > 0.5:
       os.write(master, b"\\x15/swarm-resume preserve-smoke-contract.")
       sent = time.monotonic()
       stage = 0.5
@@ -224,7 +251,7 @@ try:
       os.write(master, b"\\x1b")
       sent = time.monotonic()
       stage = 2
-    elif stage == 2 and time.monotonic() - sent > 0.5:
+    elif stage == 2 and time.monotonic() - sent > 0.5 and bar_ink(b"173;70;70", "─"):
       os.write(master, b"\\x15/swarm-interrupt")
       sent = time.monotonic()
       stage = 2.5
@@ -240,13 +267,14 @@ try:
       sent = time.monotonic()
       stage = 4.5
     elif stage == 4.5 and time.monotonic() - sent > 0.3:
+      output = b""
       os.write(master, b"\\r")
       stage = 5
-    elif stage == 5 and b"SWARM GRAPH" in text:
+    elif stage == 5 and b"SWARMGRAPH" in words and bar_ink(b"173;70;70", "─"):
       os.write(master, b"\\x1b[F")
       sent = time.monotonic()
       stage = 6
-    elif stage == 6 and b"SIGNAL LOG" in text and b"Run blocked" in text and time.monotonic() - sent > 0.2:
+    elif stage == 6 and b"SIGNALLOG" in words and b"Runblocked" in words and time.monotonic() - sent > 0.2:
       output = b""
       os.write(master, b"\\x1b[H")
       stage = 7
@@ -257,12 +285,20 @@ try:
     # The renderer patches just the changed digits of "1–3" -> "3–5"
     # and can skip matching letters in the last row ("Run blocked").
     elif stage == 8 and re.search(rb"3(?:.{0,4})5", text) and b"Run b" in text:
+      output = b""
+      api("post", "/api/session/" + sys.argv[5] + "/command", "--data", '{"name":"smoke-approve","text":""}')
       stage = 9
+    elif stage == 9 and bar_ink(b"172;242;200", "━") and bar_ink(b"172;242;200", "┃"):
+      output = b""
+      os.write(master, b"\\x1b")
+      stage = 10
+    elif stage == 10 and b"APPROVED" in text and bar_ink(b"172;242;200", "━"):
+      stage = 11
       print(json.dumps({"stage": stage}))
       break
     if child.poll() is not None: break
   else: pass
-  if stage != 9:
+  if stage != 11:
     print(json.dumps({"stage": stage, "deck": [s.decode() for s in re.findall(rb"[A-Za-z0-9][A-Za-z 0-9/]{1,}", text)[:150]],
       "calls": open("calls.jsonl").read() if os.path.exists("calls.jsonl") else "none"}))
     sys.exit(1)
@@ -275,9 +311,9 @@ finally:
   os.close(master)
 `;
   const result = await exec("python3", ["-c", driver, binary, "--server", url, "--session", root.id, project], {
-    cwd: project, env: { ...env, OPENCODE_PASSWORD: password }, timeout: 45_000, maxBuffer: 1024 * 1024,
-  }).catch(error => assert.fail(error.stdout || error.message));
-  assert.equal(JSON.parse(result.stdout).stage, 9);
+    cwd: project, env: { ...env, OPENCODE_PASSWORD: password }, timeout: 55_000, maxBuffer: 1024 * 1024,
+  }).catch(error => assert.fail((error.stderr ?? "") + (error.stdout || error.message)));
+  assert.equal(JSON.parse(result.stdout).stage, 11);
   assert.equal(await fs.readFile(path.join(project, "clarification.txt"), "utf8"), "preserve-smoke-contract.");
   const shapes = JSON.parse(await fs.readFile(path.join(project, "native-shapes.json"), "utf8"));
   assert.equal(shapes.session.agent, "orchestrator");
