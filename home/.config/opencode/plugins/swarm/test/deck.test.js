@@ -272,13 +272,13 @@ test("approval shimmers over a full green bar and stays solid with motion disabl
 });
 
 test("the log follows the tail or keeps the selected row and viewport as signals arrive", () => {
-  const list = Array.from({ length: 8 }, (_, i) => ({ id: String(i), at: 100, label: "Same" }));
-  const before = list.slice(0, 6);
+  const list = Array.from({ length: 16 }, (_, i) => ({ id: String(i), at: 100, label: "Same" }));
+  const before = list.slice(0, 14);
   assert.deepEqual(signalWindow([], null).visible, []);
-  assert.equal(signalWindow(before, null).start, 3);
-  assert.equal(signalWindow(list, null).start, 5);
-  const anchor = before[4].id;
-  assert.deepEqual(signalWindow(before, anchor, 1), signalWindow(list, anchor, 1));
+  assert.deepEqual(signalWindow(before, null).visible, before.slice(2));
+  assert.deepEqual(signalWindow(list, null).visible, list.slice(4));
+  const anchor = before[12].id;
+  assert.deepEqual(signalWindow(before, anchor, 10), signalWindow(list, anchor, 10));
   assert.equal(signalWindow(list, list[0].id).start, 0);
 });
 

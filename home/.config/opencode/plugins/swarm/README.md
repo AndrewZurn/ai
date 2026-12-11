@@ -41,7 +41,7 @@ and dim on cancellation. With animations disabled, the bar stays still.
   session and select the orchestrator to return to the root.
 - Role signatures are stable visual cues; names identify agents. Runtimes are
   per assignment. Unknown timestamps in older runs appear as `—`.
-- The timestamped **Signal Log** follows the latest three signals. Use the
+- The timestamped **Signal Log** follows the latest 12 signals. Use the
   mouse wheel or ↑/↓ inside the log to browse the full run. New events keep
   your place while you read. Home selects the first signal; End or **Latest ↓**
   returns to live updates. Tab switches between the graph and log without
