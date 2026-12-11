@@ -20,7 +20,7 @@ function fixture() {
   const inboxes = new Map([["ses_root", [{ id: "msg_queued" }]], ["ses_child", [{ id: "msg_child" }]]]);
   const run = {
     runID: "run_test", root: "ses_root", blockID: "block_test", phase: "BLOCKED",
-    directory: "/remote/checkout", protocolVersion: 2, stopRevision: 0, round: 5, maxRounds: 5, stopFailures: [], sessions: [],
+    directory: "/remote/checkout", protocolVersion: 3, stopRevision: 0, round: 5, maxRounds: 5, stopFailures: [], sessions: [],
   };
   let confirm = true;
   let sequence = 0;
@@ -30,7 +30,11 @@ function fixture() {
     assert(options.signal instanceof AbortSignal);
     return typeof result === "function" ? result() : structuredClone(result);
   };
+  let onResume;
+  let clarification;
   const rpc = {
+    events: { on: (_, callback) => { onResume = callback; } },
+    releaseResume: (input, options) => record("releaseResume", input, options, {}),
     inspect: (input, options) => record("inspect", input, options, () => structuredClone(run)),
     beginStop: (input, options) => record("beginStop", input, options, () => {
       run.operatorStop.nativeStarted = true;
@@ -49,6 +53,10 @@ function fixture() {
         run.operatorStop = {
           id, inspectionReady: true, nativeStops: [id], continueAfterStop: input.continueAfterStop,
         };
+      } else if (input.action === "resume") {
+        assert.equal(input.inboxesChecked, true);
+        run.phase = clarification ? "PLAN_REVIEW" : "TRIAGING";
+        if (run.round >= run.maxRounds) run.maxRounds += 5;
       } else assert.fail(`Unexpected control: ${input.action}`);
       return structuredClone(run);
     }),
@@ -62,8 +70,8 @@ function fixture() {
       assert.equal(input.participantInboxesEmpty, true);
       if (input.continuation) {
         assert(run.operatorStop.continueAfterStop);
-        if (run.round >= run.maxRounds) run.maxRounds++;
-        run.phase = input.continuation.clarification ? "PLAN_REVIEW" : "TRIAGING";
+        if (run.round >= run.maxRounds) run.maxRounds += 5;
+        run.phase = clarification ? "PLAN_REVIEW" : "TRIAGING";
       }
       delete run.operatorStop;
       return structuredClone(run);
@@ -107,7 +115,11 @@ function fixture() {
     ctx, calls, alerts, toasts, confirmations, commands, run, sessions, inboxes, rpc,
     setConfirm: value => { confirm = value; },
     setRoute: value => { route = value; },
-    execute: input => commands.get("swarm-continue").run(input),
+    execute: input => {
+      clarification = input;
+      return onResume({ data: { request: "resume_test", root: run.root, runID: run.runID,
+        blockID: run.blockID, stopRevision: run.stopRevision } });
+    },
   };
 }
 
@@ -124,12 +136,11 @@ test("continue stops and verifies the complete tree before resuming with a text 
   assert.equal(f.commands.get("swarm-continue").slash.arguments, true);
   await f.execute("  Preserve compatibility and test empty input.  ");
   assert.deepEqual(f.alerts, []);
-  assert.match(f.confirmations[0].message, /including undelivered user messages/);
-  assert.match(f.confirmations[0].message, /Cooperative recovery: do not submit input, cancel inbox items, switch agents/);
-  assert.match(f.confirmations[0].message, /Wait for any existing manual prompt submission to finish before starting recovery/);
-  assert.match(f.confirmations[0].message, /Preserve compatibility/);
+  assert.match(f.confirmations[0].message, /discards undelivered messages/);
+  assert.match(f.confirmations[0].message, /Wait for pending sends/);
+  assert.doesNotMatch(f.confirmations[0].message, /Preserve compatibility/);
   assert.equal(f.run.phase, "PLAN_REVIEW");
-  assert.equal(f.run.maxRounds, 6);
+  assert.equal(f.run.maxRounds, 10);
   assert.deepEqual(f.calls.filter(c => c.name === "interrupt").map(c => c.input.sessionID).sort(),
     ["ses_child", "ses_nested", "ses_root"]);
   assert.equal(f.sessions.get("ses_unrelated").time.idle, undefined);
@@ -137,11 +148,11 @@ test("continue stops and verifies the complete tree before resuming with a text 
   assert.equal(f.inboxes.get("ses_child").length, 0);
   const controls = f.calls.filter(c => c.name === "control");
   assert.deepEqual(controls.map(c => c.input), [
-    { runID: "run_test", action: "interrupt", protocolVersion: 2, expectedBlockID: "block_test",
-      expectedStopRevision: 0, continueAfterStop: true },
+    { runID: "run_test", action: "interrupt", protocolVersion: 3, expectedBlockID: "block_test",
+      expectedStopRevision: 0, continueAfterStop: true, request: "resume_test", client: controls[0].input.client },
   ]);
   assert.deepEqual(f.calls.find(c => c.name === "confirm").input.continuation,
-    { clarification: "Preserve compatibility and test empty input." });
+    { request: "resume_test" });
   assert(f.calls.findIndex(c => c.name === "finishStop") < f.calls.findIndex(c => c.name === "confirm"));
   assert(f.calls.filter(c => c.name !== "get" || c.options.location)
     .every(c => c.options.location.directory === "/remote/checkout"));
@@ -153,10 +164,40 @@ test("a plain continue reaches triage and cannot double-extend an active run", a
   await f.execute();
   await f.execute();
   assert.equal(f.run.phase, "TRIAGING");
-  assert.equal(f.run.maxRounds, 6);
+  assert.equal(f.run.maxRounds, 10);
   assert.equal(f.calls.filter(c => c.name === "confirm" && c.input.continuation).length, 1);
   assert.match(f.alerts.at(-1).message, /Only a blocked run/);
 });
+
+for (const queued of [false, true]) {
+  test(`idle tree with ${queued ? "queued input" : "empty inboxes"} selects the correct resume path`, async () => {
+    const f = fixture();
+    for (const session of f.sessions.values()) session.time.idle = 3;
+    f.inboxes.clear();
+    if (queued) f.inboxes.set("ses_nested", [{ id: "manual" }]);
+    f.setConfirm(false);
+    await f.execute();
+    assert.deepEqual(f.alerts, []);
+    assert.equal(f.confirmations.length, Number(queued));
+    assert.equal(f.run.phase, queued ? "BLOCKED" : "TRIAGING");
+    assert(!f.calls.some(c => ["cancelInbox", "interrupt"].includes(c.name)));
+    assert.equal(f.inboxes.get("ses_nested")?.length ?? 0, Number(queued));
+  });
+}
+
+for (const when of ["inspecting", "confirming"]) {
+  test(`switching sessions while ${when} abandons resume without stopping anything`, async () => {
+    const f = fixture();
+    const move = () => f.setRoute({ type: "session", sessionID: "ses_unrelated" });
+    if (when === "inspecting") {
+      const inspect = f.rpc.inspect;
+      f.rpc.inspect = (...args) => { move(); return inspect(...args); };
+    } else f.ctx.ui.dialog.confirm = async () => { move(); return true; };
+    await f.execute();
+    assert.equal(f.calls.filter(c => c.name === "control").length, 0);
+    if (when === "inspecting") assert.equal(f.confirmations.length, 0);
+  });
+}
 
 test("continue before exhaustion preserves the remaining allowance", async () => {
   const f = fixture();
@@ -179,14 +220,15 @@ test("the dialog does not promise an unnecessary round for reporting-only recove
   const f = fixture();
   f.setConfirm(false);
   await f.execute();
-  assert.match(f.confirmations[0].message, /one extra review round if another review round is needed/);
+  assert.doesNotMatch(f.confirmations[0].message, /round/);
 });
 
 test("declining recovery makes no mutation and retains the blocked run", async () => {
   const f = fixture();
   f.setConfirm(false);
   await f.execute("Do not lose this text.");
-  assert(f.calls.every(c => ["get", "inspect"].includes(c.name)));
+  assert(f.calls.every(c => ["get", "inspect", "releaseResume"].includes(c.name)));
+  assert(f.calls.some(c => c.name === "releaseResume"));
   assert.equal(f.run.maxRounds, 5);
   assert.equal(f.run.phase, "BLOCKED");
 });
@@ -205,7 +247,8 @@ test("recovery requires the current root session, not a different or child sessi
   const f = fixture();
   f.setRoute({ type: "session", sessionID: "ses_child" });
   await f.execute();
-  assert.match(f.alerts[0].message, /not the current swarm's root/);
+  assert.deepEqual(f.alerts, []);
+  assert.equal(f.confirmations.length, 0);
   assert(f.calls.every(c => ["get", "inspect"].includes(c.name)));
   f.setRoute({ type: "home" });
   await f.execute();
@@ -240,6 +283,13 @@ test("continue refuses a Build root before offering destructive recovery", async
   assert.match(f.alerts[0].message, /back to Orchestrator/);
   assert.equal(f.confirmations.length, 0);
   assert(!f.calls.some(c => ["control", "interrupt", "cancelInbox"].includes(c.name)));
+});
+
+test("the retired continue command gives migration guidance without resuming", async () => {
+  const f = fixture();
+  await f.commands.get("swarm-continue").run("Previous clarification");
+  assert.match(f.toasts[0].message, /Use \/swarm-resume/);
+  assert.deepEqual(f.calls, []);
 });
 
 test("a root switched to Build after the guarded RPC keeps its queued input intact", async () => {

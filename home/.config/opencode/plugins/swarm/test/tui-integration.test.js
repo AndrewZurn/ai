@@ -36,6 +36,8 @@ import { Model, Plugin, Provider } from "@opencode/plugin";
 import { Rpc } from "@opencode/plugin/rpc";
 import fs from "node:fs/promises";
 import { operatorDefinition } from "./lib/operator-protocol.js";
+import { registerOperator } from "./lib/operator.js";
+import { SwarmController } from "./lib/controller.js";
 export default Plugin.define({
   id: "swarm-smoke",
   async setup(ctx) {
@@ -59,14 +61,25 @@ export default Plugin.define({
       await new Promise(() => {});
     });
     await ctx.session.hook("title", event => { event.result = { title: "Swarm smoke" }; });
-    const methods = Object.fromEntries(Object.keys(operatorDefinition.methods).map(name => [name, async () => {
-      await fs.appendFile(${JSON.stringify(path.join(project, "calls.jsonl"))}, JSON.stringify({name}) + "\\n");
-      if (name !== "inspect") throw new Error("Declined recovery must never mutate");
-      const root = JSON.parse(await fs.readFile(${JSON.stringify(path.join(project, "root.json"))}, "utf8"));
-      return { runID: "run_smoke", root: root.id, phase: "BLOCKED", blockID: "block_smoke", stopRevision: 0, protocolVersion: 2,
-        round: 5, maxRounds: 5, sessions: [], stopFailures: [] };
-    }]));
-    await ctx.rpc.register(Rpc.define(operatorDefinition), methods);
+    const gate = new SwarmController(ctx, ctx.location.directory);
+    const resume = await registerOperator({ session: ctx.session, rpc: { register: (definition, methods) =>
+      ctx.rpc.register(definition, Object.fromEntries(Object.entries(methods).map(([name, handle]) =>
+        [name, async (...args) => {
+          await fs.appendFile(${JSON.stringify(path.join(project, "calls.jsonl"))}, JSON.stringify({name}) + "\\n");
+          if (!["inspect", "releaseResume"].includes(name)) throw new Error("Declined recovery must never mutate the run");
+          return handle(...args);
+        }]))),
+    } }, gate, Rpc.define(operatorDefinition));
+    await ctx.command.transform(editor => editor.add({
+      name: "swarm-resume", description: "Resume the smoke run",
+      execute: async ({sessionID, prompt}) => {
+        await fs.writeFile(${JSON.stringify(path.join(project, "clarification.txt"))}, prompt.text);
+        await ctx.storage.set(gate.key, {id: "run_smoke", root: sessionID, phase: "BLOCKED",
+          location: ctx.location.directory, directory: ctx.location.directory, round: 5, maxRounds: 5,
+          plan: { content: "Smoke plan", sha256: "smoke" }, jobs: [], blockCause: { id: "block_smoke" }});
+        await resume(sessionID, prompt);
+      },
+    }));
   }
 });
 `);
@@ -162,7 +175,6 @@ export default Plugin.define({ id: "swarm-smoke.monitor", setup(ctx) {
   }
   assert(password, "isolated service must become ready");
   root = (await api("post", "/api/session", { agent: "orchestrator" })).data;
-  await fs.writeFile(path.join(project, "root.json"), JSON.stringify(root));
   await api("post", `/api/session/${root.id}/prompt`, { text: "Synthetic busy root: do not call a model." });
   let busy;
   for (let attempt = 0; attempt < 40; attempt++) {
@@ -196,18 +208,13 @@ try:
         raise
     text = re.sub(rb"\\x1b\\[[0-?]*[ -/]*[@-~]", b"", output)
     if stage == 0 and os.path.exists("ready.json"):
-      os.write(master, b"\\x15/swarm-continue preserve-smoke-contract.")
+      os.write(master, b"\\x15/swarm-resume preserve-smoke-contract.")
       sent = time.monotonic()
       stage = 0.5
     elif stage == 0.5 and time.monotonic() - sent > 0.3:
       os.write(master, b"\\r")
       stage = 1
-    elif stage == 1 and b"Continue swarm?" in text:
-      # Search only text rendered after the dialog title. The command echo
-      # already contains the argument, so it cannot prove argument delivery.
-      dialog = text.split(b"Continue swarm?", 1)[1]
-      if b"clarification" not in dialog or b"preserve-smoke-contract." not in dialog:
-        continue
+    elif stage == 1 and b"Stop sessions and resume?" in text:
       os.write(master, b"\\x1b")
       sent = time.monotonic()
       stage = 2
@@ -243,6 +250,7 @@ finally:
     cwd: project, env: { ...env, OPENCODE_PASSWORD: password }, timeout: 45_000, maxBuffer: 1024 * 1024,
   }).catch(error => assert.fail(error.stdout || error.message));
   assert.equal(JSON.parse(result.stdout).stage, 4);
+  assert.equal(await fs.readFile(path.join(project, "clarification.txt"), "utf8"), "preserve-smoke-contract.");
   const shapes = JSON.parse(await fs.readFile(path.join(project, "native-shapes.json"), "utf8"));
   assert.equal(shapes.session.agent, "orchestrator");
   assert(Array.isArray(shapes.children.data), "native session.list must return a page");
@@ -253,7 +261,8 @@ finally:
   assert(Array.isArray(shapes.adapter.children.data));
   const methods = (await fs.readFile(path.join(project, "calls.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
   assert(methods.length >= 2);
-  assert(methods.every(call => call.name === "inspect"), "declining native TUI dialogs must not call any mutation RPC");
+  assert(methods.every(call => ["inspect", "releaseResume"].includes(call.name)),
+    "declining a dialog may release its request but must not mutate the run");
   const after = (await api("get", `/api/session/${root.id}`)).data;
   assert(after.time.busy > (after.time.idle ?? 0), "declined commands must not interrupt the busy root");
   assert.equal(after.time.busy, busy.time.busy);

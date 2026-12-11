@@ -20,8 +20,8 @@ function fixture() {
   const messages = new Map();
   const inboxes = new Map([["ses_root", [{ id: "msg_root" }]], ["ses_child", [{ id: "msg_child" }]]]);
   const saved = {
-    runID: "run_test", root: "ses_root", directory: "/repo", phase: "BUILDING", protocolVersion: 2,
-    stopFailures: [], sessions: [{ sessionID: "ses_root" }, { sessionID: "ses_child" }],
+    runID: "run_test", root: "ses_root", directory: "/repo", phase: "BUILDING", protocolVersion: 3,
+    blockID: "block_test", stopRevision: 0, stopFailures: [], sessions: [{ sessionID: "ses_root" }, { sessionID: "ses_child" }],
   };
   const failures = new Set();
   let operations = 0;
@@ -342,8 +342,16 @@ for (const action of ["interrupt", "cancel"]) {
 test("start resumes only an existing blocked swarm and never invokes native stop", async () => {
   const f = fixture();
   f.saved.phase = "BLOCKED";
+  for (const session of f.sessions.values()) session.time.idle = 3;
+  await assert.rejects(f.invoke(["start", "ses_root"]), /inboxes need a stop/);
+  assert(!f.calls.some(call => call.endpoint.endsWith("/control")));
+  f.inboxes.clear();
   assert.equal(await f.invoke(["start", "ses_root", "--json"]), 0);
   assert.equal(JSON.parse(f.lines[0]).phase, "BUILDING");
+  const { input } = f.calls.find(c => c.endpoint.endsWith("/control")).data;
+  assert.equal(input.expectedBlockID, f.saved.blockID);
+  assert.equal(input.expectedStopRevision, f.saved.stopRevision);
+  assert.equal(input.inboxesChecked, true);
   assert(!f.calls.some(c => c.endpoint.includes("interrupt?") || c.method === "delete"));
   await assert.rejects(f.invoke(["resume", "ses_root"]), /Only a blocked/);
 });
@@ -351,6 +359,8 @@ test("start resumes only an existing blocked swarm and never invokes native stop
 test("resume dispatch failures returning BLOCKED cannot report confirmation or exit zero", async () => {
   const f = fixture();
   f.saved.phase = "BLOCKED";
+  f.inboxes.clear();
+  for (const session of f.sessions.values()) session.time.idle = 3;
   const api = async (...args) => {
     const result = await f.api(...args);
     if (args[1].endsWith("/control")) {
@@ -366,6 +376,22 @@ test("resume dispatch failures returning BLOCKED cannot report confirmation or e
   }), 2);
   assert.equal(JSON.parse(lines[0]).ledgerConfirmed, false);
   assert(!f.calls.some(c => c.endpoint.includes("interrupt?")));
+});
+
+test("headless fallback can apply only the exact pending clarification", async () => {
+  const f = fixture();
+  f.saved.phase = "BLOCKED";
+  f.inboxes.clear();
+  for (const session of f.sessions.values()) session.time.idle = 3;
+  const args = ["resume", "run_test", "--request", "original-request"];
+  for (const other of ["replacement-request", null]) {
+    f.saved.resumeRequest = other;
+    await assert.rejects(f.invoke(args), /Resume request changed or missing/);
+    assert(!f.calls.some(c => c.endpoint.endsWith("/control")));
+  }
+  f.saved.resumeRequest = "original-request";
+  await f.invoke(args);
+  assert.equal(f.calls.find(c => c.endpoint.endsWith("/control")).data.input.request, "original-request");
 });
 
 test("an inbox-endpoint 404 is incomplete recovery, not proof that an existing session is absent", async () => {

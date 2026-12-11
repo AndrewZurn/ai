@@ -87,7 +87,7 @@ export function contextReference(run) {
 
 function nextAction(run, role, assignment) {
   if (run.phase === "BLOCKED" && run.round >= run.maxRounds)
-    return `Round ${run.round} of ${run.maxRounds} reached. Use /swarm-continue [clarification] in the TUI to confirm stops and grant one extra round, or /swarm-resume to grant another full round allowance. Findings and required reviews are preserved.`;
+    return `Round ${run.round} of ${run.maxRounds} reached. Use /swarm-resume [clarification] to renew the full allowance if more review is needed. Findings and required reviews are preserved.`;
   if (["BLOCKED", "CANCELLED"].includes(run.phase))
     return "Report the blocker or cancellation. Only an explicit user resume can restart a blocked run.";
   if (run.phase === "APPROVED") return "Report the approved candidate and HTML path; mention browser failures.";

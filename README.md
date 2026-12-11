@@ -310,15 +310,14 @@ the run. In the terminal, click the status strip above the prompt or use
 `/swarm-panel` to see live review progress, agent sessions, requests, and the
 final report. See [Swarm Command](home/.config/opencode/plugins/swarm/README.md#swarm-command).
 
-In the TUI, `/swarm-continue [clarification]` handles confirmed root/child
-stops and empty-inbox checks, then continues the same blocked run. It asks before
-cancelling queued input and grants one extra round at the review limit.
-Clarification text is saved and sent to plan review before work restarts.
-Recovery is cooperative: do not submit input, switch agents, cancel inbox items,
-or start other work in those sessions until the command finishes.
-Use `/swarm-interrupt` to pause safely without continuing. Both commands run
-outside agent turns, including while the orchestrator is busy; load them with
-`/reload`. Existing `/swarm-resume` full-allowance renewal behavior is unchanged.
+Use `/swarm-resume [clarification]` in the root session. An idle, stopped run
+resumes directly. If sessions need to stop or their inboxes need verification,
+the TUI asks before stopping workers and discarding undelivered messages.
+Wait for pending sends and leave the sessions idle until recovery finishes.
+Resume keeps the remaining review rounds or renews the full allowance at the
+limit. Retrying only the final report needs no new rounds. Clarification text,
+files, and skills go to plan review before work restarts. `/swarm-continue`
+now points to `/swarm-resume`; `/swarm-interrupt` still pauses without resuming.
 
 Status, resume, and handoffs reuse compact views of one durable ledger;
 agents retrieve full requirements and evidence in bounded `swarm_context` pages.

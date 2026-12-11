@@ -44,8 +44,8 @@ for the **current candidate**, including requests for changes.
   respond in the owning session. **Red / BLOCKED:** read the recorded reason
   and recovery guidance. Both sides of the frame scan together; red takes
   precedence, and any pending requests stay accessible.
-  At the review-round limit, `/swarm-continue` grants one extra round and
-  `/swarm-resume` renews the full allowance. An unchanged, already approved
+  At the review-round limit, `/swarm-resume` renews the full allowance.
+  An unchanged, already approved
   candidate with a pending report request can retry reporting with `/swarm-resume`.
 - After approval, **Open report ↗** reopens the recorded HTML file in a browser
   on the server machine. The deck also shows its path.
@@ -225,7 +225,6 @@ credentials, downloads, package installs, or shared-service changes.
 
 ```text
 /swarm-status
-/swarm-continue [requirement clarification]
 /swarm-interrupt
 /swarm-resume [requirement clarification]
 /swarm-cancel
@@ -239,21 +238,21 @@ credentials, downloads, package installs, or shared-service changes.
   cause for the current blocked episode separate from the latest reason; later
   prompts can update requirements without queuing duplicate block notifications.
   A missing notice is retried during recovery when the root session can accept it.
-- **TUI recovery:** `/swarm-continue [requirement clarification]` confirms a stop
-  of the root and descendants, cancels queued input, verifies empty inboxes, and
-  continues the same blocked run. Run it from the swarm's root session, even if
-  the orchestrator is busy. A confirmation dialog warns that undelivered user
-  messages will be removed. At the review limit it grants exactly **one** extra
-  round; before exhaustion it keeps the remaining allowance. Reporting with
-  matching approvals needs no extra round. For example:
-  `/swarm-continue Keep the existing output format and add a regression test.`
-  The text is saved as a requirement clarification and returns to plan review
-  before implementation; existing reviewer ownership and findings remain.
-  This command accepts text, not file or skill attachments. Use `/swarm-resume`
-  after a confirmed stop when attachments are required.
+- **TUI recovery:** Run `/swarm-resume [requirement clarification]` from the
+  swarm's root session, even if the orchestrator is busy. An idle, stopped run
+  resumes without a dialog. When a stop needs confirmation, the TUI asks before
+  stopping the root and descendants, discarding queued messages, and verifying
+  empty inboxes. Cancel leaves the run blocked. Without a connected root TUI,
+  `oc2-swarms resume <run-id> --request <request-id>` can complete that exact request, including its
+  attachments, after checking the session tree. If a stop is needed, run
+  `oc2-swarms interrupt <run-id>`, then repeat the original `/swarm-resume`
+  with its clarification and attachments; none were applied before the stop.
+  For example: `/swarm-resume Keep the existing output format and test empty input.`
+  Text, file and skill attachments are applied only on resume. The former
+  `/swarm-continue` command shows migration guidance without changing the run.
   `/swarm-interrupt` provides the stop-and-verify operation without continuing.
-  Both commands run in the TUI, not as agent turns, and use the connected service
-  (including remote services). They do not invoke a local shell or CLI.
+  Native recovery uses the TUI's connected service (including remote services)
+  outside agent turns. It does not invoke a local shell or CLI.
   Partial stop failures leave the run fenced; they do not grant rounds or record
   the pending clarification. Retry after checking the reported stop errors.
   Confirmation and continuation consume the exact stop token under one workflow
@@ -270,7 +269,7 @@ credentials, downloads, package installs, or shared-service changes.
   The host cannot atomically fence external admissions or bind a native
   interrupt to an agent selection. Concurrent activity can invalidate empty
   inbox checks; an interrupt already in transit can stop newly selected work.
-  The dialog discloses these limits. Strict pre-enqueue tracking is intentionally
+  Strict pre-enqueue tracking is intentionally
   absent because the host cannot reliably report every rejected or externally
   cancelled admission; retaining those IDs could permanently block recovery.
   Queue preemption matches the active run, stop revision, and (for blocked

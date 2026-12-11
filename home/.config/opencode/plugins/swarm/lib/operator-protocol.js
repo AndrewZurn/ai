@@ -7,12 +7,20 @@ const snapshotSchema = {
   anyOf: [{ type: "null" }, { type: "object", additionalProperties: true }],
 };
 const errors = { conflict: object({ reason: string }) };
-export const operatorProtocolVersion = 2;
+export const operatorProtocolVersion = 3;
 
 export const operatorDefinition = {
   id: "swarm-operator",
-  events: {},
+  events: {
+    resumeRequested: { schema: object({
+      request: string, root: string, runID: string, blockID: { type: ["string", "null"] },
+      stopRevision: { type: "integer" },
+    }) },
+  },
   methods: {
+    releaseResume: {
+      input: object({ request: string, client: string }), output: snapshotSchema, errors,
+    },
     beginStop: {
       input: object({ runID: string, operationID: string }),
       output: snapshotSchema,
@@ -20,7 +28,7 @@ export const operatorDefinition = {
     },
     inspect: {
       errors: {},
-      input: { type: "object", additionalProperties: false },
+      input: { ...object({ request: string }), required: [] },
       output: snapshotSchema,
     },
     control: {
@@ -33,6 +41,9 @@ export const operatorDefinition = {
           clarification: string, expectedBlockID: { type: ["string", "null"] },
           expectedStopRevision: { type: "integer", minimum: 0 },
           continueAfterStop: { type: "boolean" },
+          request: string,
+          client: string,
+          inboxesChecked: { type: "boolean", const: true },
         }),
         required: ["runID", "action", "protocolVersion"],
       },
@@ -44,7 +55,7 @@ export const operatorDefinition = {
           runID: string, operationID: string,
           rootInboxEmpty: { type: "boolean", const: true },
           participantInboxesEmpty: { type: "boolean", const: true },
-          continuation: { ...object({ clarification: string }), required: [] },
+          continuation: object({ request: string }),
         }),
         required: ["runID", "operationID", "rootInboxEmpty", "participantInboxesEmpty"],
       },

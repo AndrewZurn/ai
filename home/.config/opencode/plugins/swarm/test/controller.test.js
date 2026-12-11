@@ -995,7 +995,7 @@ function testOperator(f) {
   const context = { error: (_, message) => { throw new Error(message); } };
   return {
     control: async (action, extra = {}) => {
-      const receipt = await handlers.control({ runID: f.state().id, action, protocolVersion: 2, ...extra }, context);
+      const receipt = await handlers.control({ runID: f.state().id, action, protocolVersion: 3, ...extra }, context);
       return action === "resume" ? receipt : handlers.beginStop({
         runID: receipt.runID, operationID: receipt.operatorStop.id,
       }, context);
@@ -3384,16 +3384,25 @@ async function submitRepair(f) {
   await f.finish("builder");
 }
 
-function controllerTui(f) {
+function controllerTui(f, confirm = async () => true) {
   let handlers;
-  registerOperator({ rpc: { register: (_, methods) => { handlers = methods; } } }, f.gate, operatorDefinition);
+  const subscribers = [];
+  let request;
+  const resume = registerOperator({ session: { synthetic: async () => {} }, rpc: { register: (_, methods) => {
+    handlers = methods;
+    return { events: { emit: (_, data) => {
+      request = data;
+      return Promise.all(subscribers.map(notify => notify({ data })));
+    } } };
+  } } }, f.gate, operatorDefinition);
   const context = { error: (_, message) => { throw new Error(message); } };
   const commands = new Map();
   const alerts = [];
   const inboxes = new Map();
   const client = {
-    rpc: () => Object.fromEntries(Object.entries(handlers).map(([name, handle]) =>
-      [name, input => handle(input, context)])),
+    rpc: () => ({ events: { on: (_, callback) => { subscribers.push(callback); } },
+      ...Object.fromEntries(Object.entries(handlers).map(([name, handle]) =>
+        [name, input => handle(input, context)])) }),
     session: {
       get: input => f.ctx.session.get(input),
       list: async ({ parentID }) => ({
@@ -3408,21 +3417,147 @@ function controllerTui(f) {
       },
     },
   };
-  setupControls({
+  const attach = (confirm, current = () => ({ type: "session", sessionID: "ses_root" })) => setupControls({
     client,
     keymap: { layer: factory => factory().commands.forEach(command => commands.set(command.id, command)) },
     ui: {
-      router: { current: () => ({ type: "session", sessionID: "ses_root" }) },
+      router: { current },
       toast: { show: () => {} },
-      dialog: { confirm: async () => true, alert: async value => { alerts.push(value.message); } },
+      dialog: { confirm, alert: async value => { alerts.push(value.message); } },
     },
   }, operatorDefinition);
+  attach(confirm);
   return {
-    inboxes, alerts, client,
-    continue: input => commands.get("swarm.continue").run(input),
+    inboxes, alerts, client, attach, request: () => request,
+    continue: async (text = "", attachments = {}) => {
+      try { return await (await resume)("ses_root", { text, ...attachments }); }
+      catch (error) { alerts.push(error.message); }
+    },
     interrupt: () => commands.get("swarm.interrupt").run(),
   };
 }
+
+test("an accepted stop keeps its clarification across a competing resume and peer cancellation", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  const ui = controllerTui(f);
+  ui.inboxes.set("ses_root", [{ id: "queued_manual" }]);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const rpc = ui.client.rpc;
+  const resumeStopped = f.gate.resumeStopped.bind(f.gate);
+  f.gate.resumeStopped = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return resumeStopped(...args);
+  };
+  const first = ui.continue("Original clarification");
+  await entered.promise;
+  assert.deepEqual(ui.inboxes.get("ses_root"), []);
+  await ui.continue("Replacement clarification");
+  assert.match(ui.alerts[0], /already pending/);
+  await rpc().releaseResume({ request: ui.request().request, client: "other-client" });
+  release.resolve();
+  await first;
+  assert.equal(f.state().phase, "PLAN_REVIEW");
+  assert.match(f.state().requirements, /Original clarification/);
+  assert.doesNotMatch(f.state().requirements, /Replacement/);
+});
+
+test("a slash command delayed in root lookup cannot replace a request accepted after a later pause", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  const ui = controllerTui(f);
+  const lookup = Promise.withResolvers();
+  const releaseLookup = Promise.withResolvers();
+  const get = f.ctx.session.get;
+  f.ctx.session.get = async input => {
+    f.ctx.session.get = get;
+    lookup.resolve();
+    await releaseLookup.promise;
+    return get(input);
+  };
+  const stale = ui.continue("Stale clarification");
+  await lookup.promise;
+  await ui.interrupt();
+  ui.inboxes.set("ses_root", [{ id: "manual" }]);
+  const committing = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const resumeStopped = f.gate.resumeStopped.bind(f.gate);
+  f.gate.resumeStopped = async (...args) => {
+    committing.resolve();
+    await finish.promise;
+    return resumeStopped(...args);
+  };
+  const current = ui.continue("Current clarification");
+  await committing.promise;
+  releaseLookup.resolve();
+  await stale;
+  assert.match(ui.alerts[0], /blocked run or resume request changed/);
+  finish.resolve();
+  await current;
+  assert.match(f.state().requirements, /Current clarification/);
+  assert.doesNotMatch(f.state().requirements, /Stale clarification/);
+});
+
+test("leaving a second TUI does not cancel the root viewer's open resume dialog", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  const decision = Promise.withResolvers();
+  const departed = Promise.withResolvers();
+  const ui = controllerTui(f, () => decision.promise);
+  let visible = "ses_root";
+  ui.attach(async () => { visible = "ses_other"; departed.resolve(); return false; },
+    () => ({ type: "session", sessionID: visible }));
+  ui.inboxes.set("ses_root", [{ id: "manual" }]);
+  const resuming = ui.continue("Keep this request");
+  await departed.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  decision.resolve(true);
+  await resuming;
+  assert.deepEqual(ui.alerts, []);
+  assert.match(f.state().requirements, /Keep this request/);
+});
+
+test("a declined request cannot be accepted by another client viewing the same root", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  const ui = controllerTui(f, async () => false);
+  ui.inboxes.set("ses_root", [{ id: "manual" }]);
+  await ui.continue("Declined clarification");
+  const { runID, request, blockID, stopRevision } = ui.request();
+  await assert.rejects(ui.client.rpc().control({ runID, request, action: "interrupt", protocolVersion: 3,
+    continueAfterStop: true, expectedBlockID: blockID, expectedStopRevision: stopRevision,
+    client: "other-client" }), /already decided/);
+  assert.equal(f.state().phase, "BLOCKED");
+  assert.deepEqual(ui.inboxes.get("ses_root"), [{ id: "manual" }]);
+});
+
+test("failed native inspection leaves the fallback usable and the slash request retryable", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.control("ses_root", "interrupt");
+  const ui = controllerTui(f);
+  const rpc = ui.client.rpc;
+  ui.client.rpc = () => {
+    const api = rpc();
+    return { ...api, inspect: async input => {
+      const get = f.ctx.storage.get;
+      f.ctx.storage.get = async () => { throw new Error("Storage unavailable"); };
+      try { return await api.inspect(input); } finally { f.ctx.storage.get = get; }
+    } };
+  };
+  await ui.continue("First attempt");
+  assert(ui.alerts.some(message => message.includes(`--request ${ui.request().request}`)));
+  ui.client.rpc = rpc;
+  await ui.continue("Retry clarification");
+  assert.match(f.state().requirements, /Retry clarification/);
+  assert.doesNotMatch(f.state().requirements, /First attempt/);
+});
 
 for (const clarification of ["", "Keep the existing API and test an empty request."]) {
   test(`TUI recovery continues the same five-round run with uncertain inboxes (${clarification ? "clarified" : "unchanged"})`, async () => {
@@ -3451,12 +3586,13 @@ for (const clarification of ["", "Keep the existing API and test an empty reques
     f.sessions.get("ses_root").time.idle = 0;
     const ui = controllerTui(f);
     for (const sessionID of f.sessions.keys()) ui.inboxes.set(sessionID, [{ id: `queued_${sessionID}` }]);
-    await ui.continue(clarification);
+    const attachments = clarification ? { files: [{ uri: "file:///repo/task.md" }], skills: [{ id: "review" }] } : {};
+    await ui.continue(clarification, attachments);
     assert.deepEqual(ui.alerts, []);
     const resumed = f.state();
     assert.equal(resumed.phase, clarification ? "PLAN_REVIEW" : "TRIAGING");
     assert.equal(resumed.id, original.id);
-    assert.equal(resumed.maxRounds, 6);
+    assert.equal(resumed.maxRounds, 10);
     assert.equal(resumed.roundBudget, 5);
     assert.equal(resumed.round, 5);
     assert.equal(resumed.operatorStop, undefined);
@@ -3467,10 +3603,12 @@ for (const clarification of ["", "Keep the existing API and test an empty reques
     assert.equal(resumed.htmlReport, null);
     assert.equal(resumed.history.filter(entry => entry.phase === "ROUND_BUDGET_EXTENDED").length, 1);
     assert(resumed.history.some(entry => entry.phase === "ROUND_BUDGET_EXTENDED" &&
-      entry.command === "continue" && entry.additionalRounds === 1));
+      entry.previousMaxRounds === 5 && entry.maxRounds === 10));
     if (clarification) {
       assert.equal(resumed.history.filter(entry => entry.clarification === clarification).length, 1);
       assert.match(resumed.requirements, /Keep the existing API/);
+      assert(resumed.files.some(file => file.uri === "file:///repo/task.md"));
+      assert(resumed.skills.some(skill => skill.id === "review"));
       assert.notEqual(resumed.planReview.approved, resumed.planReview.requirements);
       await f.approvePlan();
       assert.equal(f.state().phase, "TRIAGING");
@@ -3489,6 +3627,7 @@ test("continue cannot extend rounds or record clarification before participant s
   await rejectRepair(f);
   const original = f.state();
   f.ctx.session.interrupt = async () => { throw new Error("Stop unavailable"); };
+  f.sessions.get("ses_root").time.busy = Number.MAX_SAFE_INTEGER;
   const ui = controllerTui(f);
   await ui.continue("New requirement.");
   assert.equal(f.state().phase, "BLOCKED");
@@ -3525,6 +3664,7 @@ test("a later client pause invalidates an older continuation's exact stop token"
   await rejectRepair(f);
   const before = f.state();
   const a = controllerTui(f);
+  f.sessions.get("ses_root").time.busy = Math.max(1, (f.sessions.get("ses_root").time.idle ?? 0) + 1);
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   const rpc = a.client.rpc;
@@ -3556,6 +3696,7 @@ test("a later confirmed pause supersedes a continuation still waiting for its fi
   await rejectRepair(f);
   const before = f.state();
   const a = controllerTui(f);
+  f.sessions.get("ses_root").time.busy = Math.max(1, (f.sessions.get("ses_root").time.idle ?? 0) + 1);
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   const rpc = a.client.rpc;
@@ -3623,7 +3764,7 @@ test("native confirmation requires explicit reservation after the control receip
   let handlers;
   registerOperator({ rpc: { register: (_, methods) => { handlers = methods; } } }, f.gate, operatorDefinition);
   const context = { error: (_, message) => { throw new Error(message); } };
-  const receipt = await handlers.control({ runID: f.state().id, action: "interrupt", protocolVersion: 2 }, context);
+  const receipt = await handlers.control({ runID: f.state().id, action: "interrupt", protocolVersion: 3 }, context);
   const operationID = receipt.operatorStop.id;
   assert.deepEqual(receipt.operatorStop.nativeStops, []);
   const input = {
@@ -3682,8 +3823,8 @@ test("a guarded continuation stop rejects a switched root before mutating the ru
   await f.gate.control("ses_root", "interrupt");
   const before = f.state();
   f.sessions.get("ses_root").agent = "build";
-  const operator = testOperator(f);
-  await assert.rejects(operator.control("interrupt", {
+  await assert.rejects(f.gate.control(before.root, "interrupt", {
+    operatorID: "test-stop",
     expectedBlockID: before.blockCause.id, expectedStopRevision: before.stopRevision, continueAfterStop: true,
   }), /back to Orchestrator/);
   assert.deepEqual(f.state(), before);
@@ -3721,6 +3862,7 @@ test("a gateway timeout cannot release a native stop lease or permit a successfu
   await reviewReady(f);
   await rejectRepair(f);
   const ui = controllerTui(f);
+  f.sessions.get("ses_root").time.busy = (f.sessions.get("ses_root").time.idle ?? 0) + 1;
   const raw = ui.client.session.interrupt;
   let first = true;
   let lateInterrupt;
@@ -3755,6 +3897,7 @@ test("atomic native confirmation does not issue more server interrupts before ne
     return raw(input);
   };
   const ui = controllerTui(f);
+  f.sessions.get("ses_root").time.busy = (f.sessions.get("ses_root").time.idle ?? 0) + 1;
   const rpc = ui.client.rpc;
   ui.client.rpc = (...args) => {
     const api = rpc(...args);

@@ -7,7 +7,8 @@ import { setupDeck } from "./deck-panel.tsx"
 export default Plugin.define({
   id: "swarm.tui",
   setup(ctx) {
-    setupControls(ctx, Rpc.define(operatorDefinition))
+    const stopControls = setupControls(ctx, Rpc.define(operatorDefinition))
     setupDeck(ctx)
+    return stopControls
   },
 })

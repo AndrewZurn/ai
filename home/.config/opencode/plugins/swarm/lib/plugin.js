@@ -66,7 +66,7 @@ export async function setup(ctx, dependencies = {}) {
     const dispatchTargets = new Set([
       "builder", ...Object.keys(gate.workflow?.reviewers ?? {}),
     ])
-    if (dependencies.operatorRpc) await registerOperator(ctx, gate, dependencies.operatorRpc)
+    const resume = await registerOperator(ctx, gate, dependencies.operatorRpc)
     if (dependencies.deckRpc) await registerDeck(ctx, gate, dependencies.deckRpc)
 
     // Markdown creates the builder ID; derive its base prompt and permissions
@@ -158,8 +158,11 @@ export async function setup(ctx, dependencies = {}) {
         async sessionID => enrollmentFailureView(await gate.enrollmentDiagnostic(sessionID)))
       reply("swarm-status", "Inspect the current swarm run", async sessionID =>
         statusView(await gate.tool("status", {}, sessionID)))
-      reply("swarm-resume", "Resume a blocked swarm, renewing an exhausted round allowance; optionally clarify requirements",
-        async (sessionID, prompt) => statusView(await gate.control(sessionID, "resume", { prompt })))
+      editor.add({
+        name: "swarm-resume",
+        description: "Resume a blocked swarm with optional clarification; renew exhausted review rounds",
+        execute: ({ sessionID, prompt }) => resume(sessionID, prompt),
+      })
       reply("swarm-cancel", "Cancel the current swarm run", async sessionID =>
         statusView(await gate.control(sessionID, "cancel")))
     })

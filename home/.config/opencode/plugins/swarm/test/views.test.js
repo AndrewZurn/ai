@@ -92,7 +92,7 @@ test("status explains exhausted allowances and exposes renewed budget counters",
   let status = statusView(run);
   assert.equal(status.roundsRemaining, 0);
   assert.equal(status.roundBudget, 8);
-  assert.match(status.nextAction, /\/swarm-resume to grant another full round allowance/);
+  assert.match(status.nextAction, /\/swarm-resume .*renew the full allowance/);
   run.maxRounds = 13;
   run.phase = "TRIAGING";
   status = statusView(run);

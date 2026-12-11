@@ -110,7 +110,7 @@ test("blocked deck matches stop confirmation and exhausted-round rules", () => {
   Object.assign(job, { cancelled: true, sent: true });
   const view = () => deckSnapshot(run, run.root);
   const row = () => view().rows.find(r => r.role === "test");
-  assert.match(view().recovery, /\/swarm-continue for one extra round, or \/swarm-resume/);
+  assert.match(view().recovery, /\/swarm-resume to renew the full allowance/);
   assert.equal(row().status, "Stop requested");
   run.stopsPending = false;
   run.stopFailures = [{ sessionID: "t", reason: "still busy" }];

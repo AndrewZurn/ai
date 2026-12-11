@@ -17,6 +17,7 @@ async function fixture(t) {
   let admissions = 0;
   const ctx = {
     location: { directory }, options: {},
+    rpc: { register: async () => ({}) },
     storage: {
       get: async key => structuredClone(storage.get(key)),
       set: async (key, value) => { storage.set(key, structuredClone(value)); },

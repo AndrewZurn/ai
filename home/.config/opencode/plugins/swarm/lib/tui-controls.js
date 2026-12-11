@@ -1,4 +1,4 @@
-import { operatorControl } from "./operator-client.js";
+import { directResume, needsStop, operatorControl } from "./operator-client.js";
 
 // Use the connected client's service/auth context, including remote services.
 export function clientRecoveryAPI(client, definition, location, timeout = 15_000) {
@@ -17,7 +17,8 @@ export function clientRecoveryAPI(client, definition, location, timeout = 15_000
     }
   };
   return {
-    inspect: () => rpc.inspect({}, options()),
+    inspect: request => rpc.inspect(request ? { request } : {}, options()),
+    releaseResume: input => rpc.releaseResume(input, options()),
     control: input => rpc.control(input, options()),
     finishStop: input => rpc.finishStop(input, options()),
     confirm: input => rpc.confirm(input, options()),
@@ -35,38 +36,55 @@ export function clientRecoveryAPI(client, definition, location, timeout = 15_000
 
 export function setupControls(ctx, definition) {
   let running = false;
+  const client = crypto.randomUUID();
   const toast = (message, variant = "info") => ctx.ui.toast.show({ title: "Swarm", message, variant });
-  const execute = action => async input => {
+  const execute = action => async request => {
     if (running) return toast("A swarm recovery command is already in progress.", "warning");
     running = true;
+    let api;
+    const resuming = action === "resume";
+    let release = false;
     try {
       const route = ctx.ui.router.current();
       if (route.type !== "session") throw new Error("Open the swarm's root session first.");
       const session = await ctx.client.session.get({ sessionID: route.sessionID },
         { signal: AbortSignal.timeout(15_000) });
-      const api = clientRecoveryAPI(ctx.client, definition, session.location);
-      const run = await api.inspect();
+      api = clientRecoveryAPI(ctx.client, definition, session.location);
+      const run = await api.inspect(resuming ? request.request : undefined);
       if (!run || run.root !== route.sessionID)
         throw new Error("This is not the current swarm's root session.");
-      if (action === "continue" ? run.phase !== "BLOCKED" : ["APPROVED", "CANCELLED"].includes(run.phase))
-        throw new Error(action === "continue" ? "Only a blocked run can continue." : "This run is already complete.");
-      if (action === "continue" && session.agent !== "orchestrator")
+      const stillHere = () => {
+        const current = ctx.ui.router.current();
+        return current.type === "session" && current.sessionID === run.root;
+      };
+      if (resuming ? run.phase !== "BLOCKED" : ["APPROVED", "CANCELLED"].includes(run.phase))
+        throw new Error(resuming ? "Only a blocked run can resume." : "This run is already complete.");
+      if (resuming && (request.runID !== run.runID || request.blockID !== run.blockID ||
+          request.stopRevision !== run.stopRevision)) throw new Error("Resume request changed; retry /swarm-resume.");
+      if (resuming && session.agent !== "orchestrator")
         throw new Error("Switch the root session back to Orchestrator before continuing.");
-      const clarification = input?.trim() ?? "";
-      if (action === "interrupt" && clarification)
-        throw new Error("Use /swarm-continue <clarification> to update requirements.");
+      if (!resuming && request?.trim()) throw new Error("Use /swarm-resume <clarification> to update requirements.");
+      const resumedToast = result => {
+        const added = result.maxRounds - run.maxRounds;
+        const allowance = added > 0 ? ` Review rounds added: ${added}.` : "";
+        const blocked = result.phase === "BLOCKED" || result.phase === "CANCELLED";
+        return toast(`Swarm ${blocked ? "did not resume" : "resumed"}: ${result.phase}.${allowance}`,
+          blocked ? "warning" : "success");
+      };
+      if (resuming && !(session.time.busy > (session.time.idle ?? 0)) && !(await needsStop(api, run))) {
+        if (!stillHere()) return;
+        const result = await directResume(api, run, { request: request.request, client });
+        if (!result.needsStop) return resumedToast(result);
+      }
+      if (!stillHere()) return;
       const confirmed = await ctx.ui.dialog.confirm({
-        title: action === "continue" ? "Continue swarm?" : "Interrupt swarm?",
-        message: "Stop the orchestrator and its descendants and cancel queued input (including undelivered user messages)." +
-          " Wait for any existing manual prompt submission to finish before starting recovery." +
-          " Cooperative recovery: do not submit input, cancel inbox items, switch agents, or start other work in these sessions until recovery finishes." +
-          " The host cannot atomically fence external admissions or bind an in-flight interrupt to the selected agent; concurrent activity can invalidate these checks or stop newly selected work." +
-          (action === "continue"
-            ? ` Then continue the same run${run.round >= run.maxRounds ? " with one extra review round if another review round is needed" : ""}.` +
-              (clarification ? ` Save this requirement clarification and return to plan review:\n\n${clarification}` : "")
-            : " Code and history remain. The run stays paused."),
-        label: { confirm: action === "continue" ? "Continue" : "Interrupt", cancel: "Cancel" },
+        title: resuming ? "Stop sessions and resume?" : "Interrupt swarm?",
+        message: "This stops the orchestrator and its workers and discards undelivered messages. " +
+          "Wait for pending sends to finish, then leave these sessions idle until recovery completes.",
+        label: { confirm: resuming ? "Stop and resume" : "Interrupt", cancel: "Cancel" },
       });
+      if (!stillHere()) return;
+      release = resuming;
       if (!confirmed) return;
       const expectedBlockID = run.blockID;
       // Older plugins cannot provide a block-bound continuation. Fail closed.
@@ -76,8 +94,8 @@ export function setupControls(ctx, definition) {
       const stopped = await operatorControl(api, run, "interrupt",
         { ...(run.phase === "BLOCKED" ? { expectedBlockID } : {}),
           expectedStopRevision: run.stopRevision,
-          ...(action === "continue" ? { continueAfterStop: true } : {}) },
-        action === "continue" ? { ...(clarification ? { clarification } : {}) } : undefined);
+          ...(resuming ? { continueAfterStop: true, request: request.request, client } : {}) },
+        resuming ? { request: request.request } : undefined);
       if (!stopped.ledgerConfirmed) {
         const failures = stopped.stopped.filter(session => !session.stopped).map(session => session.error);
         throw new Error(`Recovery is incomplete. ` +
@@ -87,22 +105,31 @@ export function setupControls(ctx, definition) {
           `${stopped.confirmationError ?? failures.join("; ") ?? ""} Retry the command after resolving stop failures.`);
       }
       if (action === "interrupt") return toast("Swarm paused; all session stops are confirmed.", "success");
-      toast(`Swarm continued: ${stopped.phase} (round ${stopped.round}/${stopped.maxRounds}).`, "success");
+      resumedToast(stopped);
     } catch (error) {
       await ctx.ui.dialog.alert({
-        title: "Swarm recovery", message: error.message +
-          (action === "continue" && input?.trim() ? "\n\nKeep your clarification text for a retry; inspect /swarm-status before retrying." : ""),
+        title: "Swarm recovery", message: error.message,
       });
-    } finally { running = false; }
+    } finally {
+      try {
+        if (release) await api.releaseResume({ request: request.request, client });
+      } catch (error) {
+        toast(`Could not close the resume request: ${error.message}. Check /swarm-status.`, "warning");
+      } finally { running = false; }
+    }
   };
+  const unsubscribe = ctx.client.rpc(definition).events.on("resumeRequested", ({ data }) => {
+    const route = ctx.ui.router.current();
+    if (route.type === "session" && route.sessionID === data.root) return execute("resume")(data);
+  });
   ctx.keymap.layer(() => ({
     mode: "global",
     commands: [
       {
-        id: "swarm.continue", title: "Continue blocked swarm", group: "Swarm", palette: true,
+        id: "swarm.continue", title: "Swarm continue (renamed)", group: "Swarm",
         slash: { name: "swarm-continue", arguments: true },
         enabled: () => ctx.ui.router.current().type === "session",
-        run: execute("continue"),
+        run: () => toast("Use /swarm-resume [clarification] to resume this run."),
       },
       {
         id: "swarm.interrupt", title: "Interrupt swarm safely", group: "Swarm", palette: true,
@@ -112,4 +139,5 @@ export function setupControls(ctx, definition) {
       },
     ],
   }));
+  return unsubscribe;
 }

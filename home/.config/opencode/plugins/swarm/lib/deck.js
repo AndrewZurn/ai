@@ -114,13 +114,13 @@ export function deckSnapshot(run, sessionID, compact = false) {
 function recoveryHint(run) {
   if (run.phase !== "BLOCKED") return "";
   if (run.operatorStop || run.rootStopRequired || run.stopFailures?.length)
-    return "Inspect participant stops; retry oc2-swarms interrupt/cancel to confirm the stop.";
+    return "Use /swarm-resume in the root TUI to confirm the stop and resume.";
   if (!run.plan?.sha256 || !run.plan.content) return "Start a new /swarm --plan <path> run.";
   if (run.round < run.maxRounds) return "Resolve the blocker, then use /swarm-resume.";
   if (run.reportRequest?.candidate === run.candidate?.id && run.candidate &&
       run.reportRequest?.requirements === requirementsDigest(run) && approvedReviews(run))
     return "Use /swarm-resume to retry reporting if the approved candidate is unchanged.";
-  return "Use /swarm-continue for one extra round, or /swarm-resume to renew the full allowance.";
+  return "Use /swarm-resume to renew the full allowance.";
 }
 
 async function verifyReport(run, artifacts) {

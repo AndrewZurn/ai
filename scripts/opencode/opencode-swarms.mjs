@@ -26,9 +26,10 @@ const commands = {
     examples: ["oc2-swarms inspect run_...", "oc2-swarms inspect ses_... --directory /path/to/repo"],
   },
   resume: {
-    usage: "resume <run-or-session-id> [options]",
+    usage: "resume <run-or-session-id> [--request <request-id>] [options]",
     description: "Resume an existing blocked swarm. Alias: start.",
-    details: "Requires the plugin and a confirmed stop. It does not bypass plan review or budgets.\n" +
+    details: "Checks that the session tree is idle with empty inboxes. If not, use interrupt first.\n" +
+      "Use the exact --request ID from /swarm-resume to apply its pending clarification and attachments.\n" +
       "It cannot start a new task; enroll new work with /swarm --plan <path> in OpenCode.",
     examples: ["oc2-swarms resume run_...", "oc2-swarms start ses_... --json"],
   },
@@ -88,10 +89,11 @@ export function argumentsFor(argv) {
     if (arg === "--json") options.json = true;
     else if (arg === "--all") options.all = true;
     else if (["--help", "-h"].includes(arg)) options.help = true;
-    else if (["--directory", "--timeout-seconds"].includes(arg)) {
+    else if (["--directory", "--timeout-seconds", "--request"].includes(arg)) {
       const value = argv[++i];
       if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}.`);
-      if (arg === "--directory") options.directory = path.resolve(value);
+      if (arg === "--request") options.request = value;
+      else if (arg === "--directory") options.directory = path.resolve(value);
       else {
         const seconds = Number(value);
         if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 600)
@@ -119,6 +121,7 @@ export function argumentsFor(argv) {
     positional.length > 2 || (options.action === "list" ? options.target : !options.target))
     throw new Error(usage);
   if (options.all && options.action !== "list") throw new Error("--all is read-only; select one run.");
+  if (options.request && options.action !== "resume") throw new Error("--request is only valid for resume.");
   if (options.directory && options.action === "list") throw new Error("--directory requires a target action.");
   return options;
 }
@@ -299,7 +302,8 @@ export async function run(argv, {
     output(JSON.stringify(snapshot, null, 2));
     return modelUnavailable(snapshot) ? 2 : 0;
   }
-  const result = await operatorControl(recoveryAPI(api, snapshot.directory), snapshot, options.action);
+  const result = await operatorControl(recoveryAPI(api, snapshot.directory), snapshot, options.action,
+    options.request ? { request: options.request } : {});
   const { stopped, ledgerConfirmed: confirmed } = result;
   snapshot = result;
   const failures = stopped.filter(session => !session.stopped);

@@ -634,7 +634,7 @@ export class SwarmController {
     await this.save();
   }
 
-  async stopParticipants({ rootInboxConfirmed = false, participantInboxesConfirmed = false } = {}) {
+  async stopParticipants({ rootInboxConfirmed = false, participantInboxesConfirmed = false, idleOnly = false } = {}) {
     const rootJobs = this.run.jobs.filter(job =>
       job.sessionID === this.run.root && this.unverifiedAdmission(job));
     if (!this.settled(this.run.root)) this.run.rootStopRequired = true;
@@ -687,7 +687,7 @@ export class SwarmController {
       }
       // Native confirmation already stopped this participant. Do not issue a
       // fresh interrupt that could outlive the acknowledgement and hit new work.
-      if (!participantInboxesConfirmed) await this.ctx.session.interrupt({ sessionID, resume: false });
+      if (!participantInboxesConfirmed && !idleOnly) await this.ctx.session.interrupt({ sessionID, resume: false });
       requireThat(this.settled(sessionID),
         `Session ${sessionID} has an unsettled admission; retry stopping it after the request settles.`);
       const stopped = await this.ctx.session.get({ sessionID });
@@ -1210,32 +1210,36 @@ export class SwarmController {
     }, signal);
   }
 
+  requireResumePlan(run) {
+    requireThat(typeof run.plan?.content === "string" && run.plan.content.trim() && run.plan.sha256,
+      "This run has no saved plan snapshot. Start a new /swarm --plan <path> run.");
+  }
+
   // Called inside the workflow lock. Continuation is reached only from the
   // exact native-stop confirmation transaction, never through control().
-  async resumeStopped(sessionID, command, { prompt, stopsConfirmed = false } = {}) {
+  async resumeStopped(sessionID, { prompt, stopsConfirmed = false, idleOnly = false } = {}) {
     const hasClarification = prompt?.text?.trim() || prompt?.files?.length || prompt?.skills?.length;
     requireThat(!this.run.operatorStop,
       "An operator stop is awaiting confirmation. Retry oc2-swarms interrupt/cancel first.");
     requireThat(this.run.phase === "BLOCKED", "Only a blocked run can resume.");
-    requireThat(typeof this.run.plan?.content === "string" && this.run.plan.content.trim() &&
-      this.run.plan.sha256, "This run has no saved plan snapshot. Start a new /swarm --plan <path> run.");
+    this.requireResumePlan(this.run);
     const reportResume = !hasClarification && this.run.reportRequest && approvedReviews(this.run) &&
       this.run.reportRequest.candidate === this.run.candidate.id &&
       this.run.reportRequest.requirements === this.requirementsDigest() &&
       (await this.fingerprint(this.directory)).digest === this.run.candidate.digest;
-    if (!stopsConfirmed) await this.confirmParticipantStops(
-      "Cannot resume: prior child turns could not be confirmed stopped. Retry after resolving stopFailures.");
+    if (!stopsConfirmed) {
+      await this.completeParticipantStops({ idleOnly });
+      if (this.run.stopFailures.length) throw Object.assign(new Error(
+        "Cannot resume: prior child turns could not be confirmed stopped. Retry after resolving stopFailures."
+      ), { code: "SWARM_STOP_REQUIRED" });
+    }
     if (!reportResume && this.run.round >= this.run.maxRounds) {
-      // Existing resume renews the saved allowance; atomic TUI continuation
-      // grants exactly one round without changing that enrolled allowance.
       const roundBudget = this.run.roundBudget ?? this.maxRounds;
-      const additionalRounds = command === "continue" ? 1 : roundBudget;
-      const maxRounds = this.run.round + additionalRounds;
+      const maxRounds = this.run.round + roundBudget;
       requireThat(Number.isSafeInteger(maxRounds), "Review round limit exceeds the safe integer range.");
       this.run.history.push({
         at: this.now(), phase: "ROUND_BUDGET_EXTENDED", round: this.run.round,
         previousMaxRounds: this.run.maxRounds, maxRounds, roundBudget,
-        ...(command === "continue" ? { additionalRounds, command } : {}),
       });
       this.run.roundBudget = roundBudget;
       this.run.maxRounds = maxRounds;
@@ -1255,7 +1259,7 @@ export class SwarmController {
   }
 
   async control(sessionID, command, {
-    runID, signal, operatorID, prompt, expectedBlockID, expectedStopRevision, continueAfterStop = false,
+    runID, signal, operatorID, prompt, expectedBlockID, expectedStopRevision, continueAfterStop = false, idleOnly = false,
   } = {}) {
     signal?.throwIfAborted();
     requireThat(["resume", "interrupt", "cancel"].includes(command),
@@ -1303,8 +1307,10 @@ export class SwarmController {
         (this.run.blockCause?.id ?? null) === expectedBlockID, "The blocked run changed; inspect and retry.");
       if (expectedStopRevision !== undefined) requireThat((this.run.stopRevision ?? 0) === expectedStopRevision,
         "A later stop superseded this command; inspect and retry.");
-      await this.authorize(sessionID, ["orchestrator"],
+      const session = await this.authorize(sessionID, ["orchestrator"],
         ["cancel", "interrupt"].includes(command) && !continueAfterStop);
+      if (idleOnly && (isBusy(session) || this.run.operatorStop))
+        throw Object.assign(new Error("Participant stops need confirmation."), { code: "SWARM_STOP_REQUIRED" });
       if (["cancel", "interrupt"].includes(command)) {
         const revision = (this.run.stopRevision ?? 0) + 1;
         requireThat(Number.isSafeInteger(revision), "Stop revision exceeds the safe integer range.");
@@ -1334,7 +1340,7 @@ export class SwarmController {
         await this.block("Interrupted by the operator. Resume explicitly after checking stopped sessions.",
           "BLOCKED", false);
       } else if (command === "resume") {
-        await this.resumeStopped(sessionID, command, { prompt });
+        await this.resumeStopped(sessionID, { prompt, idleOnly });
       }
       if (operatorID && ["cancel", "interrupt"].includes(command)) {
         this.run.operatorStop.inspectionReady = [this.run.root, ...this.run.jobs.map(job => job.sessionID)]
@@ -1479,8 +1485,7 @@ export class SwarmController {
           }
         } else if (this.run.round >= this.run.maxRounds) {
           await this.block("Review round allowance exhausted with outstanding changes. " +
-            "Use /swarm-continue [clarification] in the TUI for stop recovery and one extra round, " +
-            "or /swarm-resume to grant another full allowance.");
+            "Use /swarm-resume [clarification] to grant another full allowance.");
         } else {
           await this.requestTriage();
         }

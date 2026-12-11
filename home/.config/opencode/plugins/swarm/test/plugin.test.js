@@ -45,6 +45,12 @@ async function pluginHost(t, options = {}) {
   const register = registry => async callback => callback({ add: item => registry.set(item.name, item) });
   const ctx = {
     location: { directory }, options,
+    rpc: { register: async (_, methods) => ({ events: { emit: async (_, event) => {
+      const context = { error: (_, message) => { throw new Error(message); } };
+      await methods.control({ runID: event.runID, action: "resume", protocolVersion: 3,
+        inboxesChecked: true, request: event.request, expectedBlockID: event.blockID,
+        expectedStopRevision: event.stopRevision }, context);
+    } } }) },
     storage: {
       get: async key => structuredClone(storage.get(key)),
       set: async (key, value) => storage.set(key, structuredClone(value)),
@@ -556,7 +562,10 @@ test("slash enrollment, exhausted resume and reloads complete a two-round repair
   ]) {
     await f.command(command);
     assert.equal(f.active().phase, phase);
-    assert.deepEqual(JSON.parse(f.synthetics.at(-1).text), statusView(f.active()));
+    assert.deepEqual(JSON.parse(f.synthetics.at(-1).text), {
+      ...statusView(f.active()),
+      ...(command === "swarm-resume" ? { message: "Review rounds added: 1." } : {}),
+    });
     assert(f.synthetics.at(-1).text.length < 6000);
   }
 });

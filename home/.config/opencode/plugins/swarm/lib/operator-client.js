@@ -66,6 +66,32 @@ async function descendants(api, root) {
   return sessions;
 }
 
+// Read native state before a direct resume. Manual queued messages need not
+// have a corresponding controller job, even when the entire tree is idle.
+export async function needsStop(api, snapshot) {
+  if (snapshot.operatorStop || snapshot.rootStopRequired || snapshot.stopsPending ||
+      snapshot.stopFailures?.length || snapshot.sessions?.some(s => s.pendingAdmissions?.length)) return true;
+  const tree = await descendants(api, snapshot.root);
+  const busy = await parallel(tree, async sessionID => {
+    const [session, inbox] = await Promise.all([api.getSession(sessionID), api.listInbox(sessionID)]);
+    if (!Array.isArray(inbox)) throw new Error("Inbox inspection returned no inbox array.");
+    return session.time.busy > (session.time.idle ?? 0) || inbox.length > 0;
+  });
+  if (busy.some(Boolean)) return true;
+  const after = await descendants(api, snapshot.root);
+  return after.length !== tree.length || after.some(id => !tree.includes(id));
+}
+
+export async function directResume(api, snapshot, extra = {}) {
+  if (snapshot.protocolVersion !== operatorProtocolVersion)
+    throw new Error("Unsupported recovery protocol; reload the swarm plugin and use the updated recovery client.");
+  if (snapshot.phase !== "BLOCKED") throw new Error("Only a blocked run can resume.");
+  if (snapshot.blockID === undefined || !Number.isSafeInteger(snapshot.stopRevision))
+    throw new Error("Missing blocked episode or stop revision; inspect and retry.");
+  return api.control({ runID: snapshot.runID, action: "resume", protocolVersion: operatorProtocolVersion,
+    expectedBlockID: snapshot.blockID, expectedStopRevision: snapshot.stopRevision, inboxesChecked: true, ...extra });
+}
+
 async function stopSessions(api, root, inspectInboxes, guardRoot) {
   const sessions = await descendants(api, root);
   const stopped = await parallel(sessions, async sessionID => {
@@ -121,7 +147,15 @@ export async function operatorControl(api, snapshot, action, extra = {}, continu
   if (snapshot.runID) {
     if (snapshot.protocolVersion !== operatorProtocolVersion)
       throw new Error("Unsupported recovery protocol; reload the swarm plugin and use the updated recovery client.");
-    snapshot = await api.control({ runID: snapshot.runID, action, protocolVersion: operatorProtocolVersion, ...extra });
+    if (action === "resume") {
+      if (snapshot.phase !== "BLOCKED") throw new Error("Only a blocked run can resume.");
+      if (snapshot.operatorStop) throw new Error("Operator stop awaits confirmation. Run interrupt before resume.");
+      if (await needsStop(api, snapshot)) throw new Error("Sessions or inboxes need a stop. Run interrupt before resume.");
+      if (extra.request !== (snapshot.resumeRequest ?? undefined))
+        throw new Error("Resume request changed or missing. Repeat the original /swarm-resume with its clarification and attachments.");
+      snapshot = await directResume(api, snapshot, extra);
+      if (snapshot.needsStop) throw new Error("Participant stops need confirmation. Run interrupt before resume.");
+    } else snapshot = await api.control({ runID: snapshot.runID, action, protocolVersion: operatorProtocolVersion, ...extra });
   }
   const pendingAtFence = snapshot.operatorStop?.inspectionReady === false ||
     snapshot.sessions?.some(session => session.pendingAdmissions?.length > 0);
