@@ -6,30 +6,40 @@ import fs from "node:fs/promises";
 import { matchesIdentity } from "./file-stat.js";
 
 const verdicts = { approve: "Approved", changes_requested: "Changes requested", blocked: "Blocked" };
+const orchestratorStatus = {
+  PLAN_REVIEW: "Reviewing plan", CLARIFYING: "Waiting for clarification",
+  BUILDING: "Waiting for builder", HANDOFF: "Waiting for builder to finish",
+  SELECTING: "Selecting reviewers", REVIEWING: "Waiting for reviewers",
+  REVIEW_HANDOFF: "Waiting for reviewers to finish", TRIAGING: "Triaging findings",
+  REPORTING: "Preparing report", BLOCKED: "Blocked", CANCELLED: "Cancelled", APPROVED: "Approved",
+};
 const phaseNames = {
   PLAN_REVIEWED: "Plan reviewed", HANDOFF: "Builder delivered candidate",
   REVIEWERS_SELECTED: "Reviewers selected", TRIAGING: "Triaging findings",
   TRIAGED: "Findings triaged", REPORTING: "Preparing report",
   BLOCKED: "Run blocked", CANCELLED: "Run cancelled", APPROVED: "HTML report ready",
   SUBAGENT_RETRY: "Retrying assignment", REPORT_RECOVERY: "Recovering reviewer report",
+  ROUND_BUDGET_EXTENDED: "Review round allowance renewed", DISPATCH_REJECTED: "Dispatch rejected",
+  REPORT_RECOVERY_REPORT: "Recovery report submitted", REPORT_RECOVERY_FINISHED: "Report recovery finished",
 };
 const clean = value => String(value ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").slice(0, 512);
 
-function recentSignals(run, reportReady) {
+function runSignals(run, reportReady) {
   const signals = [];
-  const add = (at, role, sessionID, label) => {
-    if (Number.isFinite(at)) signals.push({ at, role, sessionID: sessionID ?? null, label: clean(label) });
+  const add = (id, at, role, sessionID, label) => {
+    if (Number.isFinite(at)) signals.push({ id, at, role, sessionID: sessionID ?? null, label: clean(label) });
   };
-  add(run.startedAt, "orchestrator", run.root, "Plan enrolled");
-  for (const entry of run.history ?? []) {
-    if (!phaseNames[entry.phase]) continue;
+  add("enrolled", run.startedAt, "orchestrator", run.root, "Plan enrolled");
+  for (const [index, entry] of (run.history ?? []).entries()) {
+    const phase = phaseNames[entry.phase] ?? (entry.clarification !== undefined ? "Clarification recorded" : null);
+    if (!phase) continue;
     const role = entry.role ?? (entry.phase === "HANDOFF" ? "builder" : "orchestrator");
     const job = run.jobs.find(job => job.id === entry.dispatch);
     const sessionID = role === "orchestrator" ? run.root : job?.sessionID ??
       run.jobs.findLast(job => job.role === role && job.created <= entry.at)?.sessionID;
     const label = entry.phase === "APPROVED" && (!reportReady || entry.candidate !== run.candidate?.id)
-      ? "Reviews approved" : phaseNames[entry.phase];
-    add(entry.at, role, sessionID, entry.decision === "clarify" ? "Plan question pending" : label);
+      ? "Reviews approved" : phase;
+    add(`history:${index}`, entry.at, role, sessionID, entry.decision === "clarify" ? "Plan question pending" : label);
   }
   const batches = new Map();
   for (const job of run.jobs) {
@@ -42,16 +52,18 @@ function recentSignals(run, reportReady) {
     }
     if (job.submission) {
       const { at, verdict, findings } = job.submission;
-      add(at, job.role, job.sessionID, `${verdicts[verdict] ?? verdict}${findings ? ` · ${findings} finding(s)` : ""}`);
+      add(`report:${job.id}`, at, job.role, job.sessionID,
+        `${verdicts[verdict] ?? verdict}${findings ? ` · ${findings} finding${findings === 1 ? "" : "s"}` : ""}`);
     }
   }
   for (const batch of batches.values()) {
     const first = batch[0];
-    if (batch.length === 1) add(first.startedAt, first.role, first.sessionID, "Assignment started");
-    else add(Math.max(...batch.map(job => job.startedAt)), "orchestrator", run.root,
+    const id = `batch:${first.id}`;
+    if (batch.length === 1) add(id, first.startedAt, first.role, first.sessionID, "Assignment started");
+    else add(id, Math.max(...batch.map(job => job.startedAt)), "orchestrator", run.root,
       `Dispatched ${batch.length} reviewers`);
   }
-  return signals.sort((a, b) => a.at - b.at).slice(-3);
+  return signals.sort((a, b) => a.at - b.at);
 }
 
 export function deckSnapshot(run, sessionID, compact = false) {
@@ -70,7 +82,7 @@ export function deckSnapshot(run, sessionID, compact = false) {
   const roles = ["orchestrator", "builder", ...reviewers];
   const rows = roles.filter(role => !compact || role === "orchestrator" || spawned.has(run.sessions?.[role])).map(role => {
     if (role === "orchestrator") return { role, sessionID: run.root, waits: [],
-      status: approved ? "Report ready" : run.phase.replaceAll("_", " ").toLowerCase() };
+      status: approved ? "Report ready" : orchestratorStatus[run.phase] ?? "Coordinating" };
     const id = run.sessions?.[role];
     const last = latest.get(role);
     const job = last && last.sessionID === id && (role === "builder" || last.round === run.round) ? last : null;
@@ -107,7 +119,7 @@ export function deckSnapshot(run, sessionID, compact = false) {
     resolved: (run.findings ?? []).filter(f => f.status === "resolved").length,
     retries: run.subagentRetriesUsed ?? 0, maxRetries: run.maxSubagentRetries ?? 0,
     recovery: recoveryHint(run),
-    rows, signals: compact ? [] : recentSignals(run, approved),
+    rows, signals: compact ? [] : runSignals(run, approved),
   };
 }
 
@@ -151,6 +163,7 @@ function graphFragments(rows) {
 
 export async function registerDeck(ctx, gate, definition) {
   const cache = new Map();
+  const signalPrefix = id => `${gate.key}/${id}/deck-signals/`;
   const read = context => gate.runtime.wait("deck inspect", () => gate.ctx.storage.get(gate.key), undefined, context.signal);
   const liveMember = async (run, sessionID, context) => {
     try {
@@ -171,33 +184,59 @@ export async function registerDeck(ctx, gate, definition) {
   };
   const registration = await ctx.rpc.register(definition, {
     async snapshot(input, context) {
-      const key = `${input.sessionID}:${Boolean(input.compact)}`;
-      let saved = input.offset && cache.get(key);
-      if (saved) {
-        if (input.revision !== saved.revision || !await liveMember(saved.run, input.sessionID, context) ||
+      const pageKey = revision => `${input.sessionID}:${Boolean(input.compact)}:${revision}`;
+      let saved;
+      if (input.offset) {
+        saved = cache.get(pageKey(input.revision));
+        if (!saved || !await liveMember(saved.run, input.sessionID, context) ||
             (saved.run.root !== input.sessionID && !await liveMember(saved.run, saved.run.root, context))) return null;
       } else {
         const data = await scoped(input, context);
-        if (!data || input.offset) return null;
+        if (!data) return null;
+        if (!input.compact) {
+          let after;
+          do {
+            const page = await gate.runtime.wait("deck signals", () => gate.ctx.storage.scan({
+              prefix: signalPrefix(data.run.id), ...(after ? { after } : {}), limit: 128,
+            }), undefined, context.signal);
+            data.view.signals.push(...page.entries.map(entry => entry.value));
+            after = page.next;
+          } while (after);
+          data.view.signals.sort((a, b) => a.at - b.at);
+          // Send the suffix only when the client's entire prefix still matches.
+          // Late native events and edits to dispatch batches can change older rows.
+          const signals = data.view.signals;
+          const digest = entries => sha256(JSON.stringify([data.run.id, entries]));
+          const count = input.signalCount ?? 0;
+          data.view.signalDigest = digest(signals);
+          data.view.signalBase = 0;
+          if (count > 0 && count <= signals.length && input.signalDigest ===
+              (count === signals.length ? data.view.signalDigest : digest(signals.slice(0, count)))) {
+            data.view.signalBase = count;
+            data.view.signals = signals.slice(count);
+          }
+        }
         const fragments = graphFragments(data.view.rows);
-        const revision = fragments.length > 32 ? sha256(JSON.stringify(data.view)) : null;
+        const revision = Math.max(fragments.length, data.view.signals.length) > 32 ? sha256(JSON.stringify(data.view)) : null;
         saved = { run: { root: data.run.root, location: data.run.location ?? data.run.directory },
           view: data.view, fragments, revision };
         if (revision) {
-          if (cache.size >= 8) cache.delete(cache.keys().next().value);
+          const key = pageKey(revision);
+          if (!cache.has(key) && cache.size >= 8) cache.delete(cache.keys().next().value);
           cache.set(key, saved);
-        } else cache.delete(key);
+        }
       }
       const { run, view, fragments, revision } = saved;
       const offset = input.offset ?? 0;
       const rows = fragments.slice(offset, offset + 32);
-      const targets = [...new Set([...rows, ...view.signals].map(item => item.sessionID)
+      const signals = view.signals.slice(offset, offset + 32);
+      const targets = [...new Set([...rows, ...signals].map(item => item.sessionID)
         .filter(id => id && id !== run.root && id !== input.sessionID))];
       const unavailable = new Set(await Promise.all(targets.map(async id =>
         await liveMember(run, id, context) ? null : id)));
       const visible = item => unavailable.has(item.sessionID) ? { ...item, sessionID: null } : item;
-      return { ...view, rows: rows.map(visible), signals: view.signals.map(visible), revision,
-        next: offset + 32 < fragments.length ? offset + 32 : null };
+      return { ...view, rows: rows.map(visible), signals: signals.map(visible), revision,
+        next: offset + 32 < Math.max(fragments.length, view.signals.length) ? offset + 32 : null };
     },
     async openReport(input, context) {
       const data = await scoped(input, context);
@@ -212,5 +251,19 @@ export async function registerDeck(ctx, gate, definition) {
   gate.notifyDeck = root => {
     cache.clear();
     void Promise.resolve().then(() => registration.events.emit("updated", { root })).catch(() => {});
+  };
+  // Native attention can arrive while the workflow lock is waiting on a
+  // permission. Store by host event ID, independently of the controller queue.
+  gate.recordDeckAttention = async (event, signal) => {
+    const sessionID = event.type === "permission.asked" ? event.data.sessionID : event.data.form.sessionID;
+    const run = await read({ signal });
+    if (!run || event.location?.directory !== (run.location ?? run.directory) || event.created < run.startedAt ||
+        ["APPROVED", "CANCELLED"].includes(run.phase)) return;
+    const role = sessionID === run.root ? "orchestrator" : run.jobs.findLast(job => job.sessionID === sessionID)?.role;
+    if (!role) return;
+    await gate.runtime.wait("deck attention write", () => ctx.storage.set(signalPrefix(run.id) + event.id,
+      { id: event.id, at: event.created, role, sessionID,
+        label: event.type === "permission.asked" ? "Requested permission" : "Asked a question" }), undefined, signal);
+    gate.notifyDeck(run.root);
   };
 }

@@ -29,8 +29,11 @@ opened in the web browser.
 
 Click the swarm strip above the prompt or enter `/swarm-panel`. The terminal
 panel follows the run in the current session. It shows enrollment time, plan
-path, review round, findings, and retries. One continuous bar counts reports
-for the **current candidate**, including requests for changes.
+path, review round, findings, and retries. Both the panel and the strip show
+an activity wave during open-ended work. During review, the filled portion
+counts reports for the **current candidate**, including requests for changes.
+The bar turns yellow for input, red for a blocker, solid green on approval,
+and dim on cancellation. With animations disabled, the bar stays still.
 
 - Select a graph row with ↑/↓. Enter or click opens its native agent session.
   A dotted branch means the session has not spawned. Select a waiting reviewer
@@ -38,8 +41,11 @@ for the **current candidate**, including requests for changes.
   session and select the orchestrator to return to the root.
 - Role signatures are stable visual cues; names identify agents. Runtimes are
   per assignment. Unknown timestamps in older runs appear as `—`.
-- The timestamped **Signal Log** shows the latest events. Select a signal to
-  highlight its agent, then press Enter to inspect its session.
+- The timestamped **Signal Log** follows the latest three signals. Use the
+  mouse wheel or ↑/↓ inside the log to browse the full run. New events keep
+  your place while you read. Home selects the first signal; End or **Latest ↓**
+  returns to live updates. Tab switches between the graph and log without
+  losing your place. Enter opens the selected signal's agent session.
 - **Yellow / INPUT NEEDED:** open the question or permission request and
   respond in the owning session. **Red / BLOCKED:** read the recorded reason
   and recovery guidance. Both sides of the frame scan together; red takes

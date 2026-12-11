@@ -6,7 +6,7 @@ import path from "node:path";
 import { sha256 } from "../lib/protocol.js";
 import { isPlanForm, pendingRequests, readDeckPageSet, watchDeckStream } from "../lib/deck-client.js";
 import { deckSnapshot, registerDeck } from "../lib/deck.js";
-import { duration, scanPosition, signature, stateLabel, waveFrame } from "../lib/deck-display.js";
+import { duration, progressBar, scanPosition, signalWindow, signature, stateLabel, waveFrame } from "../lib/deck-display.js";
 
 function fixture() {
   const reviewers = Object.fromEntries(["audit", "test", "spec", "optional"].map(role =>
@@ -74,7 +74,7 @@ test("reopening a report requires its original identity, content and a current s
   const opened = [];
   let handlers;
   let rootDir = run.directory;
-  const gate = { runtime: { wait: (_, read) => read() }, ctx: { storage: { get: () => run },
+  const gate = { runtime: { wait: (_, read) => read() }, ctx: { storage: { get: () => run, scan: () => ({ entries: [] }) },
     session: { get: ({ sessionID }) => ({ location: { directory: sessionID === "root" ? rootDir : "/moved" },
       parentID: sessionID === "root" ? undefined : "root" }) } }, artifacts: () => [artifact],
     openReport: file => opened.push(file) };
@@ -164,7 +164,7 @@ test("large graph pages reuse the first projection; the strip omits unspawned re
   run.workflow.reviewers.spec.after = Object.keys(run.workflow.reviewers).filter(role => role !== "spec");
   let reads = 0, handlers;
   const gate = { runtime: { wait: (_, read) => read() }, ctx: {
-    storage: { get: () => { reads++; return run; } },
+    storage: { get: () => { reads++; return run; }, scan: () => ({ entries: [] }) },
     session: { get: () => ({ location: { directory: run.directory }, parentID: run.root }) },
   } };
   await registerDeck({ rpc: { register: (_, methods) => { handlers = methods; } } }, gate, {});
@@ -212,4 +212,108 @@ test("alert precedence, wave geometry, stable signatures and wall-clock formatti
   const glyphs = Array.from({ length: 128 }, (_, i) => signature(`role-${i}`));
   assert.equal(new Set(glyphs).size, 16);
   assert.equal(signature("role-7"), glyphs[7]);
+});
+
+test("role-specific status distinguishes the worker from the coordinator", () => {
+  const run = fixture();
+  run.phase = "BUILDING";
+  run.sessions.builder = "b";
+  run.jobs.push({ id: "3", sessionID: "b", role: "builder", sent: true });
+  const rows = () => Object.fromEntries(deckSnapshot(run, run.root).rows.map(row => [row.role, row.status]));
+  assert.equal(rows().orchestrator, "Waiting for builder");
+  assert.equal(rows().builder, "Building");
+  run.phase = "REVIEWING";
+  run.jobs[1].sent = true;
+  assert.equal(rows().orchestrator, "Waiting for reviewers");
+  assert.equal(rows().test, "Reviewing");
+  assert.equal(rows().audit, "Approved");
+});
+
+test("bar keeps its width and report fill; alerts scan in sync and terminal states stop", () => {
+  for (const width of [10, 64]) {
+    const meter = (phase, requests = [], now = 3000, motion = true) => {
+      const run = { phase, submitted: 1, total: 2, candidate: "c1" };
+      return progressBar(run, stateLabel(run, requests), width, now, motion, false);
+    };
+    for (const phase of ["PLAN_REVIEW", "CLARIFYING", "BUILDING", "SELECTING", "TRIAGING", "REPORTING"]) {
+      const bar = meter(phase);
+      assert.equal(bar.cells.length, width);
+      assert.ok(bar.cells.includes("peak"));
+      assert.ok(!bar.cells.includes("fill"));
+    }
+    for (const phase of ["REVIEWING", "REVIEW_HANDOFF", "BLOCKED"]) {
+      const bar = meter(phase, [{}]);
+      assert.equal(bar.cells.at(-1), "peak");
+      assert.equal(bar.accent, phase === "BLOCKED" ? "#ef5757" : "#e8b640");
+      const still = meter(phase, [{}], 3000, false);
+      assert.equal(still.cells.filter(c => c === "fill").length, width / 2);
+      assert.deepEqual(still, meter(phase, [{}], 5000, false));
+    }
+    assert.ok(meter("APPROVED").cells.every(c => c === "fill"));
+    assert.equal(meter("APPROVED").accent, "#49bd87");
+    assert.deepEqual(meter("CANCELLED"), meter("CANCELLED", [], 1000));
+    assert.equal(meter("CANCELLED").accent, "#808080");
+  }
+});
+
+test("the log follows the tail or keeps the selected row and viewport as signals arrive", () => {
+  const list = Array.from({ length: 8 }, (_, i) => ({ id: String(i), at: 100, label: "Same" }));
+  const before = list.slice(0, 6);
+  assert.deepEqual(signalWindow([], null).visible, []);
+  assert.equal(signalWindow(before, null).start, 3);
+  assert.equal(signalWindow(list, null).start, 5);
+  const anchor = before[4].id;
+  assert.deepEqual(signalWindow(before, anchor, 1), signalWindow(list, anchor, 1));
+  assert.equal(signalWindow(list, list[0].id).start, 0);
+});
+
+test("full run history is paged once, then refreshed by suffix, including stored native attention", async () => {
+  const run = fixture();
+  run.history = Array.from({ length: 70 }, (_, i) => ({ phase: "TRIAGED", at: 500 + i }));
+  const records = new Map();
+  let handlers;
+  const storage = {
+    get: () => run, set: (key, value) => records.set(key, value),
+    scan: ({ prefix }) => ({ entries: [...records].filter(([key]) => key.startsWith(prefix)).map(([, value]) => ({ value })) }),
+  };
+  const ctx = { storage, rpc: { register: (_, methods) => {
+    handlers = methods;
+    return { events: { emit: () => {} } };
+  } } };
+  const gate = { key: "active", runtime: { wait: (_, read) => read() }, ctx: { storage,
+    session: { get: () => ({ parentID: run.root, location: { directory: run.directory } }) } } };
+  await registerDeck(ctx, gate, {});
+  const pageSizes = [];
+  const refresh = previous => readDeckPageSet(async (offset, revision, cursor) => {
+    const page = await handlers.snapshot({ sessionID: run.root, offset, revision, ...cursor }, {});
+    pageSizes.push(page.signals.length);
+    return page;
+  }, previous);
+  const first = await refresh();
+  assert.equal(first.signals.length, 73);
+  assert.deepEqual(pageSizes.splice(0), [32, 32, 9]);
+  // One panel is still paging the initial log when another refreshes its tail.
+  const opening = await handlers.snapshot({ sessionID: run.root }, {});
+  await refresh(first);
+  assert.deepEqual(pageSizes.splice(0), [0]);
+  const middle = await handlers.snapshot({ sessionID: run.root, offset: opening.next, revision: opening.revision }, {});
+  assert.equal(middle.signals.length, 32);
+  const event = { type: "permission.asked", id: "attention", created: 800,
+    data: { sessionID: "a" }, location: { directory: run.directory } };
+  await gate.recordDeckAttention(event);
+  await gate.recordDeckAttention(event);
+  await gate.recordDeckAttention({ ...event, id: "unrelated", data: { sessionID: "other" } });
+  const next = await refresh(first);
+  assert.deepEqual(pageSizes.splice(0), [1]);
+  assert.equal(next.signals.at(-1).label, "Requested permission");
+  assert.equal(next.signals.length, 74);
+  assert.equal((await refresh(next)).signals, next.signals);
+  assert.deepEqual(pageSizes.splice(0), [0]);
+  await gate.recordDeckAttention({ ...event, type: "form.created", data: { form: { sessionID: run.root } },
+    id: "late", created: 300 });
+  const repaired = await refresh(next);
+  assert.equal(repaired.signals.length, 75);
+  assert.equal(repaired.signals[2].label, "Asked a question");
+  assert.deepEqual(pageSizes, [32, 32, 11]);
+  assert.deepEqual((await handlers.snapshot({ sessionID: run.root, compact: true }, {})).signals, []);
 });

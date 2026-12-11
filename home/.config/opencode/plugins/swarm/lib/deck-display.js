@@ -23,7 +23,7 @@ export function stateLabel(run, requests) {
 
 export function waveFrame(width, received, total, progress = null) {
   const filled = total ? Math.min(width, Math.round(width * received / total)) : 0;
-  const crest = progress === null ? -4 : Math.floor(width * progress);
+  const crest = progress === null ? -4 : Math.min(width - 1, Math.floor(width * progress));
   return Array.from({ length: width }, (_, i) => {
     if (i === crest) return "peak";
     if (i < crest && crest - i <= 2) return "tail";
@@ -33,4 +33,38 @@ export function waveFrame(width, received, total, progress = null) {
 
 export function scanPosition(ms) {
   return (1 - Math.cos((ms % 6000) * Math.PI / 3000)) / 2;
+}
+
+const runningColors = ["#42d5df", "#be98ff", "#64a9ff"];
+const lightRunningColors = ["#087c89", "#7a46ae", "#265fbe"];
+
+export function progressBar(run, state, width, now, motion, light, reportWave = null) {
+  const alert = state === "BLOCKED" || state === "INPUT NEEDED";
+  const approved = state === "APPROVED";
+  const cancelled = state === "CANCELLED";
+  const measured = ["REVIEWING", "REVIEW_HANDOFF"].includes(run.phase) ||
+    ((alert || cancelled) && !!run.candidate);
+  const moving = motion && !approved && !cancelled;
+  const cycle = Math.floor(now / 3000);
+  const progress = !moving ? null : alert ? scanPosition(now) : measured ? reportWave : now / 3000 - cycle;
+  const received = approved ? 1 : measured ? run.submitted : 0;
+  const cells = waveFrame(width, received, approved ? 1 : run.total, progress);
+  const palette = light ? lightRunningColors : runningColors;
+  const activityColor = moving && !measured ? cycle : Math.max(0, run.submitted - 1);
+  const accent = approved ? "#49bd87" : cancelled ? "#808080" : state === "BLOCKED" ? "#ef5757" :
+    state === "INPUT NEEDED" ? "#e8b640" : palette[activityColor % 3];
+  // Tint the entire alert track, including an alert before any review exists.
+  const track = state === "BLOCKED" ? "#ad4646" : state === "INPUT NEEDED" ? "#ac892f" :
+    !measured && !cancelled ? accent : light ? "#6c7180" : "#697388";
+  return { cells, accent, track, peak: alert || light ? accent : "#ffffff" };
+}
+
+// An absent anchor follows the tail. Stable IDs keep reading position when
+// events arrive, even if two signals have the same timestamp and text.
+export function signalWindow(signals, anchor, slot = 0) {
+  const last = signals.length - 1;
+  const index = anchor == null ? -1 : signals.findIndex(s => s.id === anchor);
+  const cursor = index < 0 ? last : index;
+  const start = Math.max(0, Math.min(cursor - slot, last - 2));
+  return { cursor, start, visible: signals.slice(start, start + 3) };
 }

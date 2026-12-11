@@ -147,6 +147,30 @@ async function pluginHost(t, options = {}) {
   };
 }
 
+test("a stalled attention write does not hold later events on the workflow stream", { timeout: 5000 }, async t => {
+  const host = await pluginHost(t);
+  const start = Promise.withResolvers();
+  const stalled = Promise.withResolvers();
+  const secondWrite = Promise.withResolvers();
+  host.ctx.event.subscribe = async function* ({ signal }) {
+    await start.promise;
+    for (const id of ["stalled", "next"]) {
+      yield { id, type: "permission.asked", created: Date.now(), location: host.ctx.location, data: { sessionID: root } };
+    }
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+  };
+  const set = host.ctx.storage.set;
+  host.ctx.storage.set = async (key, value) => {
+    if (key.endsWith("/stalled")) await stalled.promise;
+    await set(key, value);
+    if (key.endsWith("/next")) secondWrite.resolve();
+  };
+  await host.load({ deckRpc: {} });
+  await host.command("swarm", "--plan PLAN.md");
+  start.resolve();
+  try { await secondWrite.promise; } finally { stalled.resolve(); }
+});
+
 test("plugin package, entrypoint, and directory use the swarm identity", async () => {
   const manifest = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(manifest.name, "opencode-swarm");

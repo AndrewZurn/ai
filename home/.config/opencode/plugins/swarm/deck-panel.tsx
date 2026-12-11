@@ -1,12 +1,12 @@
 import { usePlugin } from "@opencode/plugin/tui"
 import { Rpc } from "@opencode/plugin/rpc"
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { deckDefinition } from "./lib/deck-rpc.js"
 import { GraphChanged, isPlanForm, pendingRequests, readDeckPageSet, watchDeckStream } from "./lib/deck-client.js"
-import { duration, scanPosition, signature, stateLabel, waveFrame } from "./lib/deck-display.js"
+import { duration, progressBar, scanPosition, signalWindow, signature, stateLabel } from "./lib/deck-display.js"
 import type { deckSnapshot } from "./lib/deck.js"
 
 type Run = NonNullable<ReturnType<typeof deckSnapshot>>
@@ -35,7 +35,9 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
   const [run, setRun] = createSignal<Run | null>()
   const [offline, setOffline] = createSignal(false)
   const [clock, setClock] = createSignal(Date.now())
-  const [waveStart, setWaveStart] = createSignal(0)
+  const [reportAt, setReportAt] = createSignal(0)
+  const [logAnchor, anchorLog] = createSignal<string | null>(null)
+  const [logSlot, setLogSlot] = createSignal(0)
   const [selection, select] = createSignal("")
   const [expanded, expand] = createSignal(false)
   const [connection, resetConnection] = createSignal(0)
@@ -58,9 +60,10 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
     let epoch = 0, live = false
     let previous: Run | null = null
     setRun(undefined)
+    setReportAt(0)
     select("")
     expand(false)
-    setWaveStart(0)
+    anchorLog(null)
     async function refresh() {
       dirty = true
       if (busy) return
@@ -71,25 +74,25 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
           const generation = epoch
           let next: Run | null
           try {
-            next = await readDeckPageSet((offset, revision) => client().snapshot({
-              sessionID, offset, compact: Boolean(props.compact), ...(revision ? { revision } : {}),
-            }, { location: loc, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]) })) as Run | null
+            next = await readDeckPageSet((offset, revision, cursor) => client().snapshot({
+              sessionID, offset, compact: Boolean(props.compact), ...cursor, ...(revision ? { revision } : {}),
+            }, { location: loc, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]) }), previous) as Run | null
           } catch (error) {
             if (controller.signal.aborted) return
             if (generation === epoch && !(error instanceof GraphChanged)) {
-              previous = null; setOffline(true); setWaveStart(0)
+              previous = null; setOffline(true)
             }
             continue
           }
           if (controller.signal.aborted) return
           if (epoch !== generation || !live) continue
-          if (props.motion && previous && next?.id === previous.id &&
-              next.candidate === previous.candidate && next.submitted > previous.submitted) {
-            setClock(Date.now())
-            setWaveStart(Date.now())
-          } else if (!next || next.candidate !== previous?.candidate) setWaveStart(0)
-          if (next?.id !== previous?.id) { select(""); expand(false) }
-          if (next?.report && !previous?.report) select(":report")
+          if (next?.id !== run()?.id) { select(""); expand(false); anchorLog(null) }
+          if (props.motion && previous && next?.id === previous.id && next.candidate === previous.candidate &&
+              next.submitted > previous.submitted) {
+            const now = Date.now()
+            setClock(now); setReportAt(now)
+          } else if (!previous || previous.candidate !== next?.candidate) setReportAt(0)
+          if (next?.report && !previous?.report && !logAnchor()) select(":report")
           previous = next
           setRun(next)
           setOffline(false)
@@ -98,26 +101,31 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
     }
     const stopStream = watchDeckStream(ctx.client.event, () => {
       epoch++; live = true; previous = null
-      setWaveStart(0); resetConnection(n => n + 1); void refresh()
+      resetConnection(n => n + 1); void refresh()
     }, () => {
-      epoch++; live = false; previous = null; setWaveStart(0); setOffline(true)
+      epoch++; live = false; previous = null; setOffline(true)
     }, event => {
-      if (event.type !== "rpc.swarm-deck.updated" || event.location?.directory === loc.directory) void refresh()
-    })
-    const stop = ctx.data.listen(({ details }) => {
-      if (details.type !== "permission.asked" && details.type !== "form.created") return
-      const owner = details.type === "permission.asked" ? details.data.sessionID : details.data.form.sessionID
-      const row = previous?.rows.find(row => owner === row.sessionID)
-      if (!row || !previous) return
+      if (event.type === "rpc.swarm-deck.updated") {
+        if (event.location?.directory === loc.directory) void refresh()
+        return
+      }
+      const id = event.data.sessionID
+      const affected = id === sessionID || id === previous?.root ||
+        previous?.rows.some(row => row.sessionID === id) || previous?.signals.some(signal => signal.sessionID === id)
+      const revalidateTargets = () => { epoch++; previous = null; void refresh() }
+      if (affected) { revalidateTargets(); return }
+      if (event.type !== "session.moved" || event.data.location.directory !== loc.directory || !previous) return
+      // Hidden targets have null session IDs. Probe the returning session's
+      // membership before invalidating an otherwise valid history cursor.
       const runID = previous.id
-      updateAttention(draft => {
-        if (draft.events.some(e => e.id === details.id)) return
-        draft.events = [...draft.events.slice(-31), { id: details.id, runID, sessionID: owner, role: row.role,
-          at: details.created, label: details.type === "permission.asked" ? "Requested permission" : "Asked a question" }]
-      })
+      void client().snapshot({ sessionID: id, compact: true }, {
+        location: loc, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]),
+      }).then(view => {
+        if (!controller.signal.aborted && live && previous?.id === runID && view?.id === runID) revalidateTargets()
+      }).catch(() => {})
     })
     const retry = setInterval(() => { if (live) void refresh() }, 15000)
-    onCleanup(() => { stop(); stopStream(); clearInterval(retry); controller.abort() })
+    onCleanup(() => { stopStream(); clearInterval(retry); controller.abort() })
   })
 
   const sessionKeys = createMemo(() => (run()?.rows ?? []).map(row => row.sessionID).filter(Boolean).join("|"))
@@ -153,25 +161,28 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
     state() === "APPROVED" ? "#49bd87" : ctx.theme.text.base
   const waveColor = () => (ctx.themeMode === "light" ? ["#087c89", "#7a46ae", "#265fbe"] :
     ["#42d5df", "#be98ff", "#64a9ff"])[Math.max(0, (run()?.submitted ?? 0) - 1) % 3]
+  const moving = createMemo(() => !!run() && props.motion && !offline() &&
+    !["APPROVED", "CANCELLED"].includes(state()) && (hasAlert() || !isReview() || reportAt() > 0))
   createEffect(() => {
-    const start = waveStart()
-    const scanning = props.motion && !props.compact && hasAlert()
     const ticking = !props.compact && run()?.rows.some(row => row.active && row.startedAt && !row.endedAt)
-    if (offline() || (!scanning && !start && !ticking)) return
+    if (offline() || (!moving() && !ticking)) return
     const timer = setInterval(() => {
-      setClock(Date.now())
-      if (start && Date.now() - start >= 900) setWaveStart(0)
-    }, scanning || start ? 60 : 1000)
+      const now = Date.now()
+      setClock(now)
+      if (reportAt() && now - reportAt() >= 900) setReportAt(0)
+    }, moving() ? 80 : 1000)
     onCleanup(() => clearInterval(timer))
   })
-  const bar = (width: number) => {
-    const current = run()!
-    const progress = waveStart() ? Math.max(0, (clock() - waveStart()) / 900) : null
-    return <text><For each={waveFrame(width, current.submitted, current.total, progress)}>{cell =>
-      <span fg={cell === "peak" ? "#ffffff" : cell === "tail" ? "#b2d9ed" :
-        cell === "fill" ? waveColor() : ctx.theme.text.weak}>{cell === "track" ? "─" : "━"}</span>
-    }</For></text>
-  }
+  const meter = createMemo(() => {
+    const current = run()
+    return current && progressBar(current, state(), props.compact ? 10 : Math.max(4, Math.min(64, props.width - 6)),
+      clock(), moving(), ctx.themeMode === "light", reportAt() ? (clock() - reportAt()) / 900 : null)
+  })
+  const bar = () => <text><Index each={meter()?.cells}>{cell =>
+    <span fg={cell() === "track" ? meter()!.track : cell() === "peak" ? meter()!.peak : meter()!.accent}>
+      {cell() === "track" ? "─" : cell() === "peak" ? "█" : cell() === "tail" ? "▓" : "━"}
+    </span>
+  }</Index></text>
   async function openSession(id?: string | null) {
     const current = run()
     if (!id || !current || offline()) return
@@ -213,15 +224,33 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
     r.role !== selection() && !requests().some(request => request.role === r.role)).map(row => row.role)))
   const folded = () => !expanded() && foldable().size > 5
   const rows = () => run()?.rows.filter(row => !folded() || !foldable().has(row.role)) ?? []
-  const signals = createMemo(() => [...(run()?.signals ?? []), ...attention.events.filter(e => e.runID === run()?.id)]
-    .sort((a, b) => a.at - b.at).slice(-3))
+  const signals = createMemo(() => {
+    // Keep any attention signals observed by the old TUI before a hot reload.
+    const events = new Map((attention.events ?? []).filter(e => e.runID === run()?.id).map(e => [e.id, e]))
+    if (!events.size) return run()?.signals ?? []
+    for (const signal of run()?.signals ?? []) events.set(signal.id, signal)
+    return [...events.values()].sort((a, b) => a.at - b.at)
+  })
+  const log = createMemo(() => signalWindow(signals(), logAnchor(), logSlot()))
+  const selectSignal = (index, slot) => {
+    select(":log")
+    setLogSlot(slot)
+    const last = signals().length - 1
+    anchorLog(index >= last || last < 0 ? null : signals()[index].id)
+  }
+  const moveLog = (delta, wheel = false) => {
+    const last = signals().length - 1
+    const index = Math.max(0, Math.min(last, log().cursor + delta))
+    const slot = wheel ? log().cursor - log().start : index - log().start
+    selectSignal(index, Math.max(0, Math.min(2, slot)))
+  }
   const actions = createMemo(() => [
     ...(requests().length ? [":requests"] : []), ...(run()?.report ? [":report"] : []),
     ...rows().map(row => row.role), ...(folded() || expanded() ? [":fold"] : []),
-    ...signals().map(s => `signal:${s.at}:${s.sessionID}:${s.label}`),
+    ...(signals().length ? [":log"] : []),
   ])
   const active = () => actions().includes(selection()) ? selection() : actions()[0]
-  const focusedSignal = () => signals().find(s => `signal:${s.at}:${s.sessionID}:${s.label}` === active())
+  const focusedSignal = () => active() === ":log" ? signals()[log().cursor] : null
   const waiting = () => rows().find(r => r.role === active())?.waits ?? []
   const activate = async (key = active()) => {
     select(key)
@@ -234,11 +263,16 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
   }
   if (!props.compact) {
     const step = delta => {
+      if (active() === ":log" && (delta > 0 || log().cursor > 0)) { moveLog(delta); return }
       const ids = actions()
       select(ids[Math.max(0, Math.min(ids.length - 1, ids.indexOf(active()) + delta))])
     }
     ctx.keymap.layer(() => ({ commands: [
       { bind: "up", run: () => step(-1) }, { bind: "down", run: () => step(1) },
+      { bind: "end", enabled: () => signals().length > 0, run: () => { select(":log"); anchorLog(null) } },
+      { bind: "home", enabled: () => active() === ":log", run: () => moveLog(-signals().length) },
+      { bind: "tab", enabled: () => signals().length > 0,
+        run: () => select(active() === ":log" ? "orchestrator" : ":log") },
       { bind: "return", run: () => activate() }, { bind: "escape", run: () => ctx.ui.panel.close() },
     ] }))
   }
@@ -268,7 +302,8 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
     run() === undefined ? "Loading swarm…" : "No swarm in this session"}</text>}>
     {props.compact ? <box flexDirection="row" gap={1} onMouseDown={() => panel()}>
       <text fg={color()}>{`◈ SWARM  R${pad(run()!.round)}  ${state()}`}</text>
-      <Show when={isReview() && !hasAlert() && !offline()}>{bar(10)}<text>{`${run()!.submitted}/${run()!.total}`}</text></Show>
+      {bar()}
+      <Show when={isReview()}><text>{`${run()!.submitted}/${run()!.total}`}</text></Show>
       <text onMouseDown={event => {
         if (run()?.report) { event.stopPropagation(); void report() }
         else if (requests().length && state() !== "BLOCKED") { event.stopPropagation(); void showRequests() }
@@ -287,15 +322,14 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
           <text>{`${run()!.title}   ·   ROUND ${pad(run()!.round)}/${pad(run()!.maxRounds)}`}</text>
           <text>{`STARTED  ${run()!.startedAt ? dateTime(run()!.startedAt) : "—"}`}</text>
           <text>{`PLAN     ${run()!.plan ?? "—"}`}</text>
-          <Show when={!run()!.report} fallback={<box marginTop={1}>
-            <text>{`RUN DEBRIEF   ${duration(run()!.startedAt, run()!.endedAt)} elapsed`}</text>
+          <text marginTop={1}>{run()!.report ? `RUN DEBRIEF   ${duration(run()!.startedAt, run()!.endedAt)} elapsed` :
+            isReview() ? `${state() === "BLOCKED" ? "LAST REVIEW" : "REVIEWING"} CANDIDATE ${pad(run()!.round)}   ${run()!.submitted}/${run()!.total} reports in` : run()!.phase.replaceAll("_", " ")}</text>
+          {bar()}
+          <Show when={run()!.report}><box>
             <text>{`Candidate ${run()!.round} · ${run()!.submitted}/${run()!.total} reports · ${run()!.resolved} findings resolved`}</text>
             <text id="deck-:report" fg={color()} onMouseDown={() => activate(":report")}>{`${mark(":report")}Open report ↗`}</text>
             <text>{run()!.report}</text>
-          </box>}>
-            <text marginTop={1}>{isReview() ? `${state() === "BLOCKED" ? "LAST REVIEW" : "REVIEWING"} CANDIDATE ${pad(run()!.round)}   ${run()!.submitted}/${run()!.total} reports in` : run()!.phase.replaceAll("_", " ")}</text>
-            <Show when={isReview()}>{bar(Math.max(4, Math.min(64, props.width - 6)))}</Show>
-          </Show>
+          </box></Show>
           <Show when={run()!.phase === "BLOCKED"}><text fg={color()}>{`! BLOCKED   ${run()!.reason}\n${run()!.recovery}`}</text></Show>
           <Show when={requests().length}><text id="deck-:requests" fg="#daa520" onMouseDown={() => activate(":requests")}>
             {`${mark(":requests")}⚠ INPUT NEEDED · ${requests().length} pending\n${pretty(requests()[0].role)} · ${requests()[0].label} ↗`}</text></Show>
@@ -319,16 +353,26 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
           <Show when={waiting().length}><text fg={waveColor()}>{`WAITING ON  ${waiting().map(pretty).join(", ")}`}</text></Show>
           <Show when={folded() || expanded()}><text id="deck-:fold" onMouseDown={() => activate(":fold")}>
             {`${mark(":fold")}${expanded() ? "▾ Collapse" : "▸ Show"} ${foldable().size} finished · ${run()!.rows.filter(r => foldable().has(r.role) && r.verdict === "approve").length} approved`}</text></Show>
-          <text marginTop={1}>SIGNAL LOG</text>
-          <For each={signals()}>{signal => {
-            const key = `signal:${signal.at}:${signal.sessionID}:${signal.label}`
-            return <text id={`deck-${key}`} onMouseDown={() => select(key)}>{`${mark(key)}${shortTime(signal.at)}  ${icon(signal.role)} ${pretty(signal.role)} · ${signal.label}`}</text>
-          }}</For>
+          <box id="deck-:log" marginTop={1} onMouseScroll={event => {
+            if (event.scroll?.direction !== "up" && event.scroll?.direction !== "down") return
+            event.stopPropagation()
+            moveLog(event.scroll.direction === "up" ? -1 : 1, true)
+          }}>
+            <box flexDirection="row" gap={1}>
+              <text>{`SIGNAL LOG   ${signals().length ? `${log().start + 1}–${log().start + log().visible.length} of ` : ""}${signals().length}`}</text>
+              <text onMouseDown={() => { select(":log"); anchorLog(null) }}>Latest ↓</text>
+            </box>
+            <For each={log().visible}>{(signal, slot) =>
+              <text onMouseDown={() => selectSignal(log().start + slot(), slot())}>
+                {`${focusedSignal()?.id === signal.id ? "› " : "  "}${shortTime(signal.at)}  ${icon(signal.role)} ${pretty(signal.role)} · ${signal.label}`}
+              </text>
+            }</For>
+          </box>
         </scrollbox>
         {rail()}
       </box>
       <text>{frame(`╰─ ${run()!.open} open findings `, ` ${run()!.retries}/${run()!.maxRetries} retries ─╯`)}</text>
-      <text>{`↑↓ Select   Enter ${active() === ":report" ? "Open report" : active() === ":requests" ? "Review request" : "Inspect"}   Esc Close`}</text>
+      <text>{`↑↓ Select   Tab Graph/log   Enter ${active() === ":report" ? "Open report" : active() === ":requests" ? "Review request" : "Inspect"}   Esc Close`}</text>
     </box>}
   </Show>
 }

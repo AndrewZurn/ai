@@ -1,17 +1,21 @@
 // All pages describe one committed ledger. Never combine revisions on a busy run.
 export class GraphChanged extends Error {}
 
-export async function readDeckPageSet(read) {
+export async function readDeckPageSet(read, previous = null) {
   for (let attempt = 0; ; attempt++) {
-    try { return await readPages(read); }
+    try { return await readPages(read, previous); }
     catch (error) { if (!(error instanceof GraphChanged) || attempt >= 2) throw error; }
   }
 }
 
-async function readPages(read) {
-  const first = await read(0);
+async function readPages(read, previous) {
+  const cursor = previous?.signalDigest ? {
+    signalCount: previous.signals.length, signalDigest: previous.signalDigest,
+  } : {};
+  const first = await read(0, undefined, cursor);
   if (!first) return null;
   const rows = new Map();
+  const signals = new Map();
   let page = first;
   for (;;) {
     if (page?.id !== first.id || page.revision !== first.revision)
@@ -21,7 +25,15 @@ async function readPages(read) {
       if (previous) previous.waits.push(...row.waits);
       else rows.set(row.role, { ...row, waits: [...row.waits] });
     }
-    if (page.next == null) return { ...first, rows: [...rows.values()] };
+    for (const signal of page.signals ?? []) {
+      const id = signal.id ?? `${signal.at}:${signal.sessionID}:${signal.label}`;
+      signals.set(id, { ...signal, id });
+    }
+    if (page.next == null) {
+      const suffix = [...signals.values()];
+      const prefix = first.signalBase ? previous.signals : [];
+      return { ...first, rows: [...rows.values()], signals: suffix.length ? prefix.concat(suffix) : prefix };
+    }
     page = await read(page.next, first.revision);
   }
 }

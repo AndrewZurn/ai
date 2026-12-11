@@ -37,6 +37,8 @@ import { Rpc } from "@opencode/plugin/rpc";
 import fs from "node:fs/promises";
 import { operatorDefinition } from "./lib/operator-protocol.js";
 import { registerOperator } from "./lib/operator.js";
+import { registerDeck } from "./lib/deck.js";
+import { deckDefinition } from "./lib/deck-rpc.js";
 import { SwarmController } from "./lib/controller.js";
 export default Plugin.define({
   id: "swarm-smoke",
@@ -62,6 +64,7 @@ export default Plugin.define({
     });
     await ctx.session.hook("title", event => { event.result = { title: "Swarm smoke" }; });
     const gate = new SwarmController(ctx, ctx.location.directory);
+    await registerDeck(ctx, gate, Rpc.define(deckDefinition));
     const resume = await registerOperator({ session: ctx.session, rpc: { register: (definition, methods) =>
       ctx.rpc.register(definition, Object.fromEntries(Object.entries(methods).map(([name, handle]) =>
         [name, async (...args) => {
@@ -76,7 +79,10 @@ export default Plugin.define({
         await fs.writeFile(${JSON.stringify(path.join(project, "clarification.txt"))}, prompt.text);
         await ctx.storage.set(gate.key, {id: "run_smoke", root: sessionID, phase: "BLOCKED",
           location: ctx.location.directory, directory: ctx.location.directory, round: 5, maxRounds: 5,
-          plan: { content: "Smoke plan", sha256: "smoke" }, jobs: [], blockCause: { id: "block_smoke" }});
+          plan: { content: "Smoke plan", sha256: "smoke" }, jobs: [], blockCause: { id: "block_smoke" },
+          startedAt: 100, history: ["PLAN_REVIEWED", "HANDOFF", "REVIEWERS_SELECTED", "BLOCKED"].map(
+            (phase, i) => ({ at: 200 + i, phase })) });
+        gate.notifyDeck(sessionID);
         await resume(sessionID, prompt);
       },
     }));
@@ -230,12 +236,34 @@ try:
       sent = time.monotonic()
       stage = 4
     elif stage == 4 and time.monotonic() - sent > 0.5:
+      os.write(master, b"\\x15/swarm-panel")
+      sent = time.monotonic()
+      stage = 4.5
+    elif stage == 4.5 and time.monotonic() - sent > 0.3:
+      os.write(master, b"\\r")
+      stage = 5
+    elif stage == 5 and b"SWARM GRAPH" in text:
+      os.write(master, b"\\x1b[F")
+      sent = time.monotonic()
+      stage = 6
+    elif stage == 6 and b"SIGNAL LOG" in text and b"Run blocked" in text and time.monotonic() - sent > 0.2:
+      output = b""
+      os.write(master, b"\\x1b[H")
+      stage = 7
+    elif stage == 7 and b"Plan enrolled" in text:
+      output = b""
+      os.write(master, b"\\x1b[F")
+      stage = 8
+    # The renderer patches just the changed digits of "1–3" -> "3–5"
+    # and can skip matching letters in the last row ("Run blocked").
+    elif stage == 8 and re.search(rb"3(?:.{0,4})5", text) and b"Run b" in text:
+      stage = 9
       print(json.dumps({"stage": stage}))
       break
     if child.poll() is not None: break
   else: pass
-  if stage != 4:
-    print(json.dumps({"stage": stage, "output": re.sub(rb" {2,}", b" ", text)[:12000].decode("utf8", "replace"),
+  if stage != 9:
+    print(json.dumps({"stage": stage, "deck": [s.decode() for s in re.findall(rb"[A-Za-z0-9][A-Za-z 0-9/]{1,}", text)[:150]],
       "calls": open("calls.jsonl").read() if os.path.exists("calls.jsonl") else "none"}))
     sys.exit(1)
 finally:
@@ -249,7 +277,7 @@ finally:
   const result = await exec("python3", ["-c", driver, binary, "--server", url, "--session", root.id, project], {
     cwd: project, env: { ...env, OPENCODE_PASSWORD: password }, timeout: 45_000, maxBuffer: 1024 * 1024,
   }).catch(error => assert.fail(error.stdout || error.message));
-  assert.equal(JSON.parse(result.stdout).stage, 4);
+  assert.equal(JSON.parse(result.stdout).stage, 9);
   assert.equal(await fs.readFile(path.join(project, "clarification.txt"), "utf8"), "preserve-smoke-contract.");
   const shapes = JSON.parse(await fs.readFile(path.join(project, "native-shapes.json"), "utf8"));
   assert.equal(shapes.session.agent, "orchestrator");

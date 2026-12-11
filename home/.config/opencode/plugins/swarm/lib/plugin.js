@@ -261,10 +261,19 @@ export async function setup(ctx, dependencies = {}) {
         try {
           for await (const event of ctx.event.subscribe({
             types: ["session.execution.succeeded", "session.execution.failed",
-              "session.execution.interrupted", "session.agent.selected", "session.moved", "filesystem.changed"],
+              "session.execution.interrupted", "session.agent.selected", "session.moved", "filesystem.changed",
+              "permission.asked", "form.created"],
             signal: abort.signal,
           })) {
             if (event.location?.directory !== ctx.location.directory) continue
+            if (event.type === "permission.asked" || event.type === "form.created") {
+              // Each event has its own storage key. A slow write must not
+              // delay recovery or other attention events on this stream.
+              void gate.recordDeckAttention?.(event, abort.signal).catch(error => {
+                if (!abort.signal.aborted) console.error("swarm signal log write failed", error)
+              })
+              continue
+            }
             // Session operations can themselves publish events on this stream.
             void recover()
           }
