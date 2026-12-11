@@ -324,6 +324,7 @@ Shared swarm options are set in `config/opencode/common.json`, in the
 {
   "package": "./plugins/swarm",
   "options": {
+    "maxRounds": 8,
     "timeoutMinutes": 180,
     "operationTimeoutSeconds": 300,
     "candidateIgnore": ["**/.playwright-mcp/**", "**/test-results/**", "**/build/**"]
@@ -341,7 +342,7 @@ turn with the configured limit; it does not extend the old turn.
 A profile can replace `config.plugins`, but arrays replace the entire shared
 array, so include the swarm entry and its options to retain these settings.
 The plugin's fallback limits without options remain 30 minutes and 60 seconds;
-`maxRounds` still defaults to five.
+`maxRounds` is explicitly set to eight candidate rounds.
 
 The example abbreviates the full `candidateIgnore` list in the shared file.
 Defaults exclude **untracked** Playwright/test output and common Node/TypeScript,

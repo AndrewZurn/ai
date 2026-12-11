@@ -155,6 +155,7 @@ for (const profile of ["work", "personal"]) {
     const shared = JSON.parse(fs.readFileSync(path.join(f.repo, "config/opencode/common.json"), "utf8"));
     assert.deepEqual(f.config().plugins, shared.plugins);
     const options = f.config().plugins[0].options;
+    assert.equal(options.maxRounds, 8);
     assert.equal(options.timeoutMinutes, 180);
     assert.equal(options.operationTimeoutSeconds, 300);
     assert.equal(options.maxSubagentRetries, 3);

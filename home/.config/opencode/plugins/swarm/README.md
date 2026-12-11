@@ -321,6 +321,7 @@ Set `candidateIgnore` in the swarm plugin's `options` (not `workflow.json`):
 {
   "package": "./plugins/swarm",
   "options": {
+    "maxRounds": 8,
     "timeoutMinutes": 180,
     "operationTimeoutSeconds": 300,
     "candidateIgnore": [
