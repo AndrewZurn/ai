@@ -32,7 +32,7 @@ panel follows the run in the current session. It shows enrollment time, plan
 path, review round, findings, and retries. Both the panel and the strip show
 an activity wave during open-ended work. During review, the filled portion
 counts reports for the **current candidate**, including requests for changes.
-The bar turns yellow for input, red for a blocker, solid green on approval,
+The bar turns yellow for input, red for a blocker, shimmering green on approval,
 and dim on cancellation. With animations disabled, the bar stays still.
 
 - Select a graph row with ↑/↓. Enter or click opens its native agent session.
@@ -54,7 +54,8 @@ and dim on cancellation. With animations disabled, the bar stays still.
   An unchanged, already approved
   candidate with a pending report request can retry reporting with `/swarm-resume`.
 - After approval, **Open report ↗** reopens the recorded HTML file in a browser
-  on the server machine. The deck also shows its path.
+  on the server machine. Green highlights scan up and down both sides of the
+  expanded deck. The deck also shows the report path.
 
 Set `animations: false` in `cli.json` for static borders and instant progress
 updates. The swarm plugin options also accept `animations: false` and
