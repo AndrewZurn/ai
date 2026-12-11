@@ -25,6 +25,34 @@ After reviews pass, the orchestrator produces an HTML summary through the
 plugin. The file is saved in `<repository-root>/.swarms/` and automatically
 opened in the web browser.
 
+## Swarm Command
+
+Click the swarm strip above the prompt or enter `/swarm-panel`. The terminal
+panel follows the run in the current session. It shows enrollment time, plan
+path, review round, findings, and retries. One continuous bar counts reports
+for the **current candidate**, including requests for changes.
+
+- Select a graph row with ↑/↓. Enter or click opens its native agent session.
+  A dotted branch means the session has not spawned. Select a waiting reviewer
+  to highlight its outstanding dependencies. Use `/swarm-panel` in a child
+  session and select the orchestrator to return to the root.
+- Role signatures are stable visual cues; names identify agents. Runtimes are
+  per assignment. Unknown timestamps in older runs appear as `—`.
+- The timestamped **Signal Log** shows the latest events. Select a signal to
+  highlight its agent, then press Enter to inspect its session.
+- **Yellow / INPUT NEEDED:** open the question or permission request and
+  respond in the owning session. **Red / BLOCKED:** read the recorded reason
+  and recovery guidance. Both sides of the frame scan together; red takes
+  precedence, and any pending requests stay accessible.
+  At the review-round limit, start a new run. An unchanged, already approved
+  candidate with a pending report request can retry reporting with `/swarm-resume`.
+- After approval, **Open report ↗** reopens the recorded HTML file in a browser
+  on the server machine. The deck also shows its path.
+
+Set `animations: false` in `cli.json` for static borders and instant progress
+updates. The swarm plugin options also accept `animations: false` and
+`plainGlyphs: true`. Press Escape to close the deck.
+
 ## Use
 
 Requires OpenCode V2's current server plugin API (`Plugin.define`, transforms,

@@ -132,6 +132,8 @@ export class SwarmController {
 
   async save() {
     await this.ctx.storage.set(this.key, this.run);
+    // The deck is an observer. A disconnected TUI cannot affect a commit.
+    this.notifyDeck?.(this.run.root);
   }
 
   async commit(result = this.run) {
@@ -685,6 +687,10 @@ export class SwarmController {
         `Session ${sessionID} has an unsettled admission; retry stopping it after the request settles.`);
       const stopped = await this.ctx.session.get({ sessionID });
       requireThat(!isBusy(stopped), `Session ${sessionID} is still running.`);
+      for (const job of this.run.jobs) {
+        if (job.sessionID === sessionID && job.startedAt && !job.endedAt)
+          job.endedAt = this.now();
+      }
       // Always attempt to stop execution first. Missing history must prevent
       // reuse, not prevent an interrupt of a busy participant.
       if (uncertain.length && !participantInboxesConfirmed) {
@@ -865,6 +871,7 @@ export class SwarmController {
         });
       }
       await this.authorize(job.sessionID, [job.role]);
+      job.sessionCreated = true;
     } else if (!this.isActiveOrchestrator(await this.ctx.session.get({ sessionID: job.sessionID }))) {
       return "inactive";
     }
@@ -967,6 +974,7 @@ export class SwarmController {
       // including notices created by recovery rather than by a normal commit.
       await this.save();
     }
+    const batchAt = pending.length ? this.now() : null;
     const results = await Promise.allSettled(pending.map(async job => {
       let admitting = false;
       try {
@@ -1005,6 +1013,8 @@ export class SwarmController {
         throw error;
       }
       job.sent = true;
+      job.startedAt = this.now();
+      job.batchAt = batchAt;
     }));
     const failure = results.find(result => result.status === "rejected");
     if (failure && !terminal(this.run.phase)) {
@@ -1053,7 +1063,7 @@ export class SwarmController {
         await this.ctx.storage.set(`${this.key}/${this.run.id}`, this.run);
       }
       this.run = {
-        version: 2, id: id("run"), root: sessionID, directory: this.directory,
+        version: 2, id: id("run"), root: sessionID, directory: this.directory, startedAt: this.now(),
         title: runTitle(task, document), titleError: null,
         location: root.location.directory,
         requirements: task, context, plan: document,
@@ -1174,6 +1184,9 @@ export class SwarmController {
         this.run = next;
         this.job(role).done = true;
         this.job(role).submittedDispatch = admitted;
+        this.job(role).submission ??= {
+          at: this.now(), verdict: input.verdict, findings: input.findings.length,
+        };
         if (this.job(role).kind === "report_only") {
           this.run.history.push({
             at: this.now(), phase: "REPORT_RECOVERY_REPORT", role,
@@ -1350,6 +1363,7 @@ export class SwarmController {
       for (const job of this.run.jobs.filter(job =>
         job.role !== "orchestrator" && !job.finished && !job.cancelled)) {
         const completion = await this.outcome(job);
+        if (Number.isFinite(completion?.time?.created)) job.endedAt = completion.time.created;
         if (completion && (!Number.isFinite(completion.time?.created) ||
           completion.time.created >= job.deadline)) {
           await this.block(`${job.role} completed after its deadline or has unverifiable timing.`);

@@ -305,7 +305,11 @@ saved text/hash throughout execution, recovery and resume. Source-file changes
 do not refresh requirements. To adopt a revised plan, cancel an unfinished run
 and explicitly start a new `/swarm --plan <path>` run.
 Use `/swarm-status`, `/swarm-resume`, and `/swarm-cancel` to inspect or control
-the run. Status, resume, and handoffs reuse compact views of one durable ledger;
+the run. In the terminal, click the status strip above the prompt or use
+`/swarm-panel` to see live review progress, agent sessions, requests, and the
+final report. See [Swarm Command](home/.config/opencode/plugins/swarm/README.md#swarm-command).
+
+Status, resume, and handoffs reuse compact views of one durable ledger;
 agents retrieve full requirements and evidence in bounded `swarm_context` pages.
 The complete audit ledger and integrity manifests stay out of chat.
 After implementation starts and before completion, new user input blocks

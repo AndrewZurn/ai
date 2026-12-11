@@ -2675,6 +2675,10 @@ test("builder completes before parallel review dispatch; all three approvals are
   await reviewReady(f);
   assert.equal(f.deliveries.size, 6);
   const builder = f.sessions.get(f.state().sessions.builder);
+  const assignment = f.state().jobs.find(job => job.role === "builder");
+  assert(assignment.sessionCreated);
+  assert(assignment.startedAt >= f.state().startedAt);
+  assert(assignment.endedAt >= assignment.startedAt);
   assert.deepEqual(builder.permissions, f.sessions.get("ses_root").permissions);
   const prompt = [...f.deliveries.values()].find(item => item.sessionID === builder.id).text;
   assert.match(prompt, /swarm_context/);
@@ -2690,6 +2694,11 @@ test("builder completes before parallel review dispatch; all three approvals are
   await f.tool("report", reportInput(f), reviewers[2]);
   assert.equal(f.state().phase, "APPROVED");
   assert.deepEqual(requiredReviewers(f.state()), reviewers);
+  for (const job of f.state().jobs.filter(job => reviewers.includes(job.role))) {
+    assert.equal(job.submission.verdict, "approve");
+    assert(job.submission.at >= job.startedAt);
+    assert(job.endedAt >= job.submission.at);
+  }
   assert.equal(f.state().sessions[uiReviewer], undefined);
   assert(!f.state().jobs.some(job => job.role === uiReviewer));
 });

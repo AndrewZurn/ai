@@ -5,6 +5,7 @@ import { repository } from "./snapshot.js"
 import { orchestratorInstructions, reportOnlyInstructions } from "./instructions.js"
 import { planCommand } from "./plan.js"
 import { registerOperator } from "./operator.js"
+import { registerDeck } from "./deck.js"
 import { planFailureSummary } from "./plan-diagnostics.js"
 
 const statusTools = new Set(["swarm_status", "swarm_context"])
@@ -66,6 +67,7 @@ export async function setup(ctx, dependencies = {}) {
       "builder", ...Object.keys(gate.workflow?.reviewers ?? {}),
     ])
     if (dependencies.operatorRpc) await registerOperator(ctx, gate, dependencies.operatorRpc)
+    if (dependencies.deckRpc) await registerDeck(ctx, gate, dependencies.deckRpc)
 
     // Markdown creates the builder ID; derive its base prompt and permissions
     // from the resolved Build definition, without assigning a shared model.
