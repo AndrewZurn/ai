@@ -91,7 +91,7 @@ export default Plugin.define({
         await ctx.storage.set(gate.key, {id: "run_smoke", root: sessionID, phase: "BLOCKED",
           location: ctx.location.directory, directory: ctx.location.directory, round: 5, maxRounds: 5,
           plan: { content: "Smoke plan", sha256: "smoke" }, jobs: [], blockCause: { id: "block_smoke" },
-          startedAt: 100, history: ["PLAN_REVIEWED", "HANDOFF", "REVIEWERS_SELECTED", "BLOCKED"].map(
+          startedAt: 100, history: [...Array(9).fill("TRIAGED"), "PLAN_REVIEWED", "HANDOFF", "REVIEWERS_SELECTED", "BLOCKED"].map(
             (phase, i) => ({ at: 200 + i, phase })) });
         gate.notifyDeck(sessionID);
         await resume(sessionID, prompt);
@@ -282,9 +282,9 @@ try:
       output = b""
       os.write(master, b"\\x1b[F")
       stage = 8
-    # The renderer patches just the changed digits of "1–3" -> "3–5"
+    # The renderer patches just the changed digits of "1–12" -> "3–14"
     # and can skip matching letters in the last row ("Run blocked").
-    elif stage == 8 and re.search(rb"3(?:.{0,4})5", text) and b"Run b" in text:
+    elif stage == 8 and re.search(rb"3(?:.{0,5})4", text) and b"Run b" in text:
       output = b""
       api("post", "/api/session/" + sys.argv[5] + "/command", "--data", '{"name":"smoke-approve","text":""}')
       stage = 9

@@ -62,12 +62,14 @@ export function progressBar(run, state, width, now, motion, light, reportWave = 
   return { cells, accent, track, tail: accent, peak: alert || light ? accent : "#ffffff" };
 }
 
+const signalWindowSize = 12;
+
 // An absent anchor follows the tail. Stable IDs keep reading position when
 // events arrive, even if two signals have the same timestamp and text.
 export function signalWindow(signals, anchor, slot = 0) {
   const last = signals.length - 1;
   const index = anchor == null ? -1 : signals.findIndex(s => s.id === anchor);
   const cursor = index < 0 ? last : index;
-  const start = Math.max(0, Math.min(cursor - slot, last - 2));
-  return { cursor, start, visible: signals.slice(start, start + 3) };
+  const start = Math.max(0, Math.min(cursor - slot, signals.length - signalWindowSize));
+  return { cursor, start, visible: signals.slice(start, start + signalWindowSize) };
 }

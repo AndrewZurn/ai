@@ -242,7 +242,7 @@ function Deck(props: { sessionID: string; width: number; compact?: boolean; moti
     const last = signals().length - 1
     const index = Math.max(0, Math.min(last, log().cursor + delta))
     const slot = wheel ? log().cursor - log().start : index - log().start
-    selectSignal(index, Math.max(0, Math.min(2, slot)))
+    selectSignal(index, Math.max(0, Math.min(log().visible.length - 1, slot)))
   }
   const actions = createMemo(() => [
     ...(requests().length ? [":requests"] : []), ...(run()?.report ? [":report"] : []),
