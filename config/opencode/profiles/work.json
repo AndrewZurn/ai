@@ -11,7 +11,7 @@
     "model": "openai/gpt-6.2-sol",
     "agents": {
       "build": {
-        "model": "openai/gpt-6-luna#max"
+        "model": "openai/gpt-6.2-sol#medium"
       },
       "plan": {
         "model": "openai/gpt-6.2-astra#xhigh"
@@ -20,10 +20,10 @@
         "model": "openai/gpt-6.2-astra#high"
       },
       "builder": {
-        "model": "openai/gpt-6-luna#max"
+        "model": "openai/gpt-6.2-sol#medium"
       },
       "test-engineer": {
-        "model": "openai/gpt-6-luna#max"
+        "model": "openai/gpt-6.2-sol#medium"
       },
       "ui-design-reviewer": {
         "model": "openai/gpt-6.2-sol#medium"

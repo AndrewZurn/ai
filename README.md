@@ -256,8 +256,9 @@ with a reason. Once selected, a specialist remains required through repair
 rounds. Every mandatory and selected reviewer must approve the same candidate.
 Both browser reviewers use independent Playwright MCP servers for web UI work;
 non-web UI uses platform-appropriate checks.
-The test engineer can run allowlisted local checks, temporary Node/Python probes,
-and loopback test servers without repeated approval. Unknown commands,
+The test engineer can run allowlisted local checks, all `sed`/`printf` calls,
+project `scripts/*` scripts directly or through Bash/sh/Zsh, temporary Node/Python
+probes, and loopback test servers without repeated approval. Unknown commands,
 installs/downloads, every `npx` command, destructive actions, production access,
 and real credentials still need permission. Permanent source/test edits remain
 denied, and test commands must not change candidate files.

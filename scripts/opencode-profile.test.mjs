@@ -808,11 +808,16 @@ test("test engineer preapproves local testing, not arbitrary shell commands or p
     "/private/var/folders/_m/30vlc0bd0gbbfz6383pdzzc80000gn/T/opencode",
     "/another/session/temp",
   ]) {
+    assert.equal(effect("shell",
+      `TMPDIR=${tmpdir} ./scripts/run-test ./gradlew --offline --console=plain pipelineTest --tests com.dexcom.platform.api.partner.pipeline.CodecFramingTests --rerun-tasks`),
+      "allow");
     const prefix = `TMPDIR=${tmpdir} TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1`;
     assert.equal(effect("shell",
       `${prefix} ./scripts/run-test ./gradlew --offline --console=plain pipelineTest pipelineIntegrationTest pipelinePackageCheck --rerun-tasks`),
       "allow");
     for (const command of [
+      `TMPDIR=${tmpdir} ./scripts/other-test ./gradlew test`,
+      `TMPDIR=${tmpdir} ./scripts/run-test unfamiliar-command`,
       `TMPDIR=${tmpdir} TESTCONTAINERS_HOST_OVERRIDE=0.0.0.0 ./scripts/run-test ./gradlew test`,
       `${prefix} ./scripts/other-test ./gradlew test`,
       `${prefix} ./scripts/run-test unfamiliar-command`,
@@ -825,9 +830,16 @@ test("test engineer preapproves local testing, not arbitrary shell commands or p
     "git log --oneline -5", "git ls-files --others --exclude-standard",
     "git check-ignore coverage/report.json", "git rev-parse --show-toplevel",
     "mktemp -d", "node --test test/*.test.js",
+    "sed", "sed -n '1,40p' file.txt",
+    "sed -i.bak 's/before/after/g' /approved-temp/fixture.txt",
+    "printf", "printf '%s\\n' result",
     "node -e 'console.log(1)'", "node /approved-temp/probe.mjs",
     "python -c 'print(1)'", "python3 /approved-temp/probe.py", "pytest -q",
     "bash -n scripts/link-home.sh", "bash scripts/test-links.sh",
+    "scripts/check.sh", "./scripts/check.sh --verbose", "./scripts/nested/probe --flag",
+    "bash scripts/link-home.sh", "bash ./scripts/nested/check.sh --verbose",
+    "sh scripts/check.sh", "sh ./scripts/check.sh --verbose",
+    "zsh scripts/check.zsh", "zsh ./scripts/nested/check.zsh --verbose",
     "npm test", "npm test -- --runInBand", "npm run test", "npm run test:unit",
     "npm run check", "npm run check:types", "npm run lint", "npm run typecheck",
     "npm run build", "npm run dev", "npm run dev -- --host 127.0.0.1",
@@ -845,7 +857,8 @@ test("test engineer preapproves local testing, not arbitrary shell commands or p
     "pnpm dlx playwright", "bunx playwright", "pip install pytest",
     "python3.12 -m pytest", "uv run pytest", "brew install node",
     "curl https://example.com/script.sh", "wget https://example.com/script.sh",
-    "bash -c 'touch source.js'", "bash scripts/link-home.sh", "sh script.sh",
+    "bash -c 'touch source.js'", "sh script.sh", "bash other-scripts/check.sh",
+    "sh ../scripts/check.sh", "rm scripts/check.sh", "echo scripts/check.sh",
     "git push", "git reset --hard", "git clean -fd", "git checkout -- source.js",
     "rm -rf build", "sudo true", "killall node", "docker compose up",
     "docker compose --file compose.test.yml up", "docker ps",

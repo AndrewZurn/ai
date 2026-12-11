@@ -31,6 +31,12 @@ permissions:
     resource: "mktemp *"
     effect: allow
   - action: shell
+    resource: "sed *"
+    effect: allow
+  - action: shell
+    resource: "printf *"
+    effect: allow
+  - action: shell
     resource: "node *"
     effect: allow
   - action: shell
@@ -46,7 +52,28 @@ permissions:
     resource: "bash -n *"
     effect: allow
   - action: shell
-    resource: "bash scripts/test*"
+    resource: "./scripts/*"
+    effect: allow
+  - action: shell
+    resource: "./scripts/*"
+    effect: allow
+  - action: shell
+    resource: "bash scripts/*"
+    effect: allow
+  - action: shell
+    resource: "bash ./scripts/*"
+    effect: allow
+  - action: shell
+    resource: "sh scripts/*"
+    effect: allow
+  - action: shell
+    resource: "sh ./scripts/*"
+    effect: allow
+  - action: shell
+    resource: "zsh scripts/*"
+    effect: allow
+  - action: shell
+    resource: "zsh ./scripts/*"
     effect: allow
   - action: shell
     resource: "npm test *"
@@ -100,6 +127,12 @@ permissions:
     resource: "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 ./gradlew *"
     effect: allow
   - action: shell
+    resource: "TMPDIR=* ./scripts/run-test ./gradlew *"
+    effect: allow
+  - action: shell
+    resource: "TMPDIR=* TESTCONTAINERS_HOST_OVERRIDE=* ./scripts/run-test ./gradlew *"
+    effect: ask
+  - action: shell
     resource: "TMPDIR=* TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1 ./scripts/run-test ./gradlew *"
     effect: allow
   - action: shell
@@ -130,8 +163,9 @@ input, repeated-operation, partial-failure, and integration checks. Use property
 or randomized checks when useful; record seeds.
 
 Routine local testing is preauthorized by the shell allowlist: read-only Git
-inspection, installed Node/Python runtimes, pytest, repository `scripts/test*`
-Bash scripts, npm test/check/lint/typecheck/build scripts, and
+inspection, all `sed` and `printf` calls, installed Node/Python runtimes, pytest,
+all project `scripts/*` scripts (directly or through Bash, sh, or Zsh),
+npm test/check/lint/typecheck/build scripts, and
 `docker compose -f *` for local test environments. Use installed
 runtimes to create and run temporary probes without repeated approval. Read
 scripts and relevant configuration before executing them; a familiar command
