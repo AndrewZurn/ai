@@ -82,7 +82,7 @@ import { clientRecoveryAPI } from "../swarm/lib/tui-controls.js";
 export default Plugin.define({ id: "swarm-smoke.monitor", setup(ctx) {
   const timer = setInterval(async () => {
     const commands = ctx.keymap.commands().map(command => command.id);
-    if (!commands.includes("swarm.continue") || !commands.includes("swarm.interrupt") ||
+    if (!commands.includes("swarm.deck") || !commands.includes("swarm.continue") || !commands.includes("swarm.interrupt") ||
         ctx.ui.router.current().type !== "session") return;
     clearInterval(timer);
     const sessionID = ctx.ui.router.current().sessionID;
