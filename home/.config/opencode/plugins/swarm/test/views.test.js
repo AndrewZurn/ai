@@ -170,13 +170,14 @@ test("large multi-round ledgers produce small reusable status, receipts and role
 
 test("all detail sections are complete, paged and omit private fingerprint snapshots", () => {
   const run = largeRun();
+  run.plan.content = '\"\\\u0000\n😀漢字'.repeat(6000);
   for (const section of inputs.context.properties.section.enum) {
     const { document } = readAll(run, section);
     assert.deepEqual(document, JSON.parse(JSON.stringify(contextDocument(run, section, "orchestrator"))));
     assert.doesNotMatch(JSON.stringify(document), /private-(?:head|index|file)-hash|PRIVATE OUTBOX/);
   }
   const requirements = readAll(run, "requirements");
-  assert(requirements.pages.length > 1);
+  assert(requirements.pages.length > 2);
   assert.equal(requirements.document.plan.content, run.plan.content);
   assert.deepEqual(requirements.document.context, run.context);
   assert.deepEqual(requirements.document.planReview.answers, run.planReview.answers);
@@ -184,14 +185,6 @@ test("all detail sections are complete, paged and omit private fingerprint snaps
   assert.equal(history.rounds.length, 5);
   assert.equal(history.rounds[0].reports[reviewers[0]].evidence, run.reports[reviewers[0]].evidence);
   assert.equal(history.events[0].request.id, "triage_0");
-});
-
-test("detail pagination respects the encoded budget for escapes and Unicode", () => {
-  const run = largeRun();
-  run.plan.content = '\"\\\u0000\n😀漢字'.repeat(6000);
-  const result = readAll(run, "requirements");
-  assert(result.pages.length > 2);
-  assert.equal(result.document.plan.content, run.plan.content);
 });
 
 test("detail cursors reject changed runs, requirements, candidates, sections, roles and content", () => {
@@ -221,27 +214,18 @@ test("detail cursors reject changed runs, requirements, candidates, sections, ro
     "references survive reconstruction from durable storage");
 });
 
-test("reviewer details select owned findings and reports without losing builder triage", () => {
-  const run = largeRun();
-  for (const role of reviewers) {
-    assert.deepEqual(Object.keys(readAll(run, "reports", role).document), [role]);
-    const findings = readAll(run, "findings", role).document;
-    assert(findings.length > 0);
-    assert(findings.every(finding => finding.reviewer === role));
-  }
-  assert.equal(readAll(run, "findings", "builder").document.length, 100);
-  assert.equal(readAll(run, "triage", "builder").document.triage.summary, "Address general feedback.");
-});
-
 test("graph reviewers can read dependency ancestors but not unrelated or skipped peers", () => {
   const run = largeRun();
   const [root, middle, final] = reviewers;
+  assert.equal(readAll(run, "findings", "builder").document.length, 100);
+  assert.equal(readAll(run, "triage", "builder").document.triage.summary, "Address general feedback.");
   run.workflow.reviewers[middle].after = [root];
   run.workflow.reviewers[final].after = [middle, "specialist"];
   run.reports.specialist = { ...run.reports[root], evidence: "Skipped specialist evidence." };
   for (const [role, expected] of [[root, [root]], [middle, [root, middle]], [final, reviewers]]) {
     assert.deepEqual(Object.keys(readAll(run, "reports", role).document), expected);
-    assert(readAll(run, "findings", role).document.every(finding => expected.includes(finding.reviewer)));
+    assert.deepEqual(readAll(run, "findings", role).document.map(finding => finding.id),
+      run.findings.filter(finding => expected.includes(finding.reviewer)).map(finding => finding.id));
     for (const round of readAll(run, "history", role).document.rounds) {
       assert.deepEqual(Object.keys(round.reports), expected);
     }

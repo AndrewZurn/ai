@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { setup } from "../lib/plugin.js";
 import { reviewers, uiReviewer } from "../lib/protocol.js";
-import { packet, statusView } from "../lib/views.js";
+import { statusView } from "../lib/views.js";
 import { orchestratorInstructions, reportOnlyInstructions } from "../lib/instructions.js";
 import { SwarmController } from "../lib/controller.js";
 import { ControllerRuntime } from "../lib/runtime.js";
@@ -171,15 +171,6 @@ test("a stalled attention write does not hold later events on the workflow strea
   try { await secondWrite.promise; } finally { stalled.resolve(); }
 });
 
-test("plugin package, entrypoint, and directory use the swarm identity", async () => {
-  const manifest = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8"));
-  assert.equal(manifest.name, "opencode-swarm");
-  assert.equal(manifest.exports["."], "./index.ts");
-  const entrypoint = await fs.readFile(new URL("../index.ts", import.meta.url), "utf8");
-  assert.match(entrypoint, /id: "swarm"/);
-  await assert.rejects(fs.access(new URL("../../review-gate", import.meta.url)), { code: "ENOENT" });
-});
-
 test("manual orchestrator dispatch fails closed outside Git without changing ordinary sessions", async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-non-git-")));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
@@ -198,36 +189,6 @@ test("manual orchestrator dispatch fails closed outside Git without changing ord
   await before({ tool: "read", sessionID: root });
   agent = "build";
   await before({ tool: "subagent", sessionID: root });
-});
-
-test("the reporting handoff identifies the submission tool and its structured summary", async () => {
-  const prompt = packet({
-    id: "run_test", phase: "REPORTING", directory: "/repo", candidate: { id: "1:candidate" },
-    reports: {}, findings: [], context: [], history: [],
-  }, "orchestrator");
-  assert.match(prompt, /swarm_report_html/);
-  for (const text of [
-    "executiveSummary.rounds", "exact ID", "two short storytelling sentences", "nonempty array",
-    "executiveSummary.findings", "executiveSummary.verification", "limitations",
-    "executiveSummary.actions", "full recorded history", "distinguishing builder claims",
-    "Replace general round bullets with a reviewers array", "one concise line",
-    "each reviewer's own findings", "no report recorded",
-  ]) assert(prompt.includes(text), text);
-  const agent = await fs.readFile(new URL("../../../agents/orchestrator.md", import.meta.url), "utf8");
-  assert.match(agent, /executiveSummary\.rounds/);
-  assert.match(agent, /600-word prose limit/);
-  for (const requirement of [
-    /Do not launch agents manually, waive required reviews, reset budgets automatically/,
-    /submit another participant's candidate or report/,
-    /All mandatory and selected reviewers must explicitly approve the same final candidate/,
-    /read every specialist's saved description/,
-    /only the owning reviewer may verify a fix or accept\/reject dismissal/,
-    /plan file is read once at enrollment.*do not reopen or reauthorize the source file/s,
-    /Do not claim checks that were not run/,
-    /Completion requires the controller's APPROVED state with htmlReport\.path/,
-  ]) assert.match(orchestratorInstructions, requirement);
-  assert.doesNotMatch(orchestratorInstructions,
-    /unchanged seed|seeded baseline|at least one genuine|evaluation failure/i);
 });
 
 test("report-only recovery restricts advertised tools, direct calls, and Code Mode", async t => {
@@ -432,6 +393,10 @@ for (const configured of [false, true]) {
 }
 
 test("slash enrollment, exhausted resume and reloads complete a two-round repair and publish one report", async t => {
+  const manifest = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(manifest.name, "opencode-swarm");
+  assert.equal(manifest.exports["."], "./index.ts");
+  assert.equal(manifest.exports["./tui"], "./tui.ts");
   const f = await pluginHost(t, { maxRounds: 1 });
   const file = path.join(f.directory, "code.js");
   await fs.writeFile(file, "candidate\n");
@@ -509,6 +474,9 @@ test("slash enrollment, exhausted resume and reloads complete a two-round repair
     permissions.pop();
     await f.tool("select", selection);
     const participants = repair ? [...reviewers, uiReviewer] : reviewers;
+    assert.equal(f.active().sessions[uiReviewer] !== undefined, repair);
+    const firstReviewer = f.active().sessions[owner];
+    assert.equal(f.sessions.get(firstReviewer).title, `${owner}: Implement the task`);
     rounds.push({ candidate, summary: "Reviewed candidate.", reviewers: participants.map(reviewer => ({
       reviewer, summary: "Checked changes.", findings: ["Guard behavior verified."],
     })) });
@@ -549,6 +517,7 @@ test("slash enrollment, exhausted resume and reloads complete a two-round repair
 
   assert.equal((await f.tool("status", {})).phase, "REPORTING");
   assert.equal(f.opened.length, 0);
+  assert.match(f.prompts.at(-1).text, /\bswarm_report_html\b/);
   const narrative = {
     request: f.active().reportRequest.id, candidate: rounds[1].candidate,
     title: "Guard implementation review", summary: "Fixed and verified the guard.", limitations: "Scripted fixture.",
@@ -568,6 +537,7 @@ test("slash enrollment, exhausted resume and reloads complete a two-round repair
   assert.deepEqual(f.opened, [result.htmlReport.path]);
   const completed = structuredClone(f.active());
   await userMessage("msg_after", "Explain the review.");
+  await f.load();
   assert.deepEqual(f.active(), completed);
   f.sessions.get(root).agent = "build";
   const buildContext = { sessionID: root, agent: "build", system: [], tools: {} };

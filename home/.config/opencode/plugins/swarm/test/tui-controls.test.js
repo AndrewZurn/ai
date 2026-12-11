@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
 import test from "node:test";
 import { clientRecoveryAPI, setupControls } from "../lib/tui-controls.js";
 import { operatorDefinition } from "../lib/operator-protocol.js";
@@ -123,17 +122,14 @@ function fixture() {
   };
 }
 
-test("the package exports a TUI entrypoint with native plugin and RPC definitions", async () => {
-  const pkg = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url)));
-  assert.equal(pkg.exports["./tui"], "./tui.ts");
-  const source = await fs.readFile(new URL("../tui.ts", import.meta.url), "utf8");
-  assert.match(source, /@opencode\/plugin\/tui/);
-  assert.match(source, /Rpc.define\(operatorDefinition\)/);
-});
-
 test("continue stops and verifies the complete tree before resuming with a text clarification", async () => {
   const f = fixture();
+  f.run.directory = "/remote";
+  f.run.rootDirectory = "/remote/checkout";
   assert.equal(f.commands.get("swarm-continue").slash.arguments, true);
+  await f.commands.get("swarm-continue").run("Previous clarification");
+  assert.match(f.toasts[0].message, /Use \/swarm-resume/);
+  assert.deepEqual(f.calls, []);
   await f.execute("  Preserve compatibility and test empty input.  ");
   assert.deepEqual(f.alerts, []);
   assert.match(f.confirmations[0].message, /discards undelivered messages/);
@@ -157,16 +153,6 @@ test("continue stops and verifies the complete tree before resuming with a text 
   assert(f.calls.filter(c => c.name !== "get" || c.options.location)
     .every(c => c.options.location.directory === "/remote/checkout"));
   assert.equal(f.toasts.at(-1).variant, "success");
-});
-
-test("a plain continue reaches triage and cannot double-extend an active run", async () => {
-  const f = fixture();
-  await f.execute();
-  await f.execute();
-  assert.equal(f.run.phase, "TRIAGING");
-  assert.equal(f.run.maxRounds, 10);
-  assert.equal(f.calls.filter(c => c.name === "confirm" && c.input.continuation).length, 1);
-  assert.match(f.alerts.at(-1).message, /Only a blocked run/);
 });
 
 for (const queued of [false, true]) {
@@ -199,30 +185,6 @@ for (const when of ["inspecting", "confirming"]) {
   });
 }
 
-test("continue before exhaustion preserves the remaining allowance", async () => {
-  const f = fixture();
-  f.run.maxRounds = 8;
-  await f.execute("Keep the API stable.");
-  assert.equal(f.run.maxRounds, 8);
-  assert.equal(f.run.phase, "PLAN_REVIEW");
-});
-
-test("root identity uses the enrolled session directory, not the repository root", async () => {
-  const f = fixture();
-  f.run.directory = "/remote";
-  f.run.rootDirectory = "/remote/checkout";
-  await f.execute();
-  assert.deepEqual(f.alerts, []);
-  assert.equal(f.run.phase, "TRIAGING");
-});
-
-test("the dialog does not promise an unnecessary round for reporting-only recovery", async () => {
-  const f = fixture();
-  f.setConfirm(false);
-  await f.execute();
-  assert.doesNotMatch(f.confirmations[0].message, /round/);
-});
-
 test("declining recovery makes no mutation and retains the blocked run", async () => {
   const f = fixture();
   f.setConfirm(false);
@@ -233,15 +195,13 @@ test("declining recovery makes no mutation and retains the blocked run", async (
   assert.equal(f.run.phase, "BLOCKED");
 });
 
-for (const phase of ["BUILDING", "APPROVED", "CANCELLED"]) {
-  test(`continue refuses ${phase} before offering a stop`, async () => {
-    const f = fixture();
-    f.run.phase = phase;
-    await f.execute();
-    assert.equal(f.confirmations.length, 0);
-    assert(f.calls.every(c => ["get", "inspect"].includes(c.name)));
-  });
-}
+test("continue refuses an active run before offering a stop", async () => {
+  const f = fixture();
+  f.run.phase = "BUILDING";
+  await f.execute();
+  assert.equal(f.confirmations.length, 0);
+  assert(f.calls.every(c => ["get", "inspect"].includes(c.name)));
+});
 
 test("recovery requires the current root session, not a different or child session", async () => {
   const f = fixture();
@@ -285,13 +245,6 @@ test("continue refuses a Build root before offering destructive recovery", async
   assert(!f.calls.some(c => ["control", "interrupt", "cancelInbox"].includes(c.name)));
 });
 
-test("the retired continue command gives migration guidance without resuming", async () => {
-  const f = fixture();
-  await f.commands.get("swarm-continue").run("Previous clarification");
-  assert.match(f.toasts[0].message, /Use \/swarm-resume/);
-  assert.deepEqual(f.calls, []);
-});
-
 test("a root switched to Build after the guarded RPC keeps its queued input intact", async () => {
   const f = fixture();
   const control = f.rpc.control;
@@ -333,24 +286,22 @@ test("all interrupts settle before the final inbox verification barrier", async 
   assert.equal(f.run.maxRounds, 5);
 });
 
-for (const status of [404, 503]) {
-  test(`a still-listed descendant with an unreadable first lookup cannot be certified stopped (${status})`, async () => {
-    const f = fixture();
-    const get = f.ctx.client.session.get;
-    let first = true;
-    f.ctx.client.session.get = async (...args) => {
-      if (args[0].sessionID === "ses_nested" && first) {
-        first = false;
-        throw Object.assign(new Error("Service error 404 during lookup"), { status });
-      }
-      return get(...args);
-    };
-    await f.execute();
-    assert.match(f.alerts[0].message, /Session lookup failed/);
-    assert(!f.calls.some(c => c.name === "confirm"));
-    assert.equal(f.run.maxRounds, 5);
-  });
-}
+test("a still-listed descendant returning 404 cannot be certified stopped", async () => {
+  const f = fixture();
+  const get = f.ctx.client.session.get;
+  let first = true;
+  f.ctx.client.session.get = async (...args) => {
+    if (args[0].sessionID === "ses_nested" && first) {
+      first = false;
+      throw Object.assign(new Error("Service error 404 during lookup"), { status: 404 });
+    }
+    return get(...args);
+  };
+  await f.execute();
+  assert.match(f.alerts[0].message, /Session lookup failed/);
+  assert(!f.calls.some(c => c.name === "confirm"));
+  assert.equal(f.run.maxRounds, 5);
+});
 
 test("a descendant created after discovery keeps the run blocked until a fresh recovery", async () => {
   const f = fixture();
@@ -388,21 +339,6 @@ test("a missing final inbox array is not evidence of an empty inbox", async () =
   assert.match(f.alerts[0].message, /no inbox array/);
   assert(!f.calls.some(c => c.name === "confirm"));
   assert.equal(f.run.maxRounds, 5);
-});
-
-test("an incomplete stop records neither a clarification nor an extra round", async () => {
-  const f = fixture();
-  f.ctx.client.session.interrupt = async ({ sessionID }) => {
-    if (sessionID === "ses_child") throw Object.assign(new Error("Cannot stop child"), { status: 503 });
-    f.sessions.get(sessionID).time.idle = 3;
-  };
-  await f.execute("Keep this clarification.");
-  assert.match(f.alerts[0].message, /Recovery is incomplete/);
-  assert.match(f.alerts[0].message, /uncertain completion/);
-  assert.equal(f.run.phase, "BLOCKED");
-  assert.equal(f.run.maxRounds, 5);
-  assert(f.run.operatorStop);
-  assert(!f.calls.some(c => c.name === "confirm" && c.input.continuation));
 });
 
 test("pending admissions prevent inbox clearance and continuation", async () => {

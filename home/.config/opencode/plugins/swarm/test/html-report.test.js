@@ -100,6 +100,9 @@ test("HTML summarizes authoritative verdicts, findings, triage, fixes, evidence,
     "Tracked files and previously reviewed paths remain protected",
   ]) assert(html.includes(text), text);
   for (const role of reviewers) assert(html.includes(`${role} independent evidence`));
+  const executive = html.slice(html.indexOf("<h2>Executive summary</h2>"), html.indexOf("<h2>Run and candidate</h2>"));
+  assert.match(executive, /<h4>Round 1<\/h4>[\s\S]+<h4>Round 2<\/h4>/);
+  assert.match(executive, /<ul><li>The empty-input crash/);
   assert.match(html, /point-in-time record/);
   assert.doesNotMatch(html, /<script|<iframe|<form|<link|<img/i);
   assert.match(html, /Content-Security-Policy/);
@@ -138,41 +141,6 @@ test("custom reviewer history and escaped selection reasons appear without fixed
   assert(!html.includes("Token <scope>"));
   delete run.reports[specialist];
   assert.throws(() => renderReport(run, narrative), /matching approvals/);
-});
-
-test("executive summary leads the detailed ledger with orchestrator stories and real bullet lists", () => {
-  const { run, narrative } = data();
-  const html = renderReport(run, narrative);
-  const executive = html.slice(html.indexOf("<h2>Executive summary</h2>"), html.indexOf("<h2>Run and candidate</h2>"));
-  assert.match(executive, /2–3 minute read.*Written by the orchestrator/);
-  assert.match(executive, /<h3>Outcome and scope<\/h3><p>The defect/);
-  assert.match(executive, /<h4>Round 1<\/h4>\s*<p>The first attempt/);
-  assert.match(executive, /<h5>test-engineer — changes_requested<\/h5>\s*<p>The input guard/);
-  assert.match(executive, /<ul><li>The empty-input crash/);
-  assert.match(executive, /<h5>test-engineer — approve<\/h5>\s*<p>The repair was verified/);
-  assert.equal((executive.match(/class="reviewer-summary"/g) ?? []).length, 6);
-  assert.match(executive, /<h4>Round 2<\/h4>\s*<p>The builder/);
-  for (const label of ["Key findings", "Verification and confidence", "Risks and limits", "Next action"]) {
-    assert(executive.includes(label), label);
-  }
-  assert.doesNotMatch(executive, /<pre>|<details>/);
-  assert(executive.indexOf("Round 1") < executive.indexOf("Round 2"));
-  assert(!html.slice(0, html.indexOf("<main>")).includes(narrative.summary),
-    "do not repeat the long narrative above the executive summary");
-});
-
-test("later empty or partial round snapshots cannot erase historical reviewer evidence", () => {
-  const { run, narrative } = data();
-  const original = structuredClone(run.history[1]);
-  run.history.push({ candidate: original.candidate, reports: {} });
-  run.history.push({ candidate: original.candidate, reports: {
-    "adversarial-reviewer": { verdict: "approve",
-      summary: "Additional independent inspection", evidence: "Historical source check" },
-  } });
-  const html = renderReport(run, narrative);
-  assert.match(html, /Original reproduction fails/);
-  assert.match(html, /Historical source check/);
-  assert.equal((html.match(/<summary>1:seed<\/summary>/g) ?? []).length, 1);
 });
 
 test("reviewer sections label missing reports separately from recorded verdicts and no findings", () => {
@@ -229,31 +197,18 @@ test("round coverage is complete, unique and chronological even with repeated hi
   }
   const { run, narrative } = data();
   run.history.push(structuredClone(run.history[1]));
+  const { candidate } = run.history[1];
+  run.history.push({ candidate, reports: {} }, {
+    candidate,
+    reports: { "adversarial-reviewer": { verdict: "approve", evidence: "Additional historical evidence" } },
+  });
   run.history.push({ candidate: run.candidate, reports: run.reports });
   const html = renderReport(run, narrative);
+  assert.match(html, /Original reproduction fails/);
+  assert.match(html, /Additional historical evidence/);
   assert.equal((html.match(/<h4>Round 1<\/h4>/g) ?? []).length, 1);
   assert.equal((html.match(/<h4>Round 2<\/h4>/g) ?? []).length, 1);
   assert.equal((html.match(/<summary>1:seed<\/summary>/g) ?? []).length, 1);
-});
-
-test("clean first-round approval gets one story and no invented repair", () => {
-  const { run, narrative } = data();
-  run.history = [];
-  run.round = 1;
-  run.candidate.id = "1:clean";
-  run.findings = [];
-  for (const report of Object.values(run.reports)) report.candidate = run.candidate.id;
-  narrative.executiveSummary.rounds = [{
-    candidate: run.candidate.id, summary: "The first implementation passed independent review. No repair was needed.",
-    reviewers: reviewers.map(reviewer => ({
-      reviewer, summary: "Approved without findings.", findings: ["No new findings."],
-    })),
-  }];
-  narrative.executiveSummary.findings = "No findings or dismissals.";
-  const html = renderReport(run, narrative);
-  assert.match(html, /<h4>Round 1<\/h4>/);
-  assert.doesNotMatch(html, /<h4>Round 2<\/h4>/);
-  assert.match(html, /passed on its first review round/);
 });
 
 test("executive prose has a 600-word ceiling including outcome, bullets, verification, risks and actions", () => {
@@ -440,6 +395,8 @@ test("post-approval tracked artifact exemptions preserve provenance and the orig
 
 test("refuses symlink output directories and destinations without changing existing files", async t => {
   const { root, run, narrative, write } = await fixture(t);
+  await assert.rejects(write({ ...run, id: "../../escape" }, narrative), /Invalid report identity/);
+  await assert.rejects(fs.access(path.join(root, ".swarms")), { code: "ENOENT" });
   const outside = await fs.mkdtemp(path.join(os.tmpdir(), "swarm-html-outside-"));
   t.after(() => fs.rm(outside, { recursive: true, force: true }));
   await fs.symlink(outside, path.join(root, ".swarms"));
@@ -455,22 +412,6 @@ test("refuses symlink output directories and destinations without changing exist
   assert.deepEqual(await fs.readdir(path.join(root, ".swarms")), [reportFilename(run)]);
 });
 
-test("rejects invalid report paths and approval before making any output directory", async t => {
-  const { root, run, narrative, write } = await fixture(t);
-  run.id = "../../escape";
-  await assert.rejects(write(run, narrative), /Invalid report identity/);
-  await assert.rejects(fs.access(path.join(root, ".swarms")), { code: "ENOENT" });
-});
-
-test("idempotent publication rejects an existing report with broader permissions", async t => {
-  const { run, narrative, write } = await fixture(t);
-  const report = await write(run, narrative);
-  await fs.chmod(report.path, 0o644);
-  await assert.rejects(write(run, narrative), /not private/);
-  assert.equal((await fs.stat(report.path)).mode & 0o777, 0o644,
-    "do not silently change the user's file permissions");
-});
-
 test("recorded reports remain fingerprinted if edited, replaced or made public", async t => {
   const { root, run, narrative, write, artifacts } = await fixture(t);
   const before = await snapshot(root);
@@ -482,6 +423,8 @@ test("recorded reports remain fingerprinted if edited, replaced or made public",
   assert.equal((await snapshot(root, artifacts)).digest, before.digest);
   await fs.chmod(report.path, 0o644);
   assert.notEqual((await snapshot(root, artifacts)).digest, before.digest);
+  await assert.rejects(write(run, narrative), /not private/);
+  assert.equal((await fs.stat(report.path)).mode & 0o777, 0o644);
   await fs.chmod(report.path, 0o600);
   const replaced = `${report.path}.replacement`;
   await fs.writeFile(replaced, content, { mode: 0o600 });

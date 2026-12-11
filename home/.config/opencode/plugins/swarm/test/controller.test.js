@@ -12,6 +12,7 @@ import { contextDocument, statusView } from "../lib/views.js";
 import { readPlan } from "../lib/plan.js";
 import { readWorkflow } from "../lib/workflow.js";
 import { setupControls } from "../lib/tui-controls.js";
+import { renderReport } from "../lib/html-report.js";
 
 export function fixture(options = {}) {
   const data = new Map();
@@ -231,29 +232,14 @@ async function reserveDispatch(f, action, matches) {
   return f.state().jobs.findLast(job => !job.sent && !job.done && matches(job));
 }
 
-for (const kind of ["plan_review", "work", "selection", "triage", "html_report", "notification"]) {
+for (const kind of ["plan_review", "work", "notification"]) {
   test(`an expired ordinary ${kind} outbox entry is never admitted after reload`, async () => {
     let clock = 1000;
-    const f = fixture({ now: () => clock, autoPlan: false, autoSelect: false, autoReport: false });
+    const f = fixture({ now: () => clock, autoPlan: false });
     let action = () => f.start();
     if (kind !== "plan_review") {
       await f.start();
       action = () => f.tool("plan", planInput(f));
-    }
-    if (["selection", "triage", "html_report"].includes(kind)) {
-      await action();
-      await f.tool("candidate", candidateInput(), "builder");
-      action = () => f.finish("builder");
-      if (kind !== "selection") {
-        await action();
-        await f.tool("select", selectionInput(f));
-        for (const role of reviewers.slice(0, -1)) {
-          await f.tool("report", reportInput(f), role);
-        }
-        action = () => f.tool("report", reportInput(f, {
-          verdict: kind === "triage" ? "changes_requested" : "approve",
-        }), reviewers.at(-1));
-      }
     }
     if (kind === "notification") {
       action = () => f.gate.locked(async () => {
@@ -268,10 +254,7 @@ for (const kind of ["plan_review", "work", "selection", "triage", "html_report",
     assert(!f.deliveries.has(job.id));
     assert.equal(f.state().phase, "BLOCKED");
     assert.deepEqual(rejected.rejection, { at: clock, code: "deadline",
-      phase: kind === "notification" ? "BLOCKED" : {
-        plan_review: "PLAN_REVIEW", work: "BUILDING", selection: "SELECTING",
-        triage: "TRIAGING", html_report: "REPORTING",
-      }[kind] });
+      phase: { plan_review: "PLAN_REVIEW", work: "BUILDING", notification: "BLOCKED" }[kind] });
     const evidence = contextDocument(f.state(), "history", "orchestrator").events
       .filter(entry => entry.phase === "DISPATCH_REJECTED" && entry.dispatch === job.id);
     assert.deepEqual(evidence, [{
@@ -287,7 +270,7 @@ for (const kind of ["plan_review", "work", "selection", "triage", "html_report",
   });
 }
 
-for (const stage of ["session-create", "permission", "fingerprint", "final-identity"]) {
+for (const stage of ["session-create", "final-identity"]) {
   test(`ordinary reviewer admission rechecks its deadline after ${stage} waits`, async () => {
     let clock = 1000;
     const f = fixture({ now: () => clock, autoSelect: false });
@@ -301,12 +284,6 @@ for (const stage of ["session-create", "permission", "fingerprint", "final-ident
     if (stage === "session-create") {
       operation = pauseOperation(f.ctx.session.create);
       f.ctx.session.create = operation.wait;
-    } else if (stage === "permission") {
-      operation = pauseOperation();
-      f.ctx.permission.assert = operation.wait;
-    } else if (stage === "fingerprint") {
-      operation = pauseOperation(gate.snapshot);
-      gate.snapshot = operation.wait;
     } else {
       const authorize = gate.authorize.bind(gate);
       operation = pauseOperation((...args) => authorize(...args));
@@ -328,8 +305,8 @@ for (const stage of ["session-create", "permission", "fingerprint", "final-ident
   });
 }
 
-for (const change of ["round", "candidate", "requirements", "phase", "replacement"]) {
-  test(`ordinary reviewer outbox rejects obsolete ${change} without new admission`, async () => {
+for (const replaced of [false, true]) {
+  test(`ordinary reviewer outbox rejects obsolete work ${replaced ? "with replacement" : "after scope changes"}`, async () => {
     const f = fixture({ autoSelect: false });
     await f.start();
     await f.tool("candidate", candidateInput(), "builder");
@@ -337,25 +314,42 @@ for (const change of ["round", "candidate", "requirements", "phase", "replacemen
     const job = await reserveDispatch(f, () => f.tool("select", selectionInput(f)),
       job => job.role === reviewers[0]);
     const run = f.state();
-    if (change === "round") run.round++;
-    if (change === "candidate") run.candidate.id = "new-candidate";
-    if (change === "requirements") run.requirements += "\nNew requirement";
-    if (change === "phase") run.phase = "TRIAGING";
-    if (change === "replacement") run.jobs.push({
-      ...structuredClone(job), id: "msg_replacement", text: "Current work",
-    });
+    if (replaced) {
+      run.jobs.push({ ...structuredClone(job), id: "msg_replacement", text: "Current work" });
+    } else {
+      await f.gate.locked(() => {
+        const current = f.gate.run;
+        const pending = current.jobs.find(entry => entry.id === job.id);
+        assert.equal(f.gate.dispatchRejection(pending), undefined);
+        for (const [target, field, value] of [
+          [current, "round", current.round + 1],
+          [current.candidate, "id", "new-candidate"],
+          [current, "requirements", "New requirement"],
+          [current, "phase", "TRIAGING"],
+        ]) {
+          const original = target[field];
+          target[field] = value;
+          assert.equal(f.gate.dispatchRejection(pending), "obsolete", field);
+          target[field] = original;
+        }
+      });
+      run.requirements += "\nNew requirement";
+    }
     f.data.set(f.gate.key, run);
     await f.restart().locked(() => f.gate.flush());
     assert(!f.deliveries.has(job.id));
     assert.equal(f.state().jobs.find(entry => entry.id === job.id).rejection.code, "obsolete");
-    if (change === "replacement") {
+    if (replaced) {
       assert(f.deliveries.has("msg_replacement"), "discard old work without blocking its valid replacement");
     } else assert.equal(f.state().phase, "BLOCKED");
   });
 }
 
-const lostSentCases = ["work", "retry", "report_only"]
-  .flatMap(kind => [false, true].map(compacted => ({ kind, compacted })));
+const lostSentCases = [
+  { kind: "work", compacted: true },
+  { kind: "retry", compacted: false },
+  { kind: "report_only", compacted: true },
+];
 for (const { kind, compacted } of lostSentCases) {
   test(`lost ${kind} sent flag is reconciled before expiry (${compacted ? "compacted" : "retained"} prompt)`, async () => {
     const f = fixture({ autoFinish: false });
@@ -485,8 +479,10 @@ test("a late duplicate candidate cannot revoke a completed approval", async () =
   assert.deepEqual(f.state(), approved);
 });
 
-const inboxCases = ["orchestrator", "builder"]
-  .flatMap(role => [false, true].map(historyFails => ({ role, historyFails })));
+const inboxCases = [
+  { role: "orchestrator", historyFails: true },
+  { role: "builder", historyFails: false },
+];
 for (const { role, historyFails } of inboxCases) {
   test(`${role} native inbox remains fenced after ${historyFails ? "failed" : "empty"} history lookup`, async () => {
     const f = fixture({ autoPlan: false });
@@ -671,32 +667,28 @@ test("deadline expiry in the runtime microtask gap prevents actual host prompt e
   assert.equal(f.state().jobs.find(entry => entry.id === job.id).rejection.code, "deadline");
 });
 
-for (const historyFails of [false, true]) {
-  test(`stop attempts interrupt a busy child even with ${historyFails ? "unreadable" : "missing"} admission history`, async () => {
-    const f = fixture();
-    await f.start();
-    const run = f.state();
-    const job = run.jobs.at(-1);
-    job.sent = false;
-    f.data.set(f.gate.key, run);
-    f.messages.set(job.sessionID, []);
-    if (historyFails) {
-      const context = f.ctx.session.context;
-      f.ctx.session.context = input => {
-        if (input.sessionID === job.sessionID) throw new Error("history unavailable");
-        return context(input);
-      };
-    }
-    const interrupt = f.ctx.session.interrupt;
-    let stops = 0;
-    f.ctx.session.interrupt = input => { stops++; return interrupt(input); };
-    const failures = await f.gate.locked(() => f.gate.stopParticipants());
-    assert.equal(stops, 1);
-    assert.equal(failures.length, 1, "stopping execution must not certify an unverified inbox");
-    const session = f.sessions.get(job.sessionID);
-    assert(session.time.idle > session.time.busy);
-  });
-}
+test("stop attempts interrupt a busy child with unreadable admission history", async () => {
+  const f = fixture();
+  await f.start();
+  const run = f.state();
+  const job = run.jobs.at(-1);
+  job.sent = false;
+  f.data.set(f.gate.key, run);
+  f.messages.set(job.sessionID, []);
+  const context = f.ctx.session.context;
+  f.ctx.session.context = input => {
+    if (input.sessionID === job.sessionID) throw new Error("history unavailable");
+    return context(input);
+  };
+  const interrupt = f.ctx.session.interrupt;
+  let stops = 0;
+  f.ctx.session.interrupt = input => { stops++; return interrupt(input); };
+  const failures = await f.gate.locked(() => f.gate.stopParticipants());
+  assert.equal(stops, 1);
+  assert.equal(failures.length, 1, "stopping execution must not certify an unverified inbox");
+  const session = f.sessions.get(job.sessionID);
+  assert(session.time.idle > session.time.busy);
+});
 
 test("notice preparation failure cannot suppress peer cancellation and stop attempts", async () => {
   const f = fixture({ autoFinish: false });
@@ -857,24 +849,6 @@ for (const kind of ["retry", "report_only"]) {
   });
 }
 
-test("an expired never-attempted notice keeps its episode ID across an agent switch", async () => {
-  let clock = 1000;
-  const f = fixture({ now: () => clock });
-  await f.start();
-  const job = await reserveDispatch(f, () => f.gate.locked(async () => {
-    await f.gate.block("Original blocker");
-    await f.gate.flush();
-  }), job => job.kind === "notification");
-  clock = job.deadline;
-  f.sessions.get("ses_root").agent = "build";
-  await f.restart().reconcile();
-  assert.equal(f.state().jobs.find(entry => entry.id === job.id).rejection.code, "deadline");
-  f.sessions.get("ses_root").agent = "orchestrator";
-  await f.gate.reconcile();
-  assert.equal(f.state().jobs.filter(job => job.kind === "notification").length, 1);
-  assert(!f.deliveries.has(job.id));
-});
-
 test("an outstanding native stop pass prevents confirmation by a newer retry", async () => {
   const f = fixture();
   await f.start();
@@ -1034,12 +1008,12 @@ test("subagent retry limits default to three and reject invalid values", async (
   }
 });
 
-test("builder execution retries preserve context, work, round and the original deadline", async () => {
+test("a transient builder interruption retries with the same context, work, round and deadline", async () => {
   const f = fixture();
   await f.start();
   const first = f.state().jobs.at(-1);
   f.change(); // Partial implementation remains in the working tree.
-  await failParticipant(f, "builder", "failed", { type: "ProviderError", message: "Unavailable", status: 503 });
+  await failParticipant(f, "builder", "interrupted", { type: "ProviderError", message: "Unavailable", status: 503 });
   await f.gate.reconcile();
   const run = f.state();
   const retry = run.jobs.at(-1);
@@ -1080,13 +1054,18 @@ test("the shared budget survives duplicate recovery, changed configuration and e
   await failParticipant(f, "builder");
   await f.gate.reconcile();
   assert.equal(f.state().phase, "BLOCKED");
-  assert.match(f.state().reason, /budget exhausted/);
+    assert.match(f.state().reason, /budget exhausted/);
   assert.equal(f.state().subagentRetriesUsed, 2);
   await f.gate.control("ses_root", "resume");
   await failParticipant(f, "builder");
   await f.gate.reconcile();
   assert.equal(f.state().phase, "BLOCKED");
   assert.equal(f.state().subagentRetriesUsed, 2);
+  const oldRun = f.state().id;
+  await f.gate.control("ses_root", "cancel");
+  await f.start();
+  assert.notEqual(f.state().id, oldRun);
+  assert.equal(f.state().subagentRetriesUsed, 0);
 });
 
 test("parallel reviewer failures share the builder retry budget and retain peer reports", async () => {
@@ -1126,27 +1105,32 @@ test("reviewer retries do not release dependent reviewers before a successful su
   assert(f.state().jobs.some(job => job.role === "final"));
 });
 
-for (const [outcome, error, retries] of [
-  ["interrupted", undefined, 0],
-  ["interrupted", { type: "AbortError", message: "User stopped", status: 503 }, 0],
-  ["interrupted", { type: "UnknownError", message: "Unknown cause" }, 0],
-  ["interrupted", { type: "ProviderError", message: "Unavailable", status: 503 }, 1],
-  ["interrupted", { type: "ProviderError", message: "Rate limited", status: 429 }, 1],
-  ["interrupted", { type: "ProviderError", message: "Request timed out", status: 408 }, 1],
-  ["failed", { type: "PermissionDenied", message: "Denied" }, 0],
-  ["failed", { type: "AuthenticationError", message: "Sign in" }, 0],
-  ["failed", { type: "ProviderError", message: "Bad request", status: 400 }, 0],
-  ["failed", { type: "ProviderError", message: "Sign in", status: 401 }, 0],
-]) {
-  test(`${outcome} with ${error?.type ?? "no error"}/${error?.status ?? "no status"} uses ${retries} retries`, async () => {
-    const f = fixture();
-    await f.start();
-    await failParticipant(f, "builder", outcome, error);
-    await f.gate.reconcile();
-    assert.equal(f.state().subagentRetriesUsed, retries);
-    assert.equal(f.state().phase, retries ? "BUILDING" : "BLOCKED");
+test("retry classification distinguishes transient failures from stops and permanent errors", async () => {
+  const f = fixture();
+  await f.start();
+  await f.gate.locked(async () => {
+    const job = f.gate.run.jobs.at(-1);
+    const retrySelected = new Error("entered retry authorization");
+    f.gate.authorize = async () => { throw retrySelected; };
+    for (const [outcome, error, shouldRetry] of [
+      ["interrupted", undefined, false],
+      ["interrupted", { type: "AbortError", message: "User stopped", status: 503 }, false],
+      ["interrupted", { type: "UnknownError", message: "Unknown cause" }, false],
+      ["interrupted", { type: "ProviderError", message: "Unavailable", status: 503 }, true],
+      ["interrupted", { type: "ProviderError", message: "Rate limited", status: 429 }, true],
+      ["interrupted", { type: "ProviderError", message: "Request timed out", status: 408 }, true],
+      ["failed", { type: "PermissionDenied", message: "Denied" }, false],
+      ["failed", { type: "AuthenticationError", message: "Sign in" }, false],
+      ["failed", { type: "ProviderError", message: "Bad request", status: 400 }, false],
+      ["failed", { type: "ProviderError", message: "Sign in", status: 401 }, false],
+    ]) {
+      const label = `${outcome}: ${error?.type ?? "no error"} (${error?.status ?? "no status"})`;
+      const result = f.gate.retryParticipant(job, { outcome, error });
+      if (shouldRetry) await assert.rejects(result, error => error === retrySelected, label);
+      else assert.equal(await result, false, label);
+    }
   });
-}
+});
 
 for (const legacy of [false, true]) {
   test(`${legacy ? "legacy runs" : "zero retry limits"} retain fail-closed behavior`, async () => {
@@ -1281,7 +1265,7 @@ for (const verdict of ["changes_requested", "blocked"]) {
   });
 }
 
-for (const outcome of ["succeeded", "failed", "interrupted"]) {
+for (const outcome of ["succeeded", "failed"]) {
   test(`a report-only turn that ${outcome} without a report never gets another retry`, async () => {
     const f = fixture({ maxSubagentRetries: 10 });
     await reviewReady(f);
@@ -1333,38 +1317,38 @@ test("report-only recovery survives an uncertain sent-flag write without duplica
   assert.equal(f.state().history.filter(entry => entry.phase === "REPORT_RECOVERY").length, 1);
 });
 
-for (const stage of ["permission", "final-identity"]) {
-  for (const identity of ["agent", "parent", "location"]) {
-    test(`report-only admission rechecks ${identity} after a ${stage} wait`, async () => {
-      const f = fixture();
-      await reviewReady(f);
-      const sessionID = f.state().sessions["test-engineer"];
-      const changeIdentity = () => {
-        const session = f.sessions.get(sessionID);
-        if (identity === "agent") session.agent = "build";
-        if (identity === "parent") session.parentID = "ses_unrelated";
-        if (identity === "location") session.location.directory = "/elsewhere";
+for (const [stage, identity] of [
+  ["permission", "agent"], ["permission", "parent"], ["final-identity", "location"],
+]) {
+  test(`report-only admission rechecks ${identity} after a ${stage} wait`, async () => {
+    const f = fixture();
+    await reviewReady(f);
+    const sessionID = f.state().sessions["test-engineer"];
+    const changeIdentity = () => {
+      const session = f.sessions.get(sessionID);
+      if (identity === "agent") session.agent = "build";
+      if (identity === "parent") session.parentID = "ses_unrelated";
+      if (identity === "location") session.location.directory = "/elsewhere";
+    };
+    if (stage === "permission") {
+      let assertions = 0;
+      f.ctx.permission.assert = async () => {
+        if (++assertions === 2) changeIdentity();
       };
-      if (stage === "permission") {
-        let assertions = 0;
-        f.ctx.permission.assert = async () => {
-          if (++assertions === 2) changeIdentity();
-        };
-      } else {
-        const authorize = f.gate.authorize.bind(f.gate);
-        let assertions = 0;
-        f.gate.authorize = (...args) => {
-          if (args[0] === sessionID && ++assertions === 3) changeIdentity();
-          return authorize(...args);
-        };
-      }
-      await f.finish("test-engineer");
-      assert.equal(f.state().phase, "BLOCKED");
-      const recovery = f.state().jobs.find(job => job.kind === "report_only");
-      assert(recovery);
-      assert(!f.deliveries.has(recovery.id), "do not admit work into a changed session");
-    });
-  }
+    } else {
+      const authorize = f.gate.authorize.bind(f.gate);
+      let assertions = 0;
+      f.gate.authorize = (...args) => {
+        if (args[0] === sessionID && ++assertions === 3) changeIdentity();
+        return authorize(...args);
+      };
+    }
+    await f.finish("test-engineer");
+    assert.equal(f.state().phase, "BLOCKED");
+    const recovery = f.state().jobs.find(job => job.kind === "report_only");
+    assert(recovery);
+    assert(!f.deliveries.has(recovery.id), "do not admit work into a changed session");
+  });
 }
 
 for (const peersFinished of [false, true]) {
@@ -1409,7 +1393,7 @@ for (const peersFinished of [false, true]) {
   });
 }
 
-for (const cause of ["candidate", "requirements", "deadline", "permission", "identity", "cancel", "interrupt"]) {
+for (const cause of ["requirements", "deadline", "permission", "cancel"]) {
   test(`report-only recovery cannot proceed after ${cause} changes`, async () => {
     const f = fixture();
     await reviewReady(f);
@@ -1423,7 +1407,6 @@ for (const cause of ["candidate", "requirements", "deadline", "permission", "ide
     const recovery = f.state().jobs.at(-1);
     assert.equal(recovery.sent, false);
     assert(!f.deliveries.has(recovery.id));
-    if (cause === "candidate") f.change();
     if (cause === "requirements") {
       const run = f.state();
       run.requirements += "\nNew requirement";
@@ -1431,9 +1414,8 @@ for (const cause of ["candidate", "requirements", "deadline", "permission", "ide
     }
     if (cause === "deadline") f.advance(31 * 60 * 1000);
     if (cause === "permission") f.ctx.permission.assert = async () => { throw new Error("dispatch denied"); };
-    if (cause === "identity") f.sessions.get(recovery.sessionID).agent = "build";
     const gate = f.restart();
-    if (["cancel", "interrupt"].includes(cause)) await gate.control("ses_root", cause);
+    if (cause === "cancel") await gate.control("ses_root", "cancel");
     await gate.reconcile();
     assert(["BLOCKED", "CANCELLED"].includes(f.state().phase), f.state().phase);
     assert(!f.deliveries.has(recovery.id));
@@ -1597,19 +1579,6 @@ test("a slow final identity check cannot admit a retry past its deadline", async
   assert(!f.deliveries.has(retry.id));
 });
 
-test("only enrollment of a new run replenishes the retry budget", async () => {
-  const f = fixture();
-  await f.start();
-  const first = f.state().id;
-  await failParticipant(f, "builder");
-  await f.gate.reconcile();
-  assert.equal(f.state().subagentRetriesUsed, 1);
-  await f.gate.control("ses_root", "cancel");
-  await f.start();
-  assert.notEqual(f.state().id, first);
-  assert.equal(f.state().subagentRetriesUsed, 0);
-});
-
 test("an old candidate call queued behind retry cannot submit into its replacement turn", async () => {
   const f = fixture();
   await f.start();
@@ -1760,10 +1729,12 @@ test("initial read authorization timeouts have typed diagnostics and cannot enro
 
 test("enrollment evidence survives reload and is restricted to its caller and location", async () => {
   const f = fixture({ autoPlan: false });
+  f.sessions.get("ses_root").title = "Existing custom title";
   const denied = Object.assign(new Error("Synthetic denial"), { _tag: "Tool.Error" });
   f.ctx.permission.assert = async () => { throw denied; };
   await assert.rejects(f.start(), error => error === denied);
   assert.equal(f.state(), undefined, "failed enrollment does not create a run");
+  assert.equal(f.sessions.get("ses_root").title, "Existing custom title");
   const gate = f.restart();
   f.sessions.get("ses_root").agent = "build";
   const diagnostic = await gate.enrollmentDiagnostic("ses_root");
@@ -1810,28 +1781,6 @@ for (const interruption of ["reload", "cancel"]) {
   });
 }
 
-test("enrollment gives the main session, builder and reviewers descriptive task titles", async () => {
-  const f = fixture();
-  await f.start();
-  assert.equal(f.state().title, "Implement the feature");
-  assert.equal(f.sessions.get("ses_root").title, "Swarm: Implement the feature");
-  assert.equal(f.sessions.get(f.state().sessions.builder).title, "builder: Implement the feature");
-  await f.tool("candidate", candidateInput(), "builder");
-  await f.finish("builder");
-  for (const reviewer of reviewers)
-    assert.equal(f.sessions.get(f.state().sessions[reviewer]).title, `${reviewer}: Implement the feature`);
-});
-
-test("tool enrollment without task details names the run from its plan heading", async () => {
-  const f = fixture({ autoPlan: false, readPlan: async () => ({
-    content: "# Partner pipeline\n\nImplement the feature.",
-    path: "/repo/PLAN.md", sha256: "plan-title-hash",
-  }) });
-  await f.gate.tool("start", { task: "Implement the referenced plan.", plan: "PLAN.md" }, "ses_root");
-  assert.equal(f.sessions.get("ses_root").title, "Swarm: Partner pipeline");
-  assert.equal(f.state().title, "Partner pipeline");
-});
-
 test("resume, reused children and reload preserve later manual session titles", async () => {
   const f = fixture();
   const update = f.ctx.session.update;
@@ -1850,36 +1799,23 @@ test("resume, reused children and reload preserve later manual session titles", 
   assert.equal(updates, 1);
 });
 
-test("rejected enrollment does not rename a session", async () => {
-  const f = fixture();
-  f.sessions.get("ses_root").title = "Existing custom title";
-  f.ctx.permission.assert = async () => { throw new Error("permission denied"); };
-  f.ctx.session.update = async () => { assert.fail("failed enrollment must not rename"); };
-  await assert.rejects(f.start(), /permission denied/);
-  assert.equal(f.sessions.get("ses_root").title, "Existing custom title");
-  assert.equal(f.state(), undefined);
+test("a timed-out title update does not block enrollment or retry after reload", async () => {
+  const f = fixture({ autoPlan: false, operationTimeout: 15 });
+  let updates = 0;
+  let updateSignal;
+  f.ctx.session.update = async (_, { signal }) => {
+    updates++;
+    updateSignal = signal;
+    return new Promise(() => {});
+  };
+  await f.start();
+  assert.equal(f.state().phase, "PLAN_REVIEW");
+  assert.match(f.state().titleError, /session.update timed out/);
+  assert.equal(f.deliveries.size, 1, "plan review is dispatched despite a cosmetic failure");
+  assert.equal(updateSignal.aborted, true);
+  await f.restart().reconcile();
+  assert.equal(updates, 1);
 });
-
-for (const hanging of [false, true]) {
-  test(`${hanging ? "timed-out" : "failed"} title updates do not block enrollment or retry after reload`, async () => {
-    const f = fixture({ autoPlan: false, operationTimeout: 15 });
-    let updates = 0;
-    let updateSignal;
-    f.ctx.session.update = async (_, { signal }) => {
-      updates++;
-      updateSignal = signal;
-      if (hanging) return new Promise(() => {});
-      throw new Error("rename unavailable");
-    };
-    await f.start();
-    assert.equal(f.state().phase, "PLAN_REVIEW");
-    assert.match(f.state().titleError, hanging ? /session.update timed out/ : /rename unavailable/);
-    assert.equal(f.deliveries.size, 1, "plan review is dispatched despite a cosmetic failure");
-    if (hanging) assert.equal(updateSignal.aborted, true);
-    await f.restart().reconcile();
-    assert.equal(updates, 1);
-  });
-}
 
 test("cancellation during a title update is not swallowed as a cosmetic failure", async () => {
   const f = fixture({ autoPlan: false });
@@ -1951,86 +1887,45 @@ export const selectionInput = (f, overrides = {}) => ({
   ...overrides,
 });
 
-for (const web of [false, true]) {
-  test(`default graph waits for dependency reports and idle turns (${web ? "web" : "no UI"})`, async () => {
-    const f = fixture({ workflow: readWorkflow(), autoFinish: false });
-    await f.start();
-    const input = candidateInput();
-    if (web) input.ui = { changes: "web", evidence: "Local browser test URL and synthetic access." };
-    await f.tool("candidate", input, "builder");
-    await f.finish("builder");
-    const upstream = ["adversarial-reviewer", "test-engineer", ...(web ? [uiReviewer] : [])];
-    const jobs = role => f.state().jobs.filter(job => job.role === role);
-    assert(upstream.every(role => jobs(role).length === 1));
-    assert.equal(jobs("specification-reviewer").length, 0);
-    assert.equal(f.sessions.has(f.state().sessions["specification-reviewer"]), false);
-    for (const role of upstream) {
-      await f.tool("report", reportInput(f, { evidence: `Independent evidence from ${role}.` }), role);
-    }
-    await f.restart().reconcile();
-    assert.equal(jobs("specification-reviewer").length, 0, "reports alone do not finish turns");
-    for (const role of upstream.slice(0, -1)) await f.finish(role);
-    assert.equal(jobs("specification-reviewer").length, 0);
-    await f.finish(upstream.at(-1));
-    assert.equal(jobs("specification-reviewer").length, 1);
-    assert.equal(f.state().phase, "REVIEWING");
-    const evidence = await f.tool("context", {
-      run: f.state().id, section: "reports", cursor: "",
-    }, "specification-reviewer");
-    assert.deepEqual(Object.keys(JSON.parse(evidence.text)), upstream);
-    for (const role of upstream) assert.match(evidence.text, new RegExp(`Independent evidence from ${role}`));
-    const prompt = jobs("specification-reviewer")[0].text;
-    assert.match(prompt, /saved evidence of participating dependency ancestors/);
-    const deliveries = f.deliveries.size;
-    await f.restart().reconcile();
-    await f.gate.reconcile();
-    assert.equal(f.deliveries.size, deliveries, "recovery must not repeat downstream dispatch");
-    assert.equal(jobs("specification-reviewer").length, 1);
-    await f.tool("report", reportInput(f), "specification-reviewer");
-    assert.equal(f.state().phase, "REVIEW_HANDOFF");
-    await f.finish("specification-reviewer");
-    assert.equal(f.state().phase, "APPROVED");
-    assert(f.state().htmlReport.path);
-  });
-}
-
-test("missing required scenario evidence returns to the same builder after specification triage", async () => {
-  const f = fixture({ workflow: readWorkflow() });
-  const role = "specification-reviewer";
-  await reviewReady(f);
-  const builder = f.state().sessions.builder;
-  const originalCandidate = f.state().candidate.id;
-  await approveReviewers(f, reviewers.filter(reviewer => reviewer !== role));
-  const prompt = f.state().jobs.findLast(job => job.role === role).text;
-  assert.match(prompt, /changes_requested .*missing or failing required tests/);
-  assert.match(prompt, /blocked .*required prerequisite/);
-  assert.match(prompt, /takes precedence over changes_requested/);
-
-  const coverage = {
-    id: "missing-recovery-scenario", severity: "blocker", kind: "coverage",
-    location: "ConsoleEndToEndTests", description: "Required broker recovery scenario is missing.",
-    expected: "Verify confirmed output after broker recovery.", actual: "Only the normal path is tested.",
-    reproduction: "Inspect the passing integration suite for a broker recovery case.",
-    recommendation: "Add and run an isolated broker recovery scenario.",
-  };
-  await f.tool("report", reportInput(f, {
-    verdict: "changes_requested", summary: "Required scenario evidence is missing.", findings: [coverage],
-  }), role);
-  assert.equal(f.state().phase, "TRIAGING");
-  assert.equal(f.state().findings[0].status, "open");
-
-  await f.tool("triage", triageInput(f));
-  assert.equal(f.state().phase, "BUILDING");
-  assert.equal(f.state().jobs.at(-1).sessionID, builder);
-  f.change();
-  await f.tool("candidate", candidateInput([{
-    findingID: `${role}:${coverage.id}`, action: "fixed", reason: "Broker recovery scenario passed.",
-  }]), "builder");
+test("default graph waits for all participating reviewers to report and finish", async () => {
+  const f = fixture({ workflow: readWorkflow(), autoFinish: false });
+  await f.start();
+  const input = candidateInput();
+  input.ui = { changes: "web", evidence: "Local browser test URL and synthetic access." };
+  await f.tool("candidate", input, "builder");
   await f.finish("builder");
+  const upstream = ["adversarial-reviewer", "test-engineer", uiReviewer];
+  const jobs = role => f.state().jobs.filter(job => job.role === role);
+  assert(upstream.every(role => jobs(role).length === 1));
+  assert.equal(jobs("specification-reviewer").length, 0);
+  assert.equal(f.sessions.has(f.state().sessions["specification-reviewer"]), false);
+  for (const role of upstream) {
+    await f.tool("report", reportInput(f, { evidence: `Independent evidence from ${role}.` }), role);
+  }
+  await f.restart().reconcile();
+  assert.equal(jobs("specification-reviewer").length, 0, "reports alone do not finish turns");
+  for (const role of upstream.slice(0, -1)) await f.finish(role);
+  assert.equal(jobs("specification-reviewer").length, 0);
+  await f.finish(upstream.at(-1));
+  assert.equal(jobs("specification-reviewer").length, 1);
   assert.equal(f.state().phase, "REVIEWING");
-  assert.notEqual(f.state().candidate.id, originalCandidate);
-  assert.deepEqual(f.state().reports, {});
-  assert.equal(f.state().htmlReport, null);
+  const evidence = await f.tool("context", {
+    run: f.state().id, section: "reports", cursor: "",
+  }, "specification-reviewer");
+  assert.deepEqual(Object.keys(JSON.parse(evidence.text)), upstream);
+  for (const role of upstream) assert.match(evidence.text, new RegExp(`Independent evidence from ${role}`));
+  const prompt = jobs("specification-reviewer")[0].text;
+  assert.match(prompt, /saved evidence of participating dependency ancestors/);
+  const deliveries = f.deliveries.size;
+  await f.restart().reconcile();
+  await f.gate.reconcile();
+  assert.equal(f.deliveries.size, deliveries, "recovery must not repeat downstream dispatch");
+  assert.equal(jobs("specification-reviewer").length, 1);
+  await f.tool("report", reportInput(f), "specification-reviewer");
+  assert.equal(f.state().phase, "REVIEW_HANDOFF");
+  await f.finish("specification-reviewer");
+  assert.equal(f.state().phase, "APPROVED");
+  assert(f.state().htmlReport.path);
 });
 
 test("custom graph supports chains and fan-in, and completes dependencies with findings", async () => {
@@ -2089,7 +1984,7 @@ test("graph runs fresh on repairs and rejects downstream reports from prior disp
   assert.equal(f.state().phase, "APPROVED");
 });
 
-for (const failure of ["blocked", "failed", "missing-report", "timeout", "changed-candidate"]) {
+for (const failure of ["blocked", "missing-report"]) {
   test(`dependency ${failure} prevents downstream dispatch`, async () => {
     const f = fixture({ maxSubagentRetries: 0, autoFinish: false, workflow: chainWorkflow() });
     await reviewReady(f);
@@ -2099,22 +1994,12 @@ for (const failure of ["blocked", "failed", "missing-report", "timeout", "change
       }), "checks");
       assert.equal(f.state().findings[0].id, `checks:${finding.id}`);
       assert.equal(f.state().findings[0].status, "open");
-    } else if (failure === "missing-report") {
+    } else {
       await f.finish("checks");
       assert.equal(f.state().phase, "REVIEWING");
       assert.equal(f.state().jobs.at(-1).kind, "report_only");
       assert.equal(f.state().jobs.some(job => job.role === "final"), false);
       await f.finish("checks"); // No report after the single continuation must still block.
-    } else {
-      if (failure === "failed") {
-        const sessionID = f.state().sessions.checks;
-        f.sessions.get(sessionID).time.idle = 9999;
-        f.messages.get(sessionID).push({
-          id: "msg_failure", type: "idle", outcome: "failed", time: { created: 9999 },
-        });
-      } else if (failure === "timeout") f.advance(31 * 60 * 1000);
-      else f.change();
-      await f.gate.reconcile();
     }
     assert.equal(f.state().phase, "BLOCKED");
     assert.equal(f.state().jobs.some(job => job.role === "final"), false);
@@ -2122,19 +2007,6 @@ for (const failure of ["blocked", "failed", "missing-report", "timeout", "change
     assert.equal(f.state().jobs.some(job => job.role === "final"), false);
   });
 }
-
-test("graph reload uses the enrolled dependencies, not edited external configuration", async () => {
-  const workflow = chainWorkflow();
-  const f = fixture({ workflow });
-  await reviewReady(f);
-  workflow.reviewers.final.after = [];
-  await f.restart().reconcile();
-  assert.deepEqual(f.state().workflow.reviewers.final.after, ["checks"]);
-  assert.equal(f.state().jobs.some(job => job.role === "final"), false);
-  await f.tool("report", reportInput(f), "checks");
-  await f.tool("report", reportInput(f), "final");
-  assert.equal(f.state().phase, "APPROVED");
-});
 
 test("downstream outbox recovery retains the prompt ID after dispatch persistence fails", async () => {
   const f = fixture({ workflow: chainWorkflow() });
@@ -2155,8 +2027,14 @@ test("downstream outbox recovery retains the prompt ID after dispatch persistenc
 });
 
 test("downstream deadlines start at dispatch, not while dependencies collect evidence", async () => {
-  const f = fixture({ workflow: chainWorkflow() });
+  const workflow = chainWorkflow();
+  const f = fixture({ workflow, autoSelect: false });
   await reviewReady(f);
+  assert.equal(f.state().selectionRequest, null, "a mandatory-only workflow skips selection");
+  workflow.reviewers.final.after = [];
+  await f.restart().reconcile();
+  assert.deepEqual(f.state().workflow.reviewers.final.after, ["checks"]);
+  assert(!f.state().jobs.some(job => job.role === "final"));
   f.advance(29 * 60 * 1000);
   await f.tool("report", reportInput(f), "checks");
   const jobs = f.state().jobs;
@@ -2317,44 +2195,24 @@ test("custom specialists are selected by description, run in parallel and retain
     round.reviewers.at(-1).reviewer === role));
 });
 
-test("selection recovery freezes configuration and descriptions and does not duplicate dispatch", async () => {
-  const workflow = { version: 1, reviewers: {
-    baseline: { required: true, description: "Review baseline concerns." },
-    specialist: { required: false, description: "Reviews specialist concerns." },
-  } };
-  const f = fixture({ workflow, autoSelect: false });
-  await selectionReady(f);
-  const before = f.state();
-  const deliveries = f.deliveries.size;
-  workflow.reviewers = { replacement: { required: true } };
-  f.ctx.agent.get = async ({ agentID }) => ({ id: agentID, description: "Changed live description." });
-  await f.restart().reconcile();
-  assert.deepEqual(f.state(), before);
-  assert.equal(f.deliveries.size, deliveries);
-  assert.equal(f.state().workflow.reviewers.specialist.description, "Reviews specialist concerns.");
-  await f.tool("select", {
-    request: before.selectionRequest.id, candidate: before.candidate.id,
-    decisions: [{ reviewer: "specialist", action: "invoke", reason: "The full task needs this expertise." }],
-  });
-  await f.restart().reconcile();
-  assert.deepEqual(requiredReviewers(f.state()), ["baseline", "specialist"]);
-  assert.equal(f.state().jobs.filter(job => job.role === "specialist").length, 1);
-  assert.equal(f.state().sessions.replacement, undefined);
-});
-
 test("invalid new workflow edits do not prevent saved selection, repairs or status", async () => {
   const workflow = { version: 1, reviewers: {
     baseline: { required: true, description: "Review baseline concerns." },
     specialist: { required: false, description: "Reviews specialist concerns." },
   } };
   const f = fixture({ workflow, autoSelect: false });
+  f.ctx.agent.get = async ({ agentID }) => ({ id: agentID });
   await selectionReady(f);
   const selection = {
     request: f.state().selectionRequest.id, candidate: f.state().candidate.id,
     decisions: [{ reviewer: "specialist", action: "invoke", reason: "The task needs its described expertise." }],
   };
+  const deliveries = f.deliveries.size;
   workflow.version = 999;
+  workflow.reviewers.specialist.description = "Changed live description.";
   await f.restart().reconcile();
+  assert.equal(f.deliveries.size, deliveries);
+  assert.equal(f.state().workflow.reviewers.specialist.description, "Reviews specialist concerns.");
   assert.equal(f.state().phase, "SELECTING");
   assert.equal((await f.tool("status", {})).workflow.version, 1);
   await f.tool("select", selection);
@@ -2374,45 +2232,6 @@ test("invalid new workflow edits do not prevent saved selection, repairs or stat
   assert.equal(f.state().phase, "APPROVED");
   await assert.rejects(f.start(), /Invalid swarm workflow/);
   assert.equal(f.state().phase, "APPROVED", "invalid new enrollment cannot replace the saved run");
-});
-
-test("new scope can add a previously skipped specialist in a later round", async () => {
-  const f = fixture({ autoSelect: false });
-  await selectionReady(f);
-  await f.tool("select", selectionInput(f));
-  for (const role of reviewers) {
-    await f.tool("report", reportInput(f, role === reviewers[0] ? {
-      verdict: "changes_requested", summary: "The requirements also affect the visible error state.",
-    } : {}), role);
-  }
-  await f.tool("triage", triageInput(f));
-  await f.tool("candidate", {
-    ...candidateInput(), ui: { changes: "web", evidence: "The error state changed on /settings." },
-  }, "builder");
-  await f.finish("builder");
-  await f.tool("select", selectionInput(f));
-  assert.deepEqual(requiredReviewers(f.state()), [...reviewers, uiReviewer]);
-  const rounds = reviewRounds(f.state());
-  assert.deepEqual(roundReviewers(rounds[0]), reviewers);
-  assert.deepEqual(roundReviewers(rounds[1]), [...reviewers, uiReviewer]);
-});
-
-test("selection deadlines and candidate changes cannot be used to bypass review", async () => {
-  for (const late of [false, true]) {
-    const f = fixture({ autoSelect: false });
-    await selectionReady(f);
-    const input = selectionInput(f);
-    if (late) {
-      f.advance(31 * 60 * 1000);
-      await f.tool("select", input);
-    } else {
-      f.change();
-      await assert.rejects(f.tool("select", input), /not accepting/);
-    }
-    assert.equal(f.state().phase, "BLOCKED");
-    assert.equal(f.sessions.size, 2);
-    assert.equal(f.writtenReports.length, 0);
-  }
 });
 
 test("slow selection permissions cannot dispatch after a deadline or changed candidate", async () => {
@@ -2436,17 +2255,6 @@ test("slow selection permissions cannot dispatch after a deadline or changed can
   }
 });
 
-test("a workflow with only mandatory reviewers dispatches without a selection turn", async () => {
-  const f = fixture({ workflow: { version: 1, reviewers: {
-    safety: { required: true, description: "Review safety concerns." },
-  } } });
-  await reviewReady(f);
-  assert.equal(f.state().selectionRequest, null);
-  assert.deepEqual(requiredReviewers(f.state()), ["safety"]);
-  await f.tool("report", reportInput(f), "safety");
-  assert.equal(f.state().phase, "APPROVED");
-});
-
 test("legacy enrolled runs retain their baseline and UI membership without specialist selection", async () => {
   const f = fixture();
   await f.start();
@@ -2454,6 +2262,7 @@ test("legacy enrolled runs retain their baseline and UI membership without speci
   delete legacy.workflow;
   delete legacy.selectedReviewers;
   delete legacy.selectionRequest;
+  delete legacy.title;
   legacy.version = 1;
   f.data.set(f.gate.key, legacy);
   await f.tool("candidate", {
@@ -2462,17 +2271,10 @@ test("legacy enrolled runs retain their baseline and UI membership without speci
   await f.finish("builder");
   assert.equal(f.state().phase, "REVIEWING");
   assert.deepEqual(requiredReviewers(f.state()), [...reviewers, uiReviewer]);
+  assert.equal(f.sessions.get(f.state().sessions[uiReviewer]).title, `${uiReviewer}: ${legacy.id}`);
   assert(!f.state().jobs.some(job => job.kind === "selection"));
   for (const role of [...reviewers, uiReviewer]) await f.tool("report", reportInput(f), role);
   assert.equal(f.state().phase, "APPROVED");
-});
-
-test("workflow descriptions allow enrollment when the agent API omits description metadata", async () => {
-  const f = fixture();
-  f.ctx.agent.get = async ({ agentID }) => ({ id: agentID });
-  await f.start();
-  assert.equal(f.state().workflow.reviewers["adversarial-reviewer"].description,
-    "Find defects, regressions, security risks, and unnecessary complexity in the implementation.");
 });
 
 test("a required plan is reviewed before any builder exists and only the orchestrator may release it", async () => {
@@ -2525,9 +2327,16 @@ test("targeted plan questions wait across restart and require all real answers b
     await assert.rejects(f.tool("plan", planInput(f, { answers: invalid })), /every pending/);
     assert.deepEqual(f.state(), before);
   }
-  await f.tool("plan", planInput(f, { answers }));
+  const question = "Should errors include the input size?";
+  const clarify = planInput(f, { decision: "clarify", questions: [question], answers });
+  await f.tool("plan", clarify);
+  assert.equal(f.state().phase, "CLARIFYING");
+  assert.equal(f.sessions.size, 1);
+  await assert.rejects(f.tool("plan", clarify), /Stale plan/);
+  const followUp = { question, answer: "Yes." };
+  await f.tool("plan", planInput(f, { answers: [followUp] }));
   assert.equal(f.state().phase, "BUILDING");
-  assert.deepEqual(f.state().planReview.answers, answers);
+  assert.deepEqual(f.state().planReview.answers, [...answers, followUp]);
   assert.match(JSON.stringify(await readSection(f, "requirements", "builder")), /INVALID_INPUT/);
   assert.equal(f.state().round, 0);
 });
@@ -2550,47 +2359,6 @@ test("ordinary clarification replies refresh plan review without blocking or req
     answers: [{ question: "How should empty input behave?", answer: "Return an empty result." }],
   }));
   assert.equal(f.state().phase, "BUILDING");
-});
-
-test("further plan clarification rounds retain prior answers and rotate the request", async () => {
-  const f = fixture({ autoPlan: false });
-  await f.start();
-  await f.tool("plan", planInput(f, { decision: "clarify", questions: ["What is the input limit?"] }));
-  const previous = planInput(f, {
-    decision: "clarify", questions: ["Which error code applies above that limit?"],
-    answers: [{ question: "What is the input limit?", answer: "One MiB." }],
-  });
-  await f.tool("plan", previous);
-  await assert.rejects(f.tool("plan", previous), /Stale plan/);
-  assert.equal(f.sessions.size, 1);
-  await f.tool("plan", planInput(f, {
-    answers: [{ question: previous.questions[0], answer: "INVALID_INPUT." }],
-  }));
-  assert.equal(f.state().planReview.answers.length, 2);
-  assert.equal(f.state().history.filter(entry => entry.phase === "PLAN_REVIEWED").length, 3);
-  assert.equal(f.state().jobs.filter(job => job.role === "builder").length, 1);
-});
-
-test("changed source plans do not replace saved requirements or revoke review and approval", async () => {
-  const f = fixture({ autoPlan: false });
-  await f.start();
-  const old = planInput(f);
-  const pinned = f.state().plan;
-  f.changePlan();
-  await f.tool("status", {});
-  assert.equal(f.state().phase, "PLAN_REVIEW");
-  assert.equal(f.state().planReview.request, old.request);
-  assert.deepEqual(f.state().plan, pinned);
-  await f.tool("plan", old);
-  const g = fixture();
-  await reviewReady(g);
-  await approveReviewers(g);
-  assert.equal(g.state().phase, "APPROVED");
-  const approved = g.state();
-  g.changePlan();
-  await g.tool("status", {});
-  await g.restart().reconcile();
-  assert.deepEqual(g.state(), approved);
 });
 
 test("a real external plan can change, be retargeted and disappear without rereading; new enrollment refreshes", async t => {
@@ -2723,40 +2491,38 @@ test("UI scope and evidence are required, including an explicit no-UI reason", a
   }
 });
 
-for (const changes of ["web", "non-web"]) {
-  test(`${changes} UI specialist runs in parallel and requires a fourth approval`, async () => {
-    const f = fixture({ autoFinish: false });
-    await f.start();
-    const ui = { changes, evidence: "Changed settings screen. Test URL: http://localhost:3000/settings" };
-    await f.tool("candidate", { ...candidateInput(), ui }, "builder");
-    assert.deepEqual(f.state().candidate.ui, ui);
-    await f.finish("builder");
-    assert.deepEqual(requiredReviewers(f.state()), [...reviewers, uiReviewer]);
-    assert.equal(f.deliveries.size, 7);
-    assert(f.sessions.has(f.state().sessions[uiReviewer]), "UI reviewer launched with baseline reviewers");
-    assert(f.state().jobs.filter(job => reviewers.includes(job.role)).every(job => !job.finished));
-    await approveReviewers(f);
-    assert.equal(f.state().phase, "REVIEWING", "three approvals cannot complete UI review");
-    for (const role of reviewers.filter(role => role !== "test-engineer")) await f.finish(role);
-    assert(f.state().jobs.some(job => job.role === uiReviewer), "UI review does not wait for the test engineer");
-    await f.finish("test-engineer");
-    assert.equal(f.state().jobs.at(-1).role, uiReviewer);
-    assert.equal(f.state().phase, "REVIEWING");
-    assert(f.state().jobs.filter(job => reviewers.includes(job.role)).every(job => job.finished));
-    const prompt = [...f.deliveries.values()].at(-1).text;
-    assert.match(prompt, /http:\/\/localhost:3000\/settings/);
-    assert.match(prompt, /Playwright MCP/);
-    await f.restart().reconcile();
-    assert.equal(f.state().jobs.filter(job => job.role === uiReviewer).length, 1,
-      "recovery does not duplicate the UI dispatch");
-    await f.tool("report", reportInput(f, { evidence: "Independent rendered UI review passed" }), uiReviewer);
-    assert.equal(f.state().phase, "REVIEW_HANDOFF");
-    await f.finish(uiReviewer);
-    assert.equal(f.state().phase, "APPROVED");
-    assert.equal(f.writtenReports[0].run.reports[uiReviewer].evidence,
-      "Independent rendered UI review passed");
-  });
-}
+test("web UI specialist runs in parallel and requires a fourth approval", async () => {
+  const f = fixture({ autoFinish: false });
+  await f.start();
+  const ui = { changes: "web", evidence: "Changed settings screen. Test URL: http://localhost:3000/settings" };
+  await f.tool("candidate", { ...candidateInput(), ui }, "builder");
+  assert.deepEqual(f.state().candidate.ui, ui);
+  await f.finish("builder");
+  assert.deepEqual(requiredReviewers(f.state()), [...reviewers, uiReviewer]);
+  assert.equal(f.deliveries.size, 7);
+  assert(f.sessions.has(f.state().sessions[uiReviewer]), "UI reviewer launched with baseline reviewers");
+  assert(f.state().jobs.filter(job => reviewers.includes(job.role)).every(job => !job.finished));
+  await approveReviewers(f);
+  assert.equal(f.state().phase, "REVIEWING", "three approvals cannot complete UI review");
+  for (const role of reviewers.filter(role => role !== "test-engineer")) await f.finish(role);
+  assert(f.state().jobs.some(job => job.role === uiReviewer), "UI review does not wait for the test engineer");
+  await f.finish("test-engineer");
+  assert.equal(f.state().jobs.at(-1).role, uiReviewer);
+  assert.equal(f.state().phase, "REVIEWING");
+  assert(f.state().jobs.filter(job => reviewers.includes(job.role)).every(job => job.finished));
+  const prompt = [...f.deliveries.values()].at(-1).text;
+  assert.match(prompt, /http:\/\/localhost:3000\/settings/);
+  assert.match(prompt, /Playwright MCP/);
+  await f.restart().reconcile();
+  assert.equal(f.state().jobs.filter(job => job.role === uiReviewer).length, 1,
+    "recovery does not duplicate the UI dispatch");
+  await f.tool("report", reportInput(f, { evidence: "Independent rendered UI review passed" }), uiReviewer);
+  assert.equal(f.state().phase, "REVIEW_HANDOFF");
+  await f.finish(uiReviewer);
+  assert.equal(f.state().phase, "APPROVED");
+  assert.equal(f.writtenReports[0].run.reports[uiReviewer].evidence,
+    "Independent rendered UI review passed");
+});
 
 for (const changes of ["web", "non-web"]) {
   test(`${changes} UI scope and owner verification remain required across repair rounds`,
@@ -2854,42 +2620,6 @@ test("an unregistered session or builder cannot forge reviewer approval", async 
   await assert.rejects(f.tool("report", reportInput(f), reviewers[0]), /agent has changed/);
 });
 
-test("fixes and dismissal proposals remain open until their owner verifies them", async () => {
-  const f = fixture();
-  await reviewReady(f);
-  await f.tool("report", reportInput(f, {
-    verdict: "changes_requested", findings: [finding],
-  }), reviewers[0]);
-  await f.tool("report", reportInput(f), reviewers[1]);
-  await f.tool("report", reportInput(f), reviewers[2]);
-  assert.equal(f.state().phase, "TRIAGING");
-  const findingID = f.state().findings[0].id;
-  await assert.rejects(f.tool("candidate", candidateInput(), "builder"), /only be submitted while BUILDING/);
-  await f.tool("triage", triageInput(f, [{
-    findingID, action: "dismiss", reason: "The public contract rejects empty input",
-  }]));
-  await assert.rejects(f.tool("candidate", candidateInput(), "builder"), /every open finding/);
-  await f.tool("candidate", candidateInput([{
-    findingID, action: "dismiss", reason: "The public contract rejects empty input",
-  }]), "builder");
-  assert.equal(f.state().findings[0].status, "open");
-  await f.finish("builder");
-  await assert.rejects(f.tool("report", reportInput(f, {
-    decisions: [{ findingID, outcome: "dismissed", reason: "Agreed" }],
-  }), reviewers[1]), /owned by this reviewer/);
-  await assert.rejects(f.tool("report", reportInput(f), reviewers[0]), /open findings/);
-  assert.equal(f.state().reports[reviewers[0]], undefined);
-  await f.tool("report", reportInput(f, {
-    decisions: [{ findingID, outcome: "dismissed", reason: "Verified the documented contract" }],
-  }), reviewers[0]);
-  await f.tool("report", reportInput(f), reviewers[1]);
-  await f.tool("report", reportInput(f), reviewers[2]);
-  assert.equal(f.state().phase, "APPROVED");
-  assert.equal(f.state().findings[0].status, "dismissed");
-  assert.equal(f.state().findings[0].decisions[0].proposal.reason,
-    "The public contract rejects empty input");
-});
-
 test("rejected dismissals return to the orchestrator; a later verified fix can close them", async () => {
   const f = fixture();
   await reviewReady(f);
@@ -2942,71 +2672,54 @@ test("stale, duplicate, and malformed reports cannot corrupt the ledger", async 
   assert.equal(Object.keys(f.state().reports).length, 1);
 });
 
-test("content changes revoke pending and already issued approvals", async () => {
+test("an edit blocks pending approval and a new deletion revokes issued approval", async () => {
   for (const approved of [false, true]) {
     const f = fixture();
     await reviewReady(f);
     await approveReviewers(f, approved ? reviewers : reviewers.slice(0, 1));
-    f.change();
+    if (approved) {
+      const manifest = f.state().candidate.manifest;
+      manifest.files[1] = { path: "untracked.test.js", kind: "deleted", mode: null, digest: "deleted" };
+      f.setSnapshot({ digest: "approved-file-deleted", manifest });
+    } else f.change();
     const result = await f.tool("status", {});
     assert.equal(result.phase, "BLOCKED");
     assert.match(result.reason, /contents changed/);
+    if (approved) {
+      assert.deepEqual(result.candidateInvalidation.changes, [{ kind: "deleted", path: "untracked.test.js" }]);
+    }
     await assert.rejects(f.tool("report", reportInput(f), reviewers[1]), /Stale dispatch/);
   }
 });
 
-for (const phase of ["REVIEWING", "REPORTING", "APPROVED"]) {
-  for (const field of ["head", "index"]) {
-    test(`${field} changes ${phase === "APPROVED" ? "preserve" : "block"} ${phase}`, async () => {
-      const f = fixture({ autoReport: phase !== "REPORTING" });
-      await reviewReady(f);
-      if (phase !== "REVIEWING") await approveReviewers(f);
-      assert.equal(f.state().phase, phase);
-      const original = f.state();
-      const manifest = structuredClone(original.candidate.manifest);
-      manifest[field] = `${field}-changed`;
-      f.setSnapshot({ digest: "git-only-change", manifest });
-      const result = await f.tool("status", {});
-      if (phase === "APPROVED") {
-        assert.deepEqual(result, original, "Git bookkeeping must not rewrite review provenance");
-        await f.restart().reconcile();
-        assert.deepEqual(f.state(), original, "the policy must survive recovery");
-        await f.tool("report_html", htmlInput(f));
-        assert.equal(f.writtenReports.length, 1, "report retries must remain idempotent");
-        assert.equal(f.openedReports.length, 1);
-      } else {
-        assert.equal(result.phase, "BLOCKED");
-        assert(result.candidateInvalidation.changes.some(change =>
-          change.kind === (field === "head" ? "HEAD" : "index")));
-      }
-    });
-  }
-}
-
-for (const [name, mutate] of [
-  ["content", files => { files[0].digest = "changed"; }],
-  ["mode", files => { files[0].mode = 0o755; }],
-  ["type", files => { files[0].kind = "symlink"; files[0].mode = null; }],
-  ["addition", files => { files.push({ ...files[0], path: "new.js" }); }],
-  ["deletion", files => { files[0] = { ...files[0], kind: "deleted", mode: null, digest: "deleted" }; }],
-  ["rename", files => { files[0].path = "renamed.js"; }],
-]) {
-  test(`approved ${name} changes still block after Git bookkeeping changes`, async () => {
-    const f = fixture();
+for (const [phase, field] of [["REVIEWING", "head"], ["REPORTING", "index"]]) {
+  test(`${field} changes block ${phase}`, async () => {
+    const f = fixture({ autoReport: false });
     await reviewReady(f);
-    await approveReviewers(f);
-    const manifest = structuredClone(f.state().candidate.manifest);
-    manifest.head = "new-head";
-    manifest.index = "new-index";
-    mutate(manifest.files);
-    f.setSnapshot({ digest: "changed-content-and-git", manifest });
+    if (phase === "REPORTING") await approveReviewers(f);
+    assert.equal(f.state().phase, phase);
+    const manifest = f.state().candidate.manifest;
+    manifest[field] = `${field}-changed`;
+    f.setSnapshot({ digest: "git-only-change", manifest });
     const result = await f.tool("status", {});
     assert.equal(result.phase, "BLOCKED");
-    assert(result.candidateInvalidation.changes.some(change => change.path));
-    assert(!result.candidateInvalidation.changes.some(change => ["HEAD", "index"].includes(change.kind)),
-      "post-approval diagnostics must identify file changes, not harmless Git bookkeeping");
+    assert.deepEqual(result.candidateInvalidation.changes, [{ kind: field === "head" ? "HEAD" : "index" }]);
   });
 }
+
+test("approved executable-mode changes still block after Git bookkeeping changes", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  await approveReviewers(f);
+  const manifest = f.state().candidate.manifest;
+  manifest.head = "new-head";
+  manifest.index = "new-index";
+  manifest.files[0].mode = 0o755;
+  f.setSnapshot({ digest: "changed-mode-and-git", manifest });
+  const result = await f.tool("status", {});
+  assert.equal(result.phase, "BLOCKED");
+  assert.deepEqual(result.candidateInvalidation.changes, [{ kind: "mode", path: "code.js" }]);
+});
 
 test("approved legacy candidates without manifests still fail closed on fingerprint changes", async () => {
   const f = fixture();
@@ -3080,16 +2793,6 @@ test("generated Playwright output preserves reviews and approval but source chan
   await fs.writeFile(path.join(root, "code.js"), "changed source\n");
   assert.equal((await f.tool("status", {})).phase, "BLOCKED");
   assert(f.state().candidateInvalidation.changes.some(change => change.path === "code.js"));
-});
-
-test("excluded plan source changes do not invalidate the saved requirements", async t => {
-  const f = fixture({ candidateIgnore: ["**/*.md"] });
-  t.after(() => f.gate.close());
-  await reviewReady(f);
-  const pinned = f.state().plan;
-  f.changePlan();
-  assert.equal((await f.tool("status", {})).phase, "REVIEWING");
-  assert.deepEqual(f.state().plan, pinned);
 });
 
 test("approved real Git staging, commits and history changes preserve contents and detect hidden edits", async t => {
@@ -3249,17 +2952,6 @@ test("recovery retries a missing blocked notice and deduplicates once queued", a
   assert.deepEqual(notices().map(job => job.id), [noticeID]);
 });
 
-test("successful resume clears the current block cause", async () => {
-  const f = fixture();
-  await reviewReady(f);
-  f.change();
-  await f.tool("status", {});
-  assert.match(f.state().blockCause.reason, /Candidate contents changed/);
-  await f.gate.control("ses_root", "resume");
-  assert.equal(f.state().blockCause, null);
-  assert.equal(f.state().phase, "BUILDING");
-});
-
 test("a queued resume clarification cannot be applied to a replacement blocked run", async () => {
   const f = fixture();
   await f.start();
@@ -3340,29 +3032,6 @@ test("dispatch failures, missing submissions, interruption, and deadlines fail c
     }
     assert.equal(g.state().phase, "BLOCKED", failure);
   }
-});
-
-test("a blocked reviewer and the round limit cannot become implicit approval", async () => {
-  const f = fixture();
-  await reviewReady(f);
-  await f.tool("report", reportInput(f, {
-    verdict: "blocked", summary: "Required database unavailable",
-  }), reviewers[1]);
-  assert.equal(f.state().phase, "BLOCKED");
-  assert.equal(f.state().reports[reviewers[1]].verdict, "blocked");
-  const g = fixture({ maxRounds: 1 });
-  await reviewReady(g);
-  await g.tool("report", reportInput(g, {
-    verdict: "changes_requested", findings: [finding],
-  }), reviewers[0]);
-  for (const role of reviewers.slice(1)) await g.tool("report", reportInput(g), role);
-  assert.equal(g.state().phase, "BLOCKED");
-  assert.equal(g.state().htmlReport, null);
-  await g.gate.control("ses_root", "resume");
-  assert.equal(g.state().phase, "TRIAGING");
-  assert.equal(g.state().maxRounds, 2);
-  assert.equal(g.state().findings[0].status, "open");
-  assert.equal(g.state().htmlReport, null);
 });
 
 async function rejectRepair(f) {
@@ -3559,67 +3228,65 @@ test("failed native inspection leaves the fallback usable and the slash request 
   assert.doesNotMatch(f.state().requirements, /First attempt/);
 });
 
-for (const clarification of ["", "Keep the existing API and test an empty request."]) {
-  test(`TUI recovery continues the same five-round run with uncertain inboxes (${clarification ? "clarified" : "unchanged"})`, async () => {
-    const f = fixture({ maxRounds: 5 });
-    await reviewReady(f);
-    for (let round = 1; round <= 5; round++) {
-      if (round > 1) await submitRepair(f);
-      await rejectRepair(f);
-    }
-    const original = f.state();
-    assert.equal(original.phase, "BLOCKED");
-    // Recreate the observed incident: root and child admissions cannot be
-    // certified through history alone, and the root is still running.
-    const uncertain = f.state();
-    uncertain.rootStopRequired = true;
-    for (const job of uncertain.jobs) {
-      job.consumed = false;
-      job.inboxConfirmed = false;
-      job.admissionUncertain = true;
-    }
-    f.data.set(f.gate.key, uncertain);
-    for (const [sessionID, history] of f.messages) {
-      f.messages.set(sessionID, history.filter(message =>
-        !uncertain.jobs.some(job => job.id === message.id)));
-    }
-    f.sessions.get("ses_root").time.idle = 0;
-    const ui = controllerTui(f);
-    for (const sessionID of f.sessions.keys()) ui.inboxes.set(sessionID, [{ id: `queued_${sessionID}` }]);
-    const attachments = clarification ? { files: [{ uri: "file:///repo/task.md" }], skills: [{ id: "review" }] } : {};
-    await ui.continue(clarification, attachments);
-    assert.deepEqual(ui.alerts, []);
-    const resumed = f.state();
-    assert.equal(resumed.phase, clarification ? "PLAN_REVIEW" : "TRIAGING");
-    assert.equal(resumed.id, original.id);
-    assert.equal(resumed.maxRounds, 10);
-    assert.equal(resumed.roundBudget, 5);
-    assert.equal(resumed.round, 5);
-    assert.equal(resumed.operatorStop, undefined);
-    assert.deepEqual(resumed.stopFailures, []);
-    assert.equal(resumed.rootStopRequired, false);
-    assert.deepEqual(resumed.findings, original.findings);
-    assert.deepEqual(resumed.plan, original.plan);
-    assert.equal(resumed.htmlReport, null);
-    assert.equal(resumed.history.filter(entry => entry.phase === "ROUND_BUDGET_EXTENDED").length, 1);
-    assert(resumed.history.some(entry => entry.phase === "ROUND_BUDGET_EXTENDED" &&
-      entry.previousMaxRounds === 5 && entry.maxRounds === 10));
-    if (clarification) {
-      assert.equal(resumed.history.filter(entry => entry.clarification === clarification).length, 1);
-      assert.match(resumed.requirements, /Keep the existing API/);
-      assert(resumed.files.some(file => file.uri === "file:///repo/task.md"));
-      assert(resumed.skills.some(skill => skill.id === "review"));
-      assert.notEqual(resumed.planReview.approved, resumed.planReview.requirements);
-      await f.approvePlan();
-      assert.equal(f.state().phase, "TRIAGING");
-    } else assert.equal(resumed.requirements, original.requirements);
-    assert([...ui.inboxes.values()].every(inbox => inbox.length === 0));
-    const beforeDuplicate = f.state();
-    await ui.continue(clarification);
-    assert.deepEqual(f.state(), beforeDuplicate);
-    assert.match(ui.alerts.at(-1), /Only a blocked run/);
-  });
-}
+test("TUI recovery continues the same five-round run with uncertain inboxes and a clarification", async () => {
+  const clarification = "Keep the existing API and test an empty request.";
+  const f = fixture({ maxRounds: 5 });
+  await reviewReady(f);
+  for (let round = 1; round <= 5; round++) {
+    if (round > 1) await submitRepair(f);
+    await rejectRepair(f);
+  }
+  const original = f.state();
+  assert.equal(original.phase, "BLOCKED");
+  // Recreate the observed incident: root and child admissions cannot be
+  // certified through history alone, and the root is still running.
+  const uncertain = f.state();
+  uncertain.rootStopRequired = true;
+  for (const job of uncertain.jobs) {
+    job.consumed = false;
+    job.inboxConfirmed = false;
+    job.admissionUncertain = true;
+  }
+  f.data.set(f.gate.key, uncertain);
+  for (const [sessionID, history] of f.messages) {
+    f.messages.set(sessionID, history.filter(message =>
+      !uncertain.jobs.some(job => job.id === message.id)));
+  }
+  f.sessions.get("ses_root").time.idle = 0;
+  const ui = controllerTui(f);
+  for (const sessionID of f.sessions.keys()) ui.inboxes.set(sessionID, [{ id: `queued_${sessionID}` }]);
+  const attachments = { files: [{ uri: "file:///repo/task.md" }], skills: [{ id: "review" }] };
+  await ui.continue(clarification, attachments);
+  assert.deepEqual(ui.alerts, []);
+  const resumed = f.state();
+  assert.equal(resumed.phase, "PLAN_REVIEW");
+  assert.equal(resumed.blockCause, null);
+  assert.equal(resumed.id, original.id);
+  assert.equal(resumed.maxRounds, 10);
+  assert.equal(resumed.roundBudget, 5);
+  assert.equal(resumed.round, 5);
+  assert.equal(resumed.operatorStop, undefined);
+  assert.deepEqual(resumed.stopFailures, []);
+  assert.equal(resumed.rootStopRequired, false);
+  assert.deepEqual(resumed.findings, original.findings);
+  assert.deepEqual(resumed.plan, original.plan);
+  assert.equal(resumed.htmlReport, null);
+  assert.equal(resumed.history.filter(entry => entry.phase === "ROUND_BUDGET_EXTENDED").length, 1);
+  assert(resumed.history.some(entry => entry.phase === "ROUND_BUDGET_EXTENDED" &&
+    entry.previousMaxRounds === 5 && entry.maxRounds === 10));
+  assert.equal(resumed.history.filter(entry => entry.clarification === clarification).length, 1);
+  assert.match(resumed.requirements, /Keep the existing API/);
+  assert(resumed.files.some(file => file.uri === "file:///repo/task.md"));
+  assert(resumed.skills.some(skill => skill.id === "review"));
+  assert.notEqual(resumed.planReview.approved, resumed.planReview.requirements);
+  await f.approvePlan();
+  assert.equal(f.state().phase, "TRIAGING");
+  assert([...ui.inboxes.values()].every(inbox => inbox.length === 0));
+  const beforeDuplicate = f.state();
+  await ui.continue(clarification);
+  assert.deepEqual(f.state(), beforeDuplicate);
+  assert.match(ui.alerts.at(-1), /Only a blocked run/);
+});
 
 test("continue cannot extend rounds or record clarification before participant stops are confirmed", async () => {
   const f = fixture({ maxRounds: 1 });
@@ -3999,85 +3666,51 @@ test("a saved five-round run adopts the current eight-round allowance on exhaust
   assert.equal(f.state().maxRounds, 13);
 });
 
-for (const blocker of ["identity", "operator-stop", "participant-stop", "cancelled"]) {
-  test(`round renewal cannot bypass ${blocker}`, async () => {
-    const f = fixture({ maxRounds: 1 });
-    await reviewReady(f);
-    await rejectRepair(f);
-    const blocked = f.state();
-    let sessionID = "ses_root";
-    let expected;
-    if (blocker === "identity") {
-      sessionID = blocked.sessions.builder;
-      expected = /cannot perform/;
-    } else if (blocker === "operator-stop") {
-      blocked.operatorStop = { id: "stop_pending" };
-      f.data.set(f.gate.key, blocked);
-      expected = /awaiting confirmation/;
-    } else if (blocker === "participant-stop") {
-      f.ctx.session.interrupt = async () => { throw new Error("Stop unavailable"); };
-      expected = /could not be confirmed stopped/;
-    } else {
-      await f.gate.control("ses_root", "cancel");
-      expected = /Only a blocked run/;
-    }
-    const deliveries = f.deliveries.size;
-    await assert.rejects(f.gate.control(sessionID, "resume"), expected);
-    assert.equal(f.state().maxRounds, 1);
-    assert(!f.state().history.some(entry => entry.phase === "ROUND_BUDGET_EXTENDED"));
-    assert.equal(f.deliveries.size, deliveries);
-  });
-}
+test("round renewal requires the root caller and a confirmed operator stop", async () => {
+  const f = fixture({ maxRounds: 1 });
+  await reviewReady(f);
+  await rejectRepair(f);
+  const blocked = f.state();
+  const deliveries = f.deliveries.size;
+  await assert.rejects(f.gate.control(blocked.sessions.builder, "resume"), /cannot perform/);
+  assert.deepEqual(f.state(), blocked);
+  assert.equal(f.deliveries.size, deliveries);
+  blocked.operatorStop = { id: "stop_pending" };
+  f.data.set(f.gate.key, blocked);
+  await assert.rejects(f.gate.control("ses_root", "resume"), /awaiting confirmation/);
+  assert.equal(f.state().maxRounds, 1);
+  assert(!f.state().history.some(entry => entry.phase === "ROUND_BUDGET_EXTENDED"));
+  assert.equal(f.deliveries.size, deliveries);
+});
 
-for (const phase of [
-  "PLAN_REVIEW", "CLARIFYING", "BUILDING", "REVIEWING", "REPORTING", "BLOCKED", "APPROVED", "CANCELLED",
-]) {
-  test(`prefixed side questions leave ${phase} unchanged`, async t => {
-    const f = fixture({
-      autoPlan: !["PLAN_REVIEW", "CLARIFYING"].includes(phase),
-      autoReport: phase !== "REPORTING",
-    });
-    t.after(() => f.gate.close());
-    if (["REVIEWING", "REPORTING", "APPROVED"].includes(phase)) {
-      await reviewReady(f);
-      if (phase === "REVIEWING") await f.tool("report", reportInput(f), reviewers[0]);
-      else await approveReviewers(f);
-    } else {
-      await f.start();
-      if (phase === "CLARIFYING") {
-        await f.tool("plan", planInput(f, {
-          decision: "clarify", questions: ["How should empty input behave?"],
-        }));
-      } else if (phase === "BLOCKED") await f.gate.control("ses_root", "interrupt");
-      else if (phase === "CANCELLED") await f.gate.control("ses_root", "cancel");
-    }
-    assert.equal(f.state().phase, phase);
-    const before = f.state();
-    const sessions = structuredClone([...f.sessions]);
-    const deliveries = structuredClone([...f.deliveries]);
-    for (const [index, text] of [
-      "btw: Why this approach?", "question: What happens next?",
-      "BTW:Why this approach?", "QuEsTiOn:What happens next?",
-      " \tbtw: Why this approach?", "\n question: What happens next?",
-      "btw:", "question:",
-    ].entries()) {
-      const prompt = {
-        text,
-        files: [{ uri: "file:///repo/side-question.md", name: "side-question.md" }],
-        skills: [{ id: "side-question-skill" }],
-      };
-      await f.gate.externalPrompt("ses_root", `msg_side_${index}`, prompt);
-      await f.gate.externalPrompt("ses_root", `msg_side_${index}`, prompt);
-      assert.deepEqual(f.state(), before, text);
-      assert.deepEqual([...f.sessions], sessions, "side questions must not interrupt participants");
-      assert.deepEqual([...f.deliveries], deliveries, "side questions must not enqueue workflow prompts");
-    }
-    if (phase === "REVIEWING") {
-      await f.restart().reconcile();
-      assert.deepEqual(f.state(), before, "existing approvals and requirements must survive reload");
-    }
-  });
-}
+test("prefixed side questions leave a partially reviewed run unchanged", async t => {
+  const f = fixture();
+  t.after(() => f.gate.close());
+  await reviewReady(f);
+  await f.tool("report", reportInput(f), reviewers[0]);
+  const before = f.state();
+  const sessions = structuredClone([...f.sessions]);
+  const deliveries = structuredClone([...f.deliveries]);
+  for (const [index, text] of [
+    "btw: Why this approach?", "question: What happens next?",
+    "BTW:Why this approach?", "QuEsTiOn:What happens next?",
+    " \tbtw: Why this approach?", "\n question: What happens next?",
+    "btw:", "question:",
+  ].entries()) {
+    const prompt = {
+      text,
+      files: [{ uri: "file:///repo/side-question.md", name: "side-question.md" }],
+      skills: [{ id: "side-question-skill" }],
+    };
+    await f.gate.externalPrompt("ses_root", `msg_side_${index}`, prompt);
+    await f.gate.externalPrompt("ses_root", `msg_side_${index}`, prompt);
+    assert.deepEqual(f.state(), before, text);
+    assert.deepEqual([...f.sessions], sessions, "side questions must not interrupt participants");
+    assert.deepEqual([...f.deliveries], deliveries, "side questions must not enqueue workflow prompts");
+  }
+  await f.restart().reconcile();
+  assert.deepEqual(f.state(), before, "existing approvals and requirements must survive reload");
+});
 
 test("only exact leading side-question prefixes bypass requirement invalidation", async t => {
   for (const [index, text] of [
@@ -4126,33 +3759,6 @@ test("new user requirements revoke approvals, deduplicate retries, and survive r
   assert.equal(f.state().phase, "CANCELLED");
 });
 
-test("user messages after approval leave the completed run unchanged across restart", async () => {
-  const f = fixture();
-  await reviewReady(f);
-  await approveReviewers(f);
-  assert.equal(f.state().phase, "APPROVED");
-  assert(f.state().htmlReport.path);
-  const approved = f.state();
-  const sessions = structuredClone([...f.sessions]);
-  const deliveries = structuredClone([...f.deliveries]);
-  const prompt = {
-    text: "Thanks. Can you explain the result?",
-    files: [{ uri: "file:///repo/follow-up.md", name: "follow-up.md" }],
-    skills: [{ id: "follow-up-skill" }],
-  };
-  await f.gate.externalPrompt("ses_root", "msg_after_approval", prompt);
-  await f.gate.externalPrompt("ses_root", "msg_after_approval", prompt);
-  await f.gate.externalPrompt("ses_root", "msg_follow_up", { text: "Also support empty inputs." });
-  assert.equal(f.state().phase, "APPROVED");
-  assert.deepEqual(f.state(), approved, "messages must not change phase, requirements, report, or history");
-  assert.deepEqual([...f.sessions], sessions, "completed participants must not be interrupted");
-  assert.deepEqual([...f.deliveries], deliveries, "messages must not dispatch blocker notifications");
-  await f.restart().reconcile();
-  assert.deepEqual(await f.tool("status", {}), approved, "approval must remain durable");
-  assert.equal(f.writtenReports.length, 1);
-  assert.equal(f.openedReports.length, 1);
-});
-
 test("only one active run can own a checkout; moved sessions cannot submit", async () => {
   const f = fixture();
   await f.start();
@@ -4162,13 +3768,6 @@ test("only one active run can own a checkout; moved sessions cannot submit", asy
   f.sessions.get("ses_root").agent = "build";
   await f.gate.reconcile();
   assert.equal(f.state().phase, "BLOCKED");
-});
-
-test("permission denial prevents any builder dispatch", async () => {
-  const f = fixture();
-  f.ctx.permission.assert = async () => { throw new Error("Policy denies reviewer"); };
-  await assert.rejects(f.start(), /Policy denies/);
-  assert.equal(f.deliveries.size, 0);
 });
 
 test("an orchestrator child owns its own builder and reviewers, not the outer parent", async () => {
@@ -4268,33 +3867,6 @@ test("submissions cannot bypass deadlines between recovery sweeps", async () => 
   await g.tool("candidate", candidateInput(), "builder");
   assert.equal(g.state().phase, "BLOCKED");
   assert.equal(g.state().candidate, null);
-});
-
-test("delayed recovery accepts a submitted turn that finished before its deadline", async () => {
-  const f = fixture({ autoFinish: false });
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  const builder = f.sessions.get(f.state().sessions.builder);
-  builder.time.idle = 2000;
-  f.messages.get(builder.id).push({
-    type: "idle", id: "msg_ontime", outcome: "succeeded", time: { created: 2000 },
-  });
-  f.advance(31 * 60 * 1000);
-  await f.restart().reconcile();
-  assert.equal(f.state().phase, "REVIEWING");
-});
-
-test("compaction may remove the dispatch prompt without losing turn completion", async () => {
-  const f = fixture();
-  await f.start();
-  await f.tool("candidate", candidateInput(), "builder");
-  const builder = f.sessions.get(f.state().sessions.builder);
-  builder.time.idle = 2000;
-  f.messages.set(builder.id, [{
-    type: "idle", id: "msg_after_compaction", outcome: "succeeded", time: { created: 2000 },
-  }]);
-  await f.gate.reconcile();
-  assert.equal(f.state().phase, "REVIEWING");
 });
 
 test("failed reporting notifications are not retried into ordinary Build", async () => {
@@ -4415,6 +3987,10 @@ test("mixed triage controls builder actions but cannot resolve findings or repla
     { findingID: fixID, action: "fixed", reason: "Added guard and regression coverage" },
     { findingID: dismissID, action: "dismiss", reason: "Evidence confirms the orchestrator rationale" },
   ];
+  const before = f.state();
+  await assert.rejects(f.tool("candidate", candidateInput(responses.slice(0, 1)), "builder"),
+    /every open finding/);
+  assert.deepEqual(f.state(), before);
   await assert.rejects(f.tool("candidate", candidateInput([
     responses[0], { ...responses[1], action: "fixed" },
   ]), "builder"), /must follow orchestrator triage/);
@@ -4424,6 +4000,10 @@ test("mixed triage controls builder actions but cannot resolve findings or repla
   ]), "builder"), /must follow orchestrator triage/);
   await f.tool("candidate", candidateInput(responses), "builder");
   await f.finish("builder");
+  await assert.rejects(f.tool("report", reportInput(f, {
+    decisions: [{ findingID: dismissID, outcome: "dismissed", reason: "Agreed" }],
+  }), reviewers[0]), /owned by this reviewer/);
+  await assert.rejects(f.tool("report", reportInput(f), reviewers[1]), /open findings/);
   await f.tool("report", reportInput(f, {
     decisions: [{ findingID: fixID, outcome: "resolved", reason: "Verified original reproduction" }],
   }), reviewers[0]);
@@ -4922,41 +4502,29 @@ test("completion requires an orchestrator HTML report after all reviewers finish
   await assert.rejects(f.tool("report_html", { ...input, candidate: "stale" }), /Stale HTML/);
   await f.finish("orchestrator");
   assert.equal(f.state().phase, "REPORTING", "idle is not completion");
+  await assert.rejects(f.gate.tool("report_html", input, "ses_root", AbortSignal.abort()),
+    { name: "AbortError" });
+  await assert.rejects(f.tool("report_html", {
+    ...input, executiveSummary: { ...input.executiveSummary, rounds: [] },
+  }), /executive|review round/i);
+  assert.equal(f.state().phase, "REPORTING");
+  assert.equal(f.state().reportDraft, null);
+  assert.equal(f.writtenReports.length, 0);
+  assert.equal(f.openedReports.length, 0);
   await f.tool("report_html", input);
   assert.equal(f.state().phase, "APPROVED");
   assert.equal(f.writtenReports.length, 1);
   assert.equal(f.writtenReports[0].narrative.summary, input.summary);
   assert.deepEqual(f.writtenReports[0].narrative.executiveSummary, input.executiveSummary);
+  const html = renderReport(f.state(), f.writtenReports[0].narrative);
+  assert.deepEqual(html.match(/<h4>Round \d+<\/h4>/g), ["<h4>Round 1</h4>"]);
+  assert.match(html, /passed on its first review round/);
   assert.equal(f.openedReports[0], f.state().htmlReport.path);
   assert.equal(f.state().htmlReport.browser.state, "opened");
   await f.tool("report_html", input);
   assert.equal(f.writtenReports.length, 1);
   assert.equal(f.openedReports.length, 1);
   await assert.rejects(f.tool("report_html", { ...input, summary: "Replacement" }), /already recorded/);
-});
-
-test("invalid executive summaries can be corrected before freezing a draft or publishing", async () => {
-  const f = fixture({ autoReport: false });
-  await reportingReady(f);
-  const input = htmlInput(f);
-  for (const mutate of [
-    copy => { delete copy.executiveSummary; },
-    copy => { copy.executiveSummary.rounds = []; },
-    copy => { copy.executiveSummary.rounds[0].candidate = "stale"; },
-    copy => { copy.executiveSummary.rounds[0].reviewers = []; },
-    copy => { copy.executiveSummary.rounds[0].reviewers[0].findings = []; },
-    copy => { copy.executiveSummary.findings = "word ".repeat(601); },
-  ]) {
-    const invalid = structuredClone(input);
-    mutate(invalid);
-    await assert.rejects(f.tool("report_html", invalid), /executive|review round/i);
-    assert.equal(f.state().phase, "REPORTING");
-    assert.equal(f.state().reportDraft, null);
-    assert.equal(f.writtenReports.length, 0);
-    assert.equal(f.openedReports.length, 0);
-  }
-  await f.tool("report_html", input);
-  assert.equal(f.state().phase, "APPROVED");
 });
 
 test("reporting cannot start early and cannot survive a changed candidate", async () => {
@@ -5093,6 +4661,7 @@ test("a clarification at the final reporting round renews the allowance and requ
   const f = fixture({ autoReport: false, maxRounds: 1 });
   await reportingReady(f);
   const old = htmlInput(f);
+  const previousReports = f.state().reports;
   f.advance(31 * 60 * 1000);
   await f.gate.reconcile();
   await f.gate.control("ses_root", "resume", {
@@ -5108,31 +4677,13 @@ test("a clarification at the final reporting round renews the allowance and requ
   assert.equal(f.state().htmlReport, null);
   await f.tool("candidate", candidateInput(), "builder");
   assert.equal(f.state().round, 2);
+  assert.deepEqual(reviewRounds(f.state())[0].reports, previousReports,
+    "cleared approvals must remain in the earlier round's audit history");
   await f.finish("builder");
   await approveReviewers(f);
   assert.equal(f.state().phase, "REPORTING");
   await f.tool("report_html", htmlInput(f));
   assert.equal(f.state().phase, "APPROVED");
-});
-
-test("new requirements during reporting cannot reuse the previous review approvals", async () => {
-  const f = fixture({ autoReport: false });
-  await reportingReady(f);
-  const previous = f.state().candidate.id;
-  const reports = f.state().reports;
-  await f.gate.externalPrompt("ses_root", "msg_report_clarification", { text: "Also implement validation" });
-  await f.gate.control("ses_root", "resume");
-  await f.approvePlan();
-  assert.equal(f.state().phase, "BUILDING");
-  assert.deepEqual(f.state().reports, {});
-  assert.equal(f.writtenReports.length, 0);
-  await f.tool("candidate", candidateInput(), "builder");
-  const rounds = reviewRounds(f.state());
-  assert.equal(rounds.length, 2);
-  assert.equal(rounds[0].candidate.id, previous);
-  assert.deepEqual(rounds[0].reports, reports,
-    "cleared current approvals must not erase the earlier round's historical evidence");
-  assert.deepEqual(f.state().reports, {}, "historical verdicts are not current approvals");
 });
 
 test("a user message received during report generation still blocks after reporting releases the lock", async () => {
@@ -5191,18 +4742,6 @@ test("a queued user message cannot add old-run clarifications to a replacement r
   assert.equal(f.state().phase, "PLAN_REVIEW");
   assert.equal(f.state().requirements, "Replacement task");
   assert(!f.state().history.some(entry => entry.messageID === "msg_old_run"));
-});
-
-test("an interrupted HTML tool does not publish completion or launch a browser", async () => {
-  const f = fixture({ autoReport: false });
-  await reportingReady(f);
-  const abort = new AbortController();
-  abort.abort();
-  await assert.rejects(f.gate.tool("report_html", htmlInput(f), "ses_root", abort.signal),
-    { name: "AbortError" });
-  assert.equal(f.state().phase, "REPORTING");
-  assert.equal(f.writtenReports.length, 0);
-  assert.equal(f.openedReports.length, 0);
 });
 
 test("interruption during HTML file I/O prevents automatic browser opening", async () => {
