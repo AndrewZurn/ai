@@ -1054,7 +1054,7 @@ export class SwarmController {
       // Preflight uses the new policy, not the policy of an archived run.
       await this.fingerprint(this.directory, { candidateIgnore: this.candidateIgnore });
       const users = (await this.messages(sessionID, "user")).reverse()
-        .filter(message => !message.metadata?.reviewGateInternal);
+        .filter(message => !message.metadata?.reviewGateInternal || message.metadata.swarmOperatorPrompt);
       const context = users.map(message => ({
         text: message.text,
         files: (message.files ?? []).map(({ name, description, source }) => ({
@@ -1259,7 +1259,7 @@ export class SwarmController {
   }
 
   async control(sessionID, command, {
-    runID, signal, operatorID, prompt, expectedBlockID, expectedStopRevision, continueAfterStop = false, idleOnly = false,
+    runID, signal, operatorID, prompt, expectedPhase, expectedBlockID, expectedStopRevision, continueAfterStop = false, idleOnly = false,
   } = {}) {
     signal?.throwIfAborted();
     requireThat(["resume", "interrupt", "cancel"].includes(command),
@@ -1282,6 +1282,7 @@ export class SwarmController {
       const run = await this.ctx.storage.get(this.key);
       requireThat(run?.root === sessionID, "This session cannot cancel this run.");
       requireThat(!runID || run.id === runID, "The run changed; select the current run and retry.");
+      requireThat(expectedPhase === undefined || run.phase === expectedPhase, "Run phase changed; inspect and retry.");
       if (expectedBlockID !== undefined) requireThat(run.phase === "BLOCKED" &&
         (run.blockCause?.id ?? null) === expectedBlockID, "The blocked run changed; inspect and retry.");
       if (expectedStopRevision !== undefined) requireThat((run.stopRevision ?? 0) === expectedStopRevision,
@@ -1303,6 +1304,7 @@ export class SwarmController {
       requireThat(!runID || this.run.id === runID, "The run changed; select the current run and retry.");
       requireThat(!cancelling || this.run.id === cancelling,
         "The run changed while cancellation was being authorized; select the current run and retry.");
+      requireThat(expectedPhase === undefined || this.run.phase === expectedPhase, "Run phase changed; inspect and retry.");
       if (expectedBlockID !== undefined) requireThat(this.run.phase === "BLOCKED" &&
         (this.run.blockCause?.id ?? null) === expectedBlockID, "The blocked run changed; inspect and retry.");
       if (expectedStopRevision !== undefined) requireThat((this.run.stopRevision ?? 0) === expectedStopRevision,
@@ -1360,6 +1362,18 @@ export class SwarmController {
     this.run.history.push({ at: this.now(), ...(messageID ? { messageID } : {}), clarification: text });
   }
 
+  async applyPromptClarification(messageID, prompt) {
+    this.recordClarification(prompt, messageID);
+    if (["PLAN_REVIEW", "CLARIFYING"].includes(this.run.phase)) {
+      finishJob(this.job("orchestrator"));
+      await this.requestPlan(false);
+      await this.save();
+      return;
+    }
+    await this.block("New user input invalidated the candidate. Use /swarm-resume after clarifying requirements.");
+    await this.flush();
+  }
+
   async externalPrompt(sessionID, messageID, prompt, metadata) {
     if (metadata?.reviewGateInternal) return;
     // Explicit side questions stay in chat, not in the workflow requirements.
@@ -1378,15 +1392,7 @@ export class SwarmController {
         return;
       }
       if (this.run.history.some(entry => entry.messageID === messageID)) return;
-      this.recordClarification(prompt, messageID);
-      if (["PLAN_REVIEW", "CLARIFYING"].includes(this.run.phase)) {
-        finishJob(this.job("orchestrator"));
-        await this.requestPlan(false);
-        await this.save();
-        return;
-      }
-      await this.block("New user input invalidated the candidate. Use /swarm-resume after clarifying requirements.");
-      await this.flush();
+      await this.applyPromptClarification(messageID, prompt);
     });
   }
 

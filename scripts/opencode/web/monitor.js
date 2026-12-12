@@ -1,0 +1,289 @@
+import { signalWindow, signature } from "/deck-display.js";
+import { mountAgentFeed } from "/agent-feed.js";
+import { openOperator } from "/operator.js";
+import { closePlan, openPlan } from "/plan-viewer.js";
+import { openOutputs, syncOutputs } from "/agent-outputs.js";
+
+const display = document.querySelector("#display");
+const link = document.querySelector("#link");
+const esc = value => String(value ?? "").replace(/[&<>"']/g, c =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const clock = ms => ms ? new Date(ms).toLocaleTimeString([], { hour12: false }) : "—";
+const tone = state => ({ BLOCKED: "blocked", "INPUT NEEDED": "input", APPROVED: "approved", CANCELLED: "cancelled" })[state] ?? "";
+const chip = state => `<span class="chip ${tone(state)}">${esc(state)}</span>`;
+const route = () => new URLSearchParams(location.hash.slice(1));
+const href = (run, role = "") => "#" + new URLSearchParams({ root: run.root, id: run.id, ...(role && { role }) });
+const button = (action, text, extra = "") => `<button data-action="${action}" data-key="${action}" ${extra}>${esc(text)}</button>`;
+const attention = row => ["BLOCKED", "INPUT NEEDED"].includes(row.state);
+const finished = row => ["APPROVED", "CANCELLED"].includes(row.state);
+let fleet = [], run = null, missing = false, loaded = false;
+let online = false, fresh = false, generation = 0, busy = false, queued = false, needFleet = true;
+let connectionEpoch = 0;
+let filter = false, selected = "", only = false, anchor = null, slot = 0;
+let seen = null, pulse = null, pulseTimer, lastConfirmed = null;
+let rendered = "";
+let receipt = "";
+
+function fleetRow(row) {
+  const latest = row.latest;
+  const request = row.requests?.[0];
+  const cue = row.state === "BLOCKED" ? row.reason : request ? `${request.role} · ${request.label}` :
+    ["REVIEWING", "REVIEW_HANDOFF"].includes(row.phase) ? `${row.submitted} of ${row.total} reports received` : "";
+  return `<article class="run-row">
+    <div>${row.id ? `<a class="run-title" data-key="run:${esc(row.root)}" href="${esc(href(row))}">${esc(row.title || row.id)}</a>` :
+      "<b>Checkout unavailable</b>"}<div class="path">${esc(row.directory)}</div></div>
+    <div>${chip(row.state ?? "UNAVAILABLE")} ${row.unavailable ? `<small>Stale · ${clock(row.confirmed)}</small>` : ""}
+    <div>${esc(cue)}</div>${request ? `<a class="text-button" data-key="request:${esc(row.root)}" href="${esc(href(row, request.role))}">Inspect request ↗</a>` : ""}</div>
+    <div>${latest ? `<time>${clock(latest.at)}</time><div>${esc(latest.label)}</div>` : '<span class="muted">No signal yet</span>'}</div>
+  </article>`;
+}
+
+function fleetView() {
+  const alerts = fleet.filter(attention), complete = fleet.filter(finished);
+  const working = fleet.filter(r => !attention(r) && !finished(r) && !r.unavailable);
+  const unavailable = fleet.filter(r => r.unavailable && !attention(r) && !finished(r));
+  function group(title, rows, empty) {
+    return `<section class="group"><div class="heading"><h2>${esc(title)}</h2><span class="count">${rows.length}</span></div>
+      ${rows.map(fleetRow).join("") || `<p class="empty">${empty}</p>`}</section>`;
+  }
+  return `<div class="hero fleet-hero"><div class="kicker">Operations / 01</div><h1>Fleet overview</h1>
+    <p class="muted">Live swarms across your loaded checkouts.</p></div>
+    <div class="stats">
+    <button class="stat" data-action="all" data-key="all" aria-pressed="${!filter}"><strong>${fleet.filter(r => r.id).length}</strong>Tracked runs</button>
+    <button class="stat input" data-action="attention" data-key="attention" aria-pressed="${filter}"><strong>${alerts.length}</strong>Needs attention</button>
+    <div class="stat"><strong>${working.length}</strong>In progress</div></div>
+    ${!loaded ? `<p class="empty">${online ? "Reading fleet telemetry…" : "Fleet data unavailable · waiting for OpenCode."}</p>` :
+      group("Needs attention", alerts, "No swarms need your attention.") +
+      (filter ? "" : group("In progress", working, "No runs in progress.") +
+        (unavailable.length ? group("Unavailable", unavailable, "") : "") + group("Finished", complete, "Approved and cancelled runs appear here."))}`;
+}
+
+function stations() {
+  const rows = run.rows;
+  const active = rows.find(row => row.role === selected);
+  const waits = active?.waits ?? [];
+  const points = new Map(rows.map((row, i) => {
+    const angle = 2 * Math.PI * (i - 1) / Math.max(1, rows.length - 1) - Math.PI / 2;
+    return [row.role, i ? [50 + 36 * Math.cos(angle), 50 + 38 * Math.sin(angle)] : [50, 50]];
+  }));
+  function edge(from, to, style) {
+    if (!points.has(from) || !points.has(to)) return "";
+    const [x1, y1] = points.get(from), [x2, y2] = points.get(to);
+    return `<line class="edge ${style}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
+  }
+  return `<section class="panel"><div class="heading"><div><div class="kicker">01 / Topology</div><h2>Agent orbit</h2></div></div>
+    <div class="orbit ${rows.length > 9 ? "dense" : ""}"><svg aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none">
+    <ellipse class="ring" cx="50" cy="50" rx="36" ry="38"/><ellipse class="ring" cx="50" cy="50" rx="21" ry="22"/>
+    ${rows.slice(1).map(row => edge("orchestrator", row.role, row.active ? "active" : "")).join("")}
+    ${waits.map(role => edge(selected, role, "trace")).join("")}</svg>
+    ${rows.map(row => {
+      const [x, y] = points.get(row.role);
+      return `<button class="station ${fresh && row.running ? "running" : ""} ${row.sessionID ? "" : "unspawned"} ${waits.includes(row.role) ? "related" :
+        selected && selected !== row.role ? "dim" : ""} ${pulse?.role === row.role ? "pulse" : ""}"
+        data-role="${esc(row.role)}" data-key="node:${esc(row.role)}" aria-pressed="${selected === row.role}" style="--x:${x}%;--y:${y}%">
+        <span class="icon" aria-hidden="true">${signature(row.role)}</span>${esc(row.role)}<small>${esc(row.status)}</small></button>`;
+    }).join("")}</div>
+    <div class="inspector">${active ? `<strong>${esc(active.role)}</strong> · ${esc(active.status)}
+      ${waits.length ? `<p>Waiting for: ${waits.map(esc).join(", ")}</p>` : ""}
+      ${active.sessionID ? "" : '<p class="muted">Session not spawned</p>'}
+      <div id="agent-feed"${active.role === "orchestrator" ? ` data-round="${esc(run.round ?? "—")} of ${esc(run.maxRounds ?? "—")}"` : ""}></div>` :
+      '<p class="muted">Select a station to trace its dependencies and signals.</p>'}</div></section>`;
+}
+
+const visibleSignals = () => only && selected ? run.signals.filter(s => s.role === selected) : run.signals;
+function signalLog() {
+  const signals = visibleSignals();
+  const { visible, cursor } = signalWindow(signals, anchor, slot);
+  const unseen = seen ? run.signals.filter(s => !seen.has(s.id)).length : 0;
+  const at = anchor && signals[cursor]?.at;
+  return `<section class="panel" id="signals"><div class="heading"><div><div class="kicker">02 / Timeline</div>
+    <h2>Signal log</h2></div><span class="count">${signals.length}</span></div>
+    <div class="toolbar">${button("previous", "← Older", cursor < 1 ? "disabled" : "")}
+    ${button("next", "Newer →", cursor >= signals.length - 1 ? "disabled" : "")}
+    ${button("only", "Only this agent", `aria-pressed="${only}" ${selected ? "" : "disabled"}`)}
+    ${anchor ? button("latest", `${unseen ? `${unseen} new · ` : ""}Return to latest`) : ""}</div>
+    <div class="body-pad micro">${at ? `SELECTED EVENT · ${clock(at)} · MAP SHOWS CURRENT STATE` : "FOLLOWING LATEST"}</div>
+    ${visible.toReversed().map(s => `<button class="signal ${s.role === selected ? "related" : ""} ${pulse?.id === s.id ? "pulse" : ""}"
+      data-signal="${esc(s.id)}" data-key="log:${esc(s.id)}" aria-pressed="${s.id === anchor}">
+      <time>${clock(s.at)}</time><span>${esc(s.label)}<small>${esc(s.role)}</small></span></button>`).join("") ||
+    '<p class="empty">No signals for this selection.</p>'}</section>`;
+}
+
+function detailView() {
+  const back = '<a class="text-button" href="#" data-key="back">← Fleet overview</a>';
+  if (!run) return `${back}<h1>Run telemetry</h1><p>${missing ? "This run is no longer available in this checkout." :
+    online && !loaded ? "Reading fleet…" : !online || !fresh ? "Waiting for confirmed run data…" : "Loading…"}</p>`;
+  const measured = ["REVIEWING", "REVIEW_HANDOFF"].includes(run.phase) ||
+    (run.candidate && ["BLOCKED", "INPUT NEEDED", "CANCELLED"].includes(run.state));
+  const progress = run.report ? 100 : measured && run.total ? Math.min(100, 100 * run.submitted / run.total) : 0;
+  const work = !measured && !tone(run.state);
+  return `<div class="deck ${tone(run.state)}">${back}<div class="hero"><div class="kicker">Run telemetry / Round ${esc(run.round)}</div>
+    <h1>${esc(run.title)}</h1><div class="path">${esc(run.directory)}${run.plan ? ` · ${button("plan", run.plan, 'class="text-button" aria-haspopup="dialog" title="Read initial plan"')}` : ""}</div>
+    <div class="meta">${chip(run.state)}${measured ? `${run.submitted} of ${run.total} reports received` : ""}</div>
+    <div class="meter ${tone(run.state)} ${work ? "working" : ""}"><i style="width:${progress}%"></i></div>
+    ${run.report ? `<div class="path">Approved report · ${esc(run.report)}</div>` : ""}
+    ${run.state === "BLOCKED" || run.requests.length ? `<div class="alert ${tone(run.state)}">
+      ${run.state === "BLOCKED" ? `<b>${esc(run.reason || "Run blocked")}</b><p>${esc(run.recovery)}</p>` : "<b>Input needed in OpenCode</b>"}
+      ${run.requests.map((r, index) => `<div class="requests"><button data-request="${index}" data-key="request:${esc(r.id)}">${esc(r.role)} · ${esc(r.label)} ↗</button>
+        <span class="path">${esc(r.session)}</span></div>`).join("")}</div>` : ""}</div>
+    <div class="toolbar"><span class="micro">RUN CONTROLS</span>
+      ${button("outputs", "Agent outputs…", 'aria-haspopup="dialog"')}
+      ${!["APPROVED", "CANCELLED"].includes(run.phase) && !run.controls?.pendingStop ?
+        button("prompt", "Send prompt…", run.controls?.webPrompts === false ? 'disabled title="Update the swarm plugin to enable guarded prompts"' : "") : ""}
+      ${run.phase === "BLOCKED" ? button("resume", "Resume…") : ""}
+      ${!["APPROVED", "CANCELLED"].includes(run.phase) ? button("interrupt", "Interrupt…") + button("cancel", "Cancel run…") : ""}
+      ${run.phase === "CANCELLED" && run.controls?.pendingStop ? button("cancel", "Retry cancel…") : ""}
+      ${receipt ? `<span role="status">${esc(receipt)}</span>` : ""}</div>
+    <div class="columns">${stations()}${signalLog()}</div></div>`;
+}
+
+function render() {
+  const focus = document.activeElement?.dataset.key;
+  const live = online && fresh;
+  link.className = live ? "live" : "";
+  link.textContent = live ? "LIVE" : `STALE${lastConfirmed ? ` · last confirmed ${clock(lastConfirmed)}` : " · connecting"}`;
+  display.classList.toggle("stale", !live);
+  const html = route().has("root") ? detailView() : fleetView();
+  if (html === rendered) return;
+  display.innerHTML = rendered = html;
+  mountAgentFeed(display.querySelector("#agent-feed"), run, run?.rows.find(row => row.role === selected));
+  if (focus) {
+    const target = display.querySelector(`[data-key="${CSS.escape(focus)}"]:not(:disabled)`) ??
+      display.querySelector(run ? '[data-action="previous"]:not(:disabled), .station' : '[data-action="attention"]');
+    target?.focus({ preventScroll: true });
+  }
+}
+
+function follow() { anchor = null; seen = null; slot = 0; }
+function selectSignal(signal, position) {
+  if (!signal) return;
+  seen ??= new Set(run.signals.map(s => s.id));
+  anchor = signal.id;
+  selected = signal.role;
+  slot = Math.max(0, Math.min(11, position));
+}
+function step(delta) {
+  const signals = visibleSignals();
+  const { cursor, start } = signalWindow(signals, anchor, slot);
+  const index = Math.max(0, Math.min(signals.length - 1, cursor + delta));
+  selectSignal(signals[index], index - start);
+}
+function clearSelection() { selected = ""; only = false; follow(); }
+display.addEventListener("click", event => {
+  const el = event.target.closest("button");
+  if (!el) return;
+  if (el.dataset.action === "plan") { openPlan(run); return; }
+  if (el.dataset.action === "outputs") { openOutputs(run, selected); return; }
+  const request = el.dataset.request !== undefined && run?.requests[Number(el.dataset.request)];
+  if (request || ["interrupt", "cancel", "resume", "prompt"].includes(el.dataset.action)) {
+    const root = run.root, id = run.id;
+    openOperator(run, request?.kind || el.dataset.action, request, message => {
+      if (run?.root === root && run.id === id) {
+        receipt = message;
+        if (message && el.dataset.action === "prompt") { clearSelection(); selected = "orchestrator"; }
+        render();
+      }
+      void refresh(true);
+    });
+    return;
+  }
+  if (el.dataset.role) { selected = el.dataset.role; follow(); }
+  if (el.dataset.signal) {
+    const signals = visibleSignals(), index = signals.findIndex(s => s.id === el.dataset.signal);
+    selectSignal(signals[index], index - signalWindow(signals, anchor, slot).start);
+  }
+  switch (el.dataset.action) {
+    case "all": filter = false; break;
+    case "attention": filter = !filter; break;
+    case "only": only = !only; follow(); break;
+    case "latest": follow(); if (!only) selected = ""; break;
+    case "previous": step(-1); break;
+    case "next": step(1); break;
+  }
+  render();
+});
+display.addEventListener("keydown", event => {
+  if (!run) return;
+  if (event.key === "Escape") { clearSelection(); render(); return; }
+  if (!event.target.closest("#signals")) return;
+  const directions = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1, End: -Infinity };
+  if (event.key === "Home") follow();
+  else if (Object.hasOwn(directions, event.key)) step(directions[event.key]);
+  else return;
+  event.preventDefault(); render();
+  display.querySelector(`[data-key="${CSS.escape(anchor ? `log:${anchor}` : "previous")}"]`)?.focus();
+});
+
+async function json(path) {
+  const res = await fetch(path);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error("Telemetry unavailable");
+  return res.json();
+}
+async function refresh(discovery = false) {
+  needFleet ||= discovery;
+  queued = true;
+  if (busy) return;
+  busy = true;
+  try {
+    while (queued) {
+      queued = false;
+      const epoch = generation, connection = connectionEpoch, params = route();
+      try {
+        if (needFleet || !params.has("root")) {
+          needFleet = false;
+          const data = await json("/fleet");
+          if (epoch !== generation) continue;
+          const previous = new Map(fleet.map(r => [r.directory, r]));
+          fleet = data.map(row => {
+            const old = previous.get(row.directory);
+            return row.unavailable && old?.id === row.id && old?.root === row.root ? { ...old, ...row } : row;
+          })
+            .sort((a,b) => a.directory.localeCompare(b.directory));
+          loaded = true;
+        }
+        if (params.has("root")) {
+          const next = await json(`/run?${params}`);
+          if (epoch !== generation) continue;
+          const latest = next?.latest;
+          if (run && latest && !run.signals.some(s => s.id === latest.id)) {
+            pulse = latest; clearTimeout(pulseTimer);
+            pulseTimer = setTimeout(() => { pulse = null; render(); }, 1200);
+          }
+          run = next; missing = !next;
+          syncOutputs(next);
+          if (missing) closePlan();
+          if (anchor && !run?.signals.some(s => s.id === anchor)) follow();
+        }
+        // A reconnect does not invalidate same-route content. Only the LIVE
+        // indicator needs a snapshot from the current connection.
+        fresh = connection === connectionEpoch;
+        lastConfirmed = Date.now();
+      } catch {
+        if (epoch !== generation) continue;
+        fresh = false; needFleet = true;
+      }
+      render();
+    }
+  } finally { busy = false; }
+}
+function navigate() {
+  generation++; clearSelection(); selected = route().get("role") ?? ""; run = null; missing = false;
+  fresh = false; lastConfirmed = null; pulse = null; receipt = ""; render(); void refresh(true);
+}
+window.addEventListener("hashchange", navigate);
+const events = new EventSource("/events");
+function offline() { online = false; fresh = false; needFleet = true; render(); }
+events.onerror = offline;
+let refreshTimer;
+events.onmessage = ({ data }) => {
+  const event = JSON.parse(data);
+  if (event.type === "offline") return offline();
+  if (event.type === "connected") {
+    connectionEpoch++; online = true; fresh = false; render(); void refresh(true); return;
+  }
+  if (run && ((event.directory && event.directory !== run.directory) || (event.root && event.root !== run.root))) return;
+  if (!refreshTimer) refreshTimer = setTimeout(() => { refreshTimer = null; void refresh(); }, 200);
+};
+setInterval(() => void refresh(true), 15000);
+navigate();

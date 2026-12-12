@@ -29,6 +29,7 @@ test("candidate counts, actual spawns, dependencies and stable signal targets", 
   assert.equal(deckSnapshot(run, "s"), null);
   assert.equal(deckSnapshot(run, "unrelated"), null);
   const view = deckSnapshot(run, "t");
+  assert.deepEqual(view.rows[0].waits, ["test", "spec"]);
   assert.equal(view.total, 3);
   assert.equal(view.submitted, 1);
   assert.equal(view.plan, "plans/check.md");
@@ -36,6 +37,9 @@ test("candidate counts, actual spawns, dependencies and stable signal targets", 
   assert.equal(view.rows.at(-1).sessionID, null);
   assert.equal(view.signals.at(-1).sessionID, "a");
   assert.ok(!JSON.stringify(view).includes("secret"));
+  run.phase = "BUILDING";
+  assert.deepEqual(deckSnapshot(run, run.root).rows[0].waits, ["builder"]);
+  run.phase = "REVIEWING";
   run.selectedReviewers.push("optional");
   assert.equal(deckSnapshot(run, "root").total, 4);
   run.round++;
@@ -91,7 +95,12 @@ test("reopening a report requires its original identity, content and a current s
   const view = await handlers.snapshot({ sessionID: "root" }, {});
   assert.equal(view.rows.find(r => r.role === "audit").sessionID, null);
   assert.equal(await handlers.snapshot({ sessionID: "a" }, {}), null);
+  const initialPlan = (sessionID, runID = "run") => handlers.initialPlan({ sessionID, runID }, {});
+  assert.deepEqual(await initialPlan("root"), { content: run.plan.content });
+  assert.equal(await initialPlan("root", "old"), null);
+  assert.equal(await initialPlan("a"), null);
   rootDir = "/elsewhere";
+  assert.equal(await initialPlan("root"), null);
   await assert.rejects(open());
   rootDir = run.directory;
   await fs.writeFile(filename, "evil");
@@ -331,4 +340,6 @@ test("full run history is paged once, then refreshed by suffix, including stored
   assert.equal(repaired.signals[2].label, "Asked a question");
   assert.deepEqual(pageSizes, [32, 32, 11]);
   assert.deepEqual((await handlers.snapshot({ sessionID: run.root, compact: true }, {})).signals, []);
+  const fleet = await handlers.snapshot({ sessionID: run.root, compact: true, latestSignal: true }, {});
+  assert.deepEqual(fleet.signals, [repaired.signals.at(-1)]);
 });

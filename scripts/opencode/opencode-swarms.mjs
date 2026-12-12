@@ -10,6 +10,12 @@ const terminal = new Set(["APPROVED", "CANCELLED"]);
 const clean = value => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 const missing = error => error.status === 404 || /SessionNotFoundError|\b404\b/.test(error.message);
 const commands = {
+  web: {
+    usage: "web",
+    description: "Open the swarm fleet monitor and operator controls in a local browser.",
+    details: "Serves http://127.0.0.1:43117 while this command runs. Press Ctrl+C to stop.",
+    examples: ["oc2-swarms web"],
+  },
   list: {
     usage: "list [--all] [--json]",
     description: "List active and blocked swarms with participant models in this service's loaded checkouts.",
@@ -62,6 +68,7 @@ Exit codes: 0 confirmed/readable, 1 failed or invalid, 2 incomplete/unavailable.
 const usage = `Usage: oc2-swarms [command] [target] [options]
 
 Commands:
+  web                        Open the live fleet and orbital agent map in a browser
   list                       List active/blocked runs (default); --all includes completed
   inspect <id>               Read recovery state without starting an agent
   resume <id>                 Continue a blocked run (alias: start)
@@ -76,8 +83,10 @@ ${flags}`;
 
 export function helpFor(action) {
   const command = commands[action];
+  const options = action === "web" ? "Options:\n  --timeout-seconds <n>     Per-API timeout (default: 15)\n" +
+    "  --help, -h               Show help without contacting the service" : flags;
   return command ? `Usage: oc2-swarms ${command.usage}\n\n${command.description}\n\n` +
-    `${command.details}\n\nExamples:\n${command.examples.map(example => `  ${example}`).join("\n")}\n\n${flags}`
+    `${command.details}\n\nExamples:\n${command.examples.map(example => `  ${example}`).join("\n")}\n\n${options}`
     : usage;
 }
 
@@ -117,30 +126,32 @@ export function argumentsFor(argv) {
     return options;
   }
   options.target = positional[1];
-  if (!["list", "inspect", "resume", "interrupt", "cancel"].includes(options.action) ||
-    positional.length > 2 || (options.action === "list" ? options.target : !options.target))
+  const untargeted = ["list", "web"].includes(options.action);
+  if (!Object.hasOwn(commands, options.action) ||
+    positional.length > 2 || (untargeted ? options.target : !options.target))
     throw new Error(usage);
   if (options.all && options.action !== "list") throw new Error("--all is read-only; select one run.");
   if (options.request && options.action !== "resume") throw new Error("--request is only valid for resume.");
-  if (options.directory && options.action === "list") throw new Error("--directory requires a target action.");
+  if (options.directory && untargeted) throw new Error("--directory requires a target action.");
+  if (options.json && options.action === "web") throw new Error("--json is not available for web.");
   return options;
 }
 
 export function transport(timeout) {
   const binary = process.env.OPENCODE_SWARMS_BIN || "opencode2";
   let service;
-  return async (method, endpoint, { data, directory } = {}) => {
+  return async (method, endpoint, { data, directory, signal } = {}) => {
     service ??= execute(binary, ["service", "status"], { timeout, maxBuffer: 1024 * 1024 })
       .then(({ stdout }) => {
         if (!/^https?:\/\//.test(stdout.trim()))
           throw new Error("No running OpenCode service. Start OpenCode, then retry.");
-      });
+      }).catch(error => { service = undefined; throw error; });
     await service;
     const args = ["api", method, endpoint, "--print-logs"];
     if (directory) args.push("--header", `x-opencode-directory:${directory}`);
     if (data !== undefined) args.push("--data", JSON.stringify(data));
     try {
-      const { stdout } = await execute(binary, args, { timeout, maxBuffer: 8 * 1024 * 1024 });
+      const { stdout } = await execute(binary, args, { timeout, signal, maxBuffer: 8 * 1024 * 1024 });
       return stdout.trim() ? JSON.parse(stdout) : undefined;
     } catch (error) {
       let detail;
@@ -157,7 +168,7 @@ export function transport(timeout) {
   };
 }
 
-async function parallel(items, action) {
+export async function parallel(items, action) {
   const result = new Array(items.length);
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(4, items.length) }, async () => {
@@ -280,6 +291,11 @@ export async function run(argv, {
   const options = argumentsFor(argv);
   if (options.help) { output(helpFor(options.helpAction)); return 0; }
   api ??= transport(options.timeout);
+  if (options.action === "web") {
+    const { launchMonitor } = await import("./swarm-web.mjs");
+    await launchMonitor(api, isRepository, output);
+    return 0;
+  }
   if (options.action === "list") {
     const rows = await withModels(api,
       (await discover(api, isRepository)).filter(row => options.all || !terminal.has(row.phase)));

@@ -3425,6 +3425,48 @@ test("preempting a stop before its control reply cannot strand an unissued nativ
   assert(a.alerts.some(message => /cancelled by the user/.test(message)));
 });
 
+test("dashboard prompts check the run at admission and record requirements through the controller", async () => {
+  const f = fixture();
+  await f.start();
+  let handlers;
+  await registerOperator({ rpc: { register: (_, methods) => { handlers = methods; } } }, f.gate, operatorDefinition);
+  const context = { error: (_, message) => { throw new Error(message); } };
+  const input = { runID: f.state().id, expectedPhase: f.state().phase,
+    expectedStopRevision: f.state().stopRevision ?? 0, expectedBlockID: null,
+    root: "ses_root", text: "Use plain text", messageID: "msg_" + "b".repeat(32) };
+  await assert.rejects(handlers.prompt({ ...input, runID: "old" }, context), /run changed/i);
+  await assert.rejects(handlers.prompt({ ...input, planRequest: "old-plan" }, context), /no longer pending/);
+  assert(!f.deliveries.has(input.messageID));
+  await handlers.prompt(input, context);
+  assert.equal(f.deliveries.get(input.messageID).delivery, "steer");
+  assert.match(f.state().requirements, /Use plain text/);
+  assert.equal(f.state().history.filter(entry => entry.messageID === input.messageID).length, 1);
+});
+
+test("dashboard requirements invalidate the candidate before even an uncertain native admission", async () => {
+  const f = fixture();
+  await f.start();
+  let handlers;
+  await registerOperator({ rpc: { register: (_, methods) => { handlers = methods; } } }, f.gate, operatorDefinition);
+  const run = f.state();
+  const messageID = "msg_" + "e".repeat(32);
+  const original = f.ctx.session.prompt;
+  f.ctx.session.prompt = async input => {
+    if (input.id === messageID) {
+      assert.equal(f.state().phase, "BLOCKED");
+      assert.match(f.state().requirements, /Rework output/);
+      throw new Error("Uncertain native admission");
+    }
+    return original(input);
+  };
+  const context = { error: (_, message) => { throw new Error(message); } };
+  await assert.rejects(handlers.prompt({ runID: run.id, root: run.root, expectedPhase: run.phase,
+    expectedStopRevision: 0, expectedBlockID: null, messageID, text: "Rework output" }, context), /Uncertain/);
+  await assert.rejects(handlers.control({ protocolVersion: 3, action: "cancel", runID: run.id,
+    expectedPhase: run.phase }, context), /phase changed/);
+  assert.equal(f.state().phase, "BLOCKED");
+});
+
 test("native confirmation requires explicit reservation after the control receipt", async () => {
   const f = fixture();
   await f.start();

@@ -11,9 +11,14 @@ export const deckDefinition = {
     snapshot: {
       input: { ...fields({ sessionID: string }), properties: {
         sessionID: string, offset: { type: "integer", minimum: 0 }, revision: string, compact: { type: "boolean" },
-        signalCount: { type: "integer", minimum: 0 }, signalDigest: string,
+        signalCount: { type: "integer", minimum: 0 }, signalDigest: string, latestSignal: { type: "boolean" },
       } },
       output: { anyOf: [{ type: "null" }, { type: "object", additionalProperties: true }] },
+      errors: {},
+    },
+    initialPlan: {
+      input: fields({ sessionID: string, runID: string }),
+      output: { anyOf: [{ type: "null" }, fields({ content: string })] },
       errors: {},
     },
     openReport: {

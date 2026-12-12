@@ -18,6 +18,12 @@ export const operatorDefinition = {
     }) },
   },
   methods: {
+    prompt: {
+      input: { ...object({ runID: string, root: string, messageID: string, text: string, expectedPhase: string,
+        planRequest: string, expectedBlockID: { type: ["string", "null"] }, expectedStopRevision: { type: "integer" } }),
+        required: ["runID", "root", "messageID", "text", "expectedPhase", "expectedBlockID", "expectedStopRevision"] },
+      output: object({ messageID: string }), errors,
+    },
     releaseResume: {
       input: object({ request: string, client: string }), output: snapshotSchema, errors,
     },
@@ -38,7 +44,7 @@ export const operatorDefinition = {
           runID: { type: "string", minLength: 1 },
           protocolVersion: { type: "integer", const: operatorProtocolVersion },
           action: { type: "string", enum: ["resume", "interrupt", "cancel"] },
-          clarification: string, expectedBlockID: { type: ["string", "null"] },
+          clarification: string, expectedPhase: string, expectedBlockID: { type: ["string", "null"] },
           expectedStopRevision: { type: "integer", minimum: 0 },
           continueAfterStop: { type: "boolean" },
           request: string,
