@@ -372,12 +372,46 @@ For operator recovery without an agent, use the terminal utility:
 ```sh
 oc2-swarms list
 oc2-swarms list --all
+oc2-swarms web
 oc2-swarms inspect <run-or-session-id>
 oc2-swarms interrupt <run-or-session-id>
 oc2-swarms resume <run-or-session-id>
 oc2-swarms cancel <run-or-session-id>
 oc2-swarms help interrupt
 ```
+
+`oc2-swarms web` opens **Swarm Command** on <http://127.0.0.1:43117>.
+Leave the command running while you watch; Ctrl+C stops the monitor. Select
+**Needs attention** to filter the fleet, or open a run to see its agent orbit.
+Select the plan filename beneath the run title to read the original Markdown in a
+dialog. For older plugins, the viewer labels the local checkout copy instead.
+Select an agent to see its recent messages and tool calls below the orbit.
+Tool entries summarize shell commands, read ranges, search patterns, and files changed by patches.
+Open **Agent outputs** to switch between reviewer reports and the builder handoff,
+read findings and requested changes, and see which stage is working now.
+The activity feed refreshes every three seconds and shows the newest work first.
+The inspector shows elapsed time, model, input/output tokens, and tool calls.
+Usage and tool counts cover the latest eight assistant steps within the assignment.
+Select a waiting agent to trace dependencies. Select a signal to highlight
+its agent; use **Only this agent** to filter the log. Browse with **Older**,
+**Newer**, or the arrow keys. **Return to latest** resumes following the
+newest 12 signals. A run URL can be bookmarked while that run is available.
+Select a pending permission to inspect its resources and choose **Allow once**,
+**Allow always**, or **Deny**. **Allow always** saves the tool's proposed patterns
+for the project; the dialog lists those patterns before you choose. Select a
+question to send an answer to the owning session. Forms
+that require an external interaction must be completed in OpenCode. Run controls
+include **Interrupt**, **Cancel run**, and **Resume** with optional context.
+**Send prompt** steers the root orchestrator even while a run is active.
+Choose **Ask a side question** to keep the requirements unchanged, or
+**Update requirements** to submit new instructions. After implementation starts,
+new requirements invalidate the current candidate and block the run until resumed.
+The orchestrator's work feed is selected after sending.
+Each opens a confirmation dialog. An incomplete stop must be confirmed before
+resume; cancellation ends that run and keeps its code and history.
+It retains the last confirmed view during a disconnect and respects the
+browser's reduced-motion setting. It uses the existing CLI service connection;
+the browser needs no service credentials or additional packages.
 
 `--help`, `help <command>` and `<command> --help` explain each subcommand,
 examples, options and exit codes without connecting to OpenCode.
@@ -420,7 +454,7 @@ These tests use temporary homes and require no downloads or provider requests:
 
 ```bash
 node --test scripts/opencode-profile.test.mjs
-node --test scripts/opencode/opencode-swarms.test.mjs
+node --test scripts/opencode/*.test.mjs
 bash scripts/test-links.sh
 node --test home/.config/opencode/plugins/go-usage/test/usage-core.test.js
 node --test home/.config/opencode/plugins/openai-usage/test/*.test.js

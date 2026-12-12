@@ -18,7 +18,7 @@ export async function registerOperator(ctx, gate, definition) {
     if (!run) return null;
     return {
       runID: run.id, root: run.root, directory: run.directory, rootDirectory: run.location,
-      protocolVersion: operatorProtocolVersion,
+      protocolVersion: operatorProtocolVersion, webPrompts: true, guardedStop: true,
       phase: run.phase, reason: run.reason ?? null, round: run.round,
       maxRounds: run.maxRounds, rootStopRequired: run.rootStopRequired ?? false,
       stopsPending: run.stopsPending ?? false,
@@ -50,6 +50,28 @@ export async function registerOperator(ctx, gate, definition) {
   };
   const registration = await ctx.rpc.register(definition, {
     inspect,
+    prompt: handle((input, context) => gate.locked(async () => {
+      const run = gate.run;
+      requireThat(run?.id === input.runID && run.root === input.root &&
+        run.phase === input.expectedPhase && !["APPROVED", "CANCELLED"].includes(run.phase) &&
+        !run.operatorStop && !run.stopsPending && !run.stopFailures?.length &&
+        (run.blockCause?.id ?? null) === input.expectedBlockID && (run.stopRevision ?? 0) === input.expectedStopRevision,
+      "The run changed. Review its current state before sending.");
+      requireThat(/^msg_[0-9a-f]{32}$/.test(input.messageID) && input.text.trim() && input.text.length <= 65536,
+        "A message ID and nonempty prompt are required.");
+      if (input.planRequest !== undefined) requireThat(run.phase === "CLARIFYING" &&
+        run.planReview?.request === input.planRequest, "This plan question is no longer pending.");
+      const session = await gate.ctx.session.get({ sessionID: run.root });
+      requireThat(!session.time?.archived && gate.isActiveOrchestrator(session, run),
+        "The root is no longer this run's active orchestrator.");
+      // Make the new requirements durable before the native admission. An
+      // uncertain or failed admission must never leave the old candidate valid.
+      if (!/^\s*(btw|question):/i.test(input.text) && !run.history?.some(e => e.messageID === input.messageID))
+        await gate.applyPromptClarification(input.messageID, { text: input.text });
+      await gate.ctx.session.prompt({ sessionID: run.root, id: input.messageID, text: input.text, delivery: "steer",
+        metadata: { reviewGateInternal: true, swarmOperatorPrompt: true, run: run.id } });
+      return { messageID: input.messageID };
+    }, context.signal)),
     releaseResume: handle(async input => {
       if (pending?.request === input.request && (!pending.client || pending.client === input.client)) {
         if (pending.transitioning) pending.releaseRequested = true;
@@ -103,7 +125,7 @@ export async function registerOperator(ctx, gate, definition) {
       try {
         const receipt = await gate.control(run.root, input.action, {
           runID: input.runID, signal: context.signal,
-          expectedBlockID: input.expectedBlockID, expectedStopRevision: input.expectedStopRevision,
+           expectedPhase: input.expectedPhase, expectedBlockID: input.expectedBlockID, expectedStopRevision: input.expectedStopRevision,
           prompt: accepted?.prompt ?? (input.clarification === undefined ? undefined : { text: input.clarification }),
           continueAfterStop: input.continueAfterStop, idleOnly: resuming,
           operatorID: resuming ? undefined : run.operatorStop?.id ?? randomUUID(),

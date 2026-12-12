@@ -81,8 +81,14 @@ export function deckSnapshot(run, sessionID, compact = false) {
   const latest = new Map(jobs.map(job => [job.role, job]));
   const roles = ["orchestrator", "builder", ...reviewers];
   const rows = roles.filter(role => !compact || role === "orchestrator" || spawned.has(run.sessions?.[role])).map(role => {
-    if (role === "orchestrator") return { role, sessionID: run.root, waits: [],
-      status: approved ? "Report ready" : orchestratorStatus[run.phase] ?? "Coordinating" };
+    if (role === "orchestrator") {
+      let waits = [];
+      if (!compact && ["BUILDING", "HANDOFF"].includes(run.phase)) waits = ["builder"];
+      if (!compact && ["REVIEWING", "REVIEW_HANDOFF"].includes(run.phase))
+        waits = reviewers.filter(reviewer => !currentReport(reviewer) || !latest.get(reviewer)?.finished);
+      return { role, sessionID: run.root, waits,
+        status: approved ? "Report ready" : orchestratorStatus[run.phase] ?? "Coordinating" };
+    }
     const id = run.sessions?.[role];
     const last = latest.get(role);
     const job = last && last.sessionID === id && (role === "builder" || last.round === run.round) ? last : null;
@@ -108,8 +114,8 @@ export function deckSnapshot(run, sessionID, compact = false) {
   return {
     id: run.id, root: run.root, phase: run.phase, title: clean(run.title || run.id),
     plan: file ? clean(relative.startsWith(`..${path.sep}`) ? file : relative) : null,
-    startedAt: run.startedAt ?? null, round: run.round, maxRounds: run.maxRounds,
-    endedAt: approved ? run.history?.findLast(entry => entry.phase === "APPROVED")?.at ?? null : null,
+    startedAt: run.startedAt ?? null, round: run.round, maxRounds: run.maxRounds, supportsInitialPlan: true,
+    endedAt: approved || run.phase === "CANCELLED" ? run.history?.findLast(entry => entry.phase === run.phase)?.at ?? null : null,
     reason: clean(run.reason), questions: run.phase === "CLARIFYING" ? run.planReview?.questions?.length ?? 0 : 0,
     planRequest: run.phase === "CLARIFYING" ? run.planReview?.request ?? null : null,
     planQuestions: run.phase === "CLARIFYING" ? (run.planReview?.questions ?? []).map(clean) : [],
@@ -184,7 +190,7 @@ export async function registerDeck(ctx, gate, definition) {
   };
   const registration = await ctx.rpc.register(definition, {
     async snapshot(input, context) {
-      const pageKey = revision => `${input.sessionID}:${Boolean(input.compact)}:${revision}`;
+      const pageKey = revision => `${input.sessionID}:${Boolean(input.compact)}:${Boolean(input.latestSignal)}:${revision}`;
       let saved;
       if (input.offset) {
         saved = cache.get(pageKey(input.revision));
@@ -193,19 +199,23 @@ export async function registerDeck(ctx, gate, definition) {
       } else {
         const data = await scoped(input, context);
         if (!data) return null;
-        if (!input.compact) {
+        if (!input.compact || input.latestSignal) {
+          if (input.compact) data.view.signals = runSignals(data.run, Boolean(data.view.report)).slice(-1);
           let after;
           do {
             const page = await gate.runtime.wait("deck signals", () => gate.ctx.storage.scan({
               prefix: signalPrefix(data.run.id), ...(after ? { after } : {}), limit: 128,
             }), undefined, context.signal);
             data.view.signals.push(...page.entries.map(entry => entry.value));
+            if (input.compact) data.view.signals = data.view.signals.sort((a, b) => a.at - b.at).slice(-1);
             after = page.next;
           } while (after);
-          data.view.signals.sort((a, b) => a.at - b.at);
+        }
+        if (!input.compact) {
           // Send the suffix only when the client's entire prefix still matches.
           // Late native events and edits to dispatch batches can change older rows.
           const signals = data.view.signals;
+          signals.sort((a, b) => a.at - b.at);
           const digest = entries => sha256(JSON.stringify([data.run.id, entries]));
           const count = input.signalCount ?? 0;
           data.view.signalDigest = digest(signals);
@@ -237,6 +247,12 @@ export async function registerDeck(ctx, gate, definition) {
       const visible = item => unavailable.has(item.sessionID) ? { ...item, sessionID: null } : item;
       return { ...view, rows: rows.map(visible), signals: signals.map(visible), revision,
         next: offset + 32 < Math.max(fragments.length, view.signals.length) ? offset + 32 : null };
+    },
+    async initialPlan(input, context) {
+      const run = await read(context);
+      if (!run || run.id !== input.runID || input.sessionID !== run.root || !run.plan?.content ||
+          !await liveMember(run, run.root, context)) return null;
+      return { content: run.plan.content };
     },
     async openReport(input, context) {
       const data = await scoped(input, context);

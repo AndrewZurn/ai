@@ -69,7 +69,8 @@ export default Plugin.define({
       },
     }));
     await ctx.session.hook("context", async ({ sessionID }) => {
-      await ctx.storage.set(gate.key, { id: "working", root: sessionID, phase: "BUILDING", jobs: [],
+      await ctx.storage.set(gate.key, { id: "working", root: sessionID, phase: "BUILDING", jobs: [], startedAt: 1,
+        plan: { path: ${JSON.stringify(path.join(project, "plan.md"))}, content: "# Enrolled plan" },
         location: ctx.location.directory, directory: ctx.location.directory, round: 1, maxRounds: 5 });
       await fs.writeFile(${JSON.stringify(path.join(project, "context-entered"))}, "busy");
       await new Promise(() => {});
@@ -80,7 +81,7 @@ export default Plugin.define({
       ctx.rpc.register(definition, Object.fromEntries(Object.entries(methods).map(([name, handle]) =>
         [name, async (...args) => {
           await fs.appendFile(${JSON.stringify(path.join(project, "calls.jsonl"))}, JSON.stringify({name}) + "\\n");
-          if (!["inspect", "releaseResume"].includes(name)) throw new Error("Declined recovery must never mutate the run");
+           if (!["inspect", "releaseResume", "prompt"].includes(name)) throw new Error("Declined recovery must never mutate the run");
           return handle(...args);
         }]))),
     } }, gate, Rpc.define(operatorDefinition));
@@ -192,6 +193,12 @@ export default Plugin.define({ id: "swarm-smoke.monitor", setup(ctx) {
   }
   assert(password, "isolated service must become ready");
   root = (await api("post", "/api/session", { agent: "orchestrator" })).data;
+  // Seed a known public assistant message without invoking a model.
+  root = (await api("post", "/api/experimental/session/import", { info: { ...root, id: "ses_importedSmoke",
+    permissions: [{ action: "web-smoke", resource: "*", effect: "ask" }] }, location: root.location,
+    messages: [{ id: "msg_smoke", type: "assistant", agent: "orchestrator",
+      time: { created: 20, completed: 25 }, model: { providerID: "swarm-smoke", id: "synthetic" },
+      content: [{ type: "text", text: "Prepared the web monitor fixture." }] }] })).data;
   await api("post", `/api/session/${root.id}/prompt`, { text: "Synthetic busy root: do not call a model." });
   let busy;
   for (let attempt = 0; attempt < 40; attempt++) {
@@ -202,6 +209,21 @@ export default Plugin.define({ id: "swarm-smoke.monitor", setup(ctx) {
   }
   assert(busy.time.busy > (busy.time.idle ?? 0), "synthetic root must be busy before submitting slash commands");
   await fs.stat(path.join(project, "context-entered"));
+  await t.test("web monitor streams native request creation and settlement from the isolated service", async () => {
+    // Pin the production CLI transport to the private fixture rather than the user's daemon.
+    const wrapper = path.join(directory, "isolated-opencode");
+    await fs.writeFile(wrapper, `#!/bin/sh
+if [ "$1" = service ] && [ "$2" = status ]; then
+  printf '%s\\n' "$SWARM_TEST_ENDPOINT"
+  exit 0
+fi
+exec "$SWARM_TEST_BINARY" "$@" --server "$SWARM_TEST_ENDPOINT"
+`, { mode: 0o700 });
+    const probe = fileURLToPath(new URL("../../../../../../scripts/opencode/test-support/live-monitor.mjs", import.meta.url));
+    await exec(process.execPath, [probe, root.id, project], { cwd: project, timeout: 25000,
+      env: { ...env, OPENCODE_SWARMS_BIN: wrapper, OPENCODE_PASSWORD: password,
+        SWARM_TEST_BINARY: binary, SWARM_TEST_ENDPOINT: url } });
+  });
   const driver = `
 import errno, fcntl, json, os, pty, re, select, signal, struct, subprocess, sys, termios, time
 master, slave = pty.openpty()
@@ -325,7 +347,7 @@ finally:
   assert(Array.isArray(shapes.adapter.children.data));
   const methods = (await fs.readFile(path.join(project, "calls.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
   assert(methods.length >= 2);
-  assert(methods.every(call => ["inspect", "releaseResume"].includes(call.name)),
+  assert(methods.every(call => ["inspect", "releaseResume", "prompt"].includes(call.name)),
     "declining a dialog may release its request but must not mutate the run");
   const after = (await api("get", `/api/session/${root.id}`)).data;
   assert(after.time.busy > (after.time.idle ?? 0), "declined commands must not interrupt the busy root");
