@@ -29,10 +29,10 @@
         "model": "openai/gpt-6.2-sol#medium"
       },
       "specification-reviewer": {
-        "model": "openai/gpt-6.2-sol#medium"
+        "model": "openai/gpt-6.2-astra#medium"
       },
       "adversarial-reviewer": {
-        "model": "openai/gpt-6.2-astra#high"
+        "model": "openai/gpt-6.2-astra#medium"
       }
     },
     "policies": [
