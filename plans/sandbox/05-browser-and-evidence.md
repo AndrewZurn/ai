@@ -1,0 +1,22 @@
+# 05 — Exercise the guest UI and retain its evidence
+
+**Agent context:** See the [sandbox README](./README.md) for the roadmap, dependencies, and isolation contract. This plan defines the scope of this run.
+
+**Entry:** Plan 04 provides a guest-only test agent with execution-time session, attempt and candidate checks. Record the tested server/runtime versions and tool contract before enrollment. **Outcome:** A reviewer can exercise its own copy of a web application and reference evidence after its VM is gone.
+
+## Browser and artifact flow
+
+1. Launch a pinned Playwright MCP server and compatible headless Chromium **inside the assigned guest**. Add a guest browser tool (proposed `sandbox_playwright`) for discovery and invocation. Reuse that attempt's context across calls. The app, browser profile, screenshots and test services live in the VM. Start the app from the candidate using the builder's startup instructions; do not assume the builder's host-loopback URL works in a guest.
+2. Carry MCP traffic over the authenticated guest transport. No host browser, shared host MCP profile, published guest port or general guest-to-host connection. Browser and nested services use the same host-enforced registry policy as shell commands. Scope browser calls and cancellation to the current attempt and phase.
+3. Implement `sandbox_artifact` for selected evidence under the guest artifact directory. Accept only approved regular file types, sizes and total count/bytes. Prevent traversal, symlink substitution and type changes during transfer. Treat bytes as untrusted; do not render executable content or extract an arbitrary guest archive on the host. The host chooses destination and reference, outside the candidate checkout.
+4. Bind each reference to the run/session, candidate (or standalone baseline), attempt, and host-issued workspace generation. Return a digest, type and size. Publish only fully transferred files. Document storage limits, retention duration and how the operator retrieves an artifact after VM teardown.
+5. Distinguish exploratory output from final verification. Start final checks in a fresh verified generation, with candidate inputs protected from mutation and build output in writable scratch paths. If the workload cannot preserve the baseline, record the limitation. Collect final evidence through the trusted capture path during that check; copying an earlier screenshot into a new generation does not make it final. Seal references on the host before teardown.
+6. Extend the controller report contract for sandboxed reviews: validate structured required evidence references against sealed records for the authorized candidate, attempt and clean generation **at submission**. Free-text references alone cannot satisfy a required final check. Keep exploratory evidence available for findings and preserve the existing report contract for other reviewers and older runs. A report-only continuation may cite the sealed evidence of its authorized predecessor without reopening a VM.
+
+## Test plan and acceptance
+
+- On a synthetic local app, use **MCP** to navigate, perform an interaction, verify changed state, exercise an error path and keyboard input, and check desktop/mobile viewports. Capture screenshot, accessible snapshot, and relevant console/network observations. Show that host ports remain unpublished.
+- Run the browser/retention check on Apple Silicon macOS and Arch/Omarchy. Export evidence, submit, destroy the guest, and retrieve the same bytes by reference. Repeat with two concurrent attempts; each must have its own browser state, files and references. Verify the UI design reviewer can still use its separate `ui-browser` server.
+- Change the app, capture an exploratory screenshot, reset, and try to submit that reference as final evidence. Reject it, a re-export of the old file, and a fabricated free-text reference. Accept sealed clean evidence in a legitimate report-only continuation; neither continuation nor retry may relabel a prior attempt's exploratory evidence.
+- Exercise oversize output, disallowed type, link/path substitution, interrupted transfer, reset during export, and stale owner requests. No incomplete file may become a valid reference or overwrite an unrelated host file.
+- Kill the guest MCP or browser during a required check. The reviewer records the missing evidence without switching to a host browser or approving on static inspection. Deliver the report excerpt, artifact references, retrieval/retention instructions and cleanup evidence.
