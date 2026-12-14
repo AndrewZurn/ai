@@ -10,9 +10,9 @@ import { sha256 } from "./protocol.js";
 
 const exec = promisify(execFile);
 
-async function git(directory, args) {
+async function git(directory, args, signal) {
   return (await exec("git", args, {
-    cwd: directory, encoding: "buffer", maxBuffer: 64 * 1024 * 1024,
+    cwd: directory, encoding: "buffer", maxBuffer: 64 * 1024 * 1024, signal,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
   })).stdout;
 }
@@ -29,7 +29,7 @@ export async function trackedFiles(directory) {
 // Hash contents, not only the diff: staged, unstaged, and non-ignored
 // untracked files all matter. Never follow a symlink outside the checkout.
 export async function snapshot(directory, artifacts = [], {
-  reviewedPaths = [], approved = false, candidateIgnore = [],
+  reviewedPaths = [], approved = false, candidateIgnore = [], signal,
 } = {}) {
   const ignored = candidateIgnoreMatcher(candidateIgnore);
   const hash = createHash("sha256");
@@ -38,7 +38,7 @@ export async function snapshot(directory, artifacts = [], {
     hash.update(`${bytes.length}:`);
     hash.update(bytes);
   };
-  const index = await git(directory, ["ls-files", "--stage", "-z"]);
+  const index = await git(directory, ["ls-files", "--stage", "-z"], signal);
   const indexFingerprint = sha256(index);
   add(index);
   const indexEntries = index.toString().split("\0").filter(Boolean);
@@ -50,13 +50,13 @@ export async function snapshot(directory, artifacts = [], {
   const retained = new Set(reviewedPaths);
   // Keep approved paths visible after commits or index/ignore changes.
   const files = [...new Set([
-    ...(await git(directory, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]))
+    ...(await git(directory, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], signal))
       .toString().split("\0").filter(Boolean),
     ...retained,
   ])].sort();
   const reviewed = [];
   // HEAD is optional for a repository with no commits.
-  const head = await git(directory, ["rev-parse", "--verify", "--quiet", "HEAD"])
+  const head = await git(directory, ["rev-parse", "--verify", "--quiet", "HEAD"], signal)
     .catch(error => {
       if (error.code === 1) return Buffer.from("unborn");
       throw error;
@@ -65,20 +65,21 @@ export async function snapshot(directory, artifacts = [], {
   const headFingerprint = sha256(head);
   const manifest = [];
   for (const file of files) {
+    signal?.throwIfAborted();
     if (path.isAbsolute(file) || file.split("/").includes("..")) {
       throw new Error(`Unsafe repository path: ${file}`);
     }
     // Exempt only untracked output, never index entries or reviewed paths.
     if (!tracked.has(file) && !retained.has(file) && ignored(file)) continue;
     // lstat on the final component alone would follow replaced parent links.
-    const indexOnly = approved && tracked.has(file) && !retained.has(file);
+    const compareKnownPath = approved && (tracked.has(file) || retained.has(file));
     let parent = directory;
     let shadowed = false;
     for (const component of file.split("/").slice(0, -1)) {
       parent = path.join(parent, component);
       const stat = await lstatIfPresent(parent);
       if (stat?.isSymbolicLink() || (stat && !stat.isDirectory())) {
-        if (!indexOnly) throw new Error(`Unsafe parent directory: ${file}`);
+        if (!compareKnownPath) throw new Error(`Unsafe parent directory: ${file}`);
         shadowed = true;
         break;
       }
@@ -86,9 +87,9 @@ export async function snapshot(directory, artifacts = [], {
     if (shadowed) continue;
     const full = path.join(directory, file);
     const stat = await lstatIfPresent(full);
-    // A mixed reset can leave old cached file paths over current directories.
-    // The retained paths and Git's untracked listing still check their contents.
-    if (indexOnly && stat?.isDirectory() && !submodules.has(file)) continue;
+    // In a checkout comparison, a directory replacing a file removes that
+    // file from the manifest. Its listed descendants are checked separately.
+    if (compareKnownPath && stat?.isDirectory() && !submodules.has(file)) continue;
     // After approval, staging an unchanged owned report is bookkeeping too.
     // Never exempt an artifact that was part of the reviewed candidate.
     const owned = (approved ? !retained.has(file) : !tracked.has(file)) &&
@@ -96,7 +97,7 @@ export async function snapshot(directory, artifacts = [], {
     let content;
     if (owned && stat?.isFile() && (stat.mode & 0o777) === 0o600 &&
       ["temporary", "report"].includes(owned.kind) && matchesIdentity(owned.identity, stat)) {
-      content = await fs.readFile(full);
+      content = await fs.readFile(full, { signal });
       if (sha256(content) === owned.sha256) continue;
     }
     reviewed.push(file);
@@ -111,7 +112,7 @@ export async function snapshot(directory, artifacts = [], {
       manifest.push({ path: file, kind: "symlink", mode: null, digest: sha256(target) });
     } else if (stat.isFile()) {
       const mode = stat.mode & 0o777;
-      const bytes = content ?? await fs.readFile(full);
+      const bytes = content ?? await fs.readFile(full, { signal });
       add(`file:${mode}`);
       add(bytes);
       manifest.push({ path: file, kind: "file", mode, digest: sha256(bytes) });

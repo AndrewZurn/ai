@@ -9,6 +9,8 @@ const execute = promisify(execFile);
 const terminal = new Set(["APPROVED", "CANCELLED"]);
 const clean = value => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 const missing = error => error.status === 404 || /SessionNotFoundError|\b404\b/.test(error.message);
+class InvalidTarget extends Error {}
+
 const commands = {
   web: {
     usage: "web",
@@ -30,6 +32,12 @@ const commands = {
       "Models use the session selection, or the latest assistant message when unset.\n" +
       "Output is JSON; task prompts and source contents are not included.",
     examples: ["oc2-swarms inspect run_...", "oc2-swarms inspect ses_... --directory /path/to/repo"],
+  },
+  verify: {
+    usage: "verify <run-or-session-id> [--directory <checkout>] [--json]",
+    description: "Compare the current checkout with an approved candidate without changing the run.",
+    details: "Exit codes: 0 matches, 1 changed or invalid request, 2 could not verify.",
+    examples: ["oc2-swarms verify run_...", "oc2-swarms verify ses_... --json"],
   },
   resume: {
     usage: "resume <run-or-session-id> [--request <request-id>] [options]",
@@ -62,15 +70,15 @@ const flags = `Options:
   --json                    Machine-readable output
   --directory <checkout>    Target a known checkout without discovery (not list)
   --timeout-seconds <n>     Per-API timeout: >0 to 600 seconds (default: 15)
-  --help, -h               Show help without contacting the service
-
-Exit codes: 0 confirmed/readable, 1 failed or invalid, 2 incomplete/unavailable.`;
+  --help, -h               Show help without contacting the service`;
+const exitCodes = "Exit codes: 0 confirmed/readable, 1 failed or invalid, 2 incomplete/unavailable.";
 const usage = `Usage: oc2-swarms [command] [target] [options]
 
 Commands:
   web                        Open the live fleet and orbital agent map in a browser
   list                       List active/blocked runs (default); --all includes completed
   inspect <id>               Read recovery state without starting an agent
+  verify <id>                 Check the current checkout against an approved candidate
   resume <id>                 Continue a blocked run (alias: start)
   interrupt <id>              Pause, cancel queued input, and stop the selected session tree
   cancel <id>                 End a run without deleting history/code (alias: kill)
@@ -79,14 +87,17 @@ Commands:
 Use exact run_... or ses_... IDs from list. There are no bulk mutation commands.
 Use "oc2-swarms <command> --help" for examples and safety details.
 
-${flags}`;
+${flags}
+
+${exitCodes}`;
 
 export function helpFor(action) {
   const command = commands[action];
   const options = action === "web" ? "Options:\n  --timeout-seconds <n>     Per-API timeout (default: 15)\n" +
     "  --help, -h               Show help without contacting the service" : flags;
+  const footer = action === "verify" ? options : `${options}\n\n${exitCodes}`;
   return command ? `Usage: oc2-swarms ${command.usage}\n\n${command.description}\n\n` +
-    `${command.details}\n\nExamples:\n${command.examples.map(example => `  ${example}`).join("\n")}\n\n${options}`
+    `${command.details}\n\nExamples:\n${command.examples.map(example => `  ${example}`).join("\n")}\n\n${footer}`
     : usage;
 }
 
@@ -261,22 +272,33 @@ export async function discover(api, isRepository) {
 async function targetRun(options, api, isRepository) {
   const sessionTarget = options.target.startsWith("ses_");
   let directory = options.directory;
-  if (!directory && sessionTarget)
-    directory = (await api("get", `/api/session/${encodeURIComponent(options.target)}`)).data.location.directory;
+  if (!directory && sessionTarget) {
+    try {
+      directory = (await api("get", `/api/session/${encodeURIComponent(options.target)}`)).data.location.directory;
+    } catch (error) {
+      if (missing(error)) throw new InvalidTarget(error.message);
+      throw error;
+    }
+  }
   if (directory) {
     let snapshot;
     try { snapshot = await rpc(api, directory, "inspect"); }
     catch (error) {
       if (sessionTarget && options.action === "interrupt")
         return { root: options.target, directory, phase: "UNAVAILABLE", error: error.message };
+      if (options.action === "verify") throw error;
       throw new Error(`Cannot inspect swarm: ${error.message}. Emergency stop: oc2-swarms interrupt <root-session-id>`);
     }
     if (snapshot && (snapshot.runID === options.target ||
       snapshot.sessions.some(session => session.sessionID === options.target))) return snapshot;
-    throw new Error("Target is not the current swarm in that checkout. Run oc2-swarms list --all.");
+    throw new InvalidTarget("Target is not the current swarm in that checkout. Run oc2-swarms list --all.");
   }
-  const matches = (await discover(api, isRepository)).filter(row => row.runID === options.target);
-  if (matches.length !== 1) throw new Error("Run not found or ambiguous. Use list --all or --directory <checkout>.");
+  const rows = await discover(api, isRepository);
+  const matches = rows.filter(row => row.runID === options.target);
+  if (options.action === "verify" && matches.length === 0 && rows.some(row => row.phase === "UNAVAILABLE"))
+    throw new Error("Some checkouts could not be inspected. Use --directory <checkout> to target the run directly.");
+  if (matches.length !== 1)
+    throw new InvalidTarget("Run not found or ambiguous. Use list --all or --directory <checkout>.");
   return matches[0];
 }
 
@@ -311,6 +333,29 @@ export async function run(argv, {
       if (!rows.length) output("No active or blocked swarms in the running service's loaded checkouts.");
     }
     return rows.some(row => row.phase === "UNAVAILABLE" || modelUnavailable(row)) ? 2 : 0;
+  }
+  if (options.action === "verify") {
+    let snapshot;
+    let result;
+    try {
+      snapshot = await targetRun(options, api, isRepository);
+      if (snapshot.phase !== "APPROVED") throw new InvalidTarget("Only an approved run can be verified.");
+      result = await rpc(api, snapshot.directory, "verify", { runID: snapshot.runID });
+    } catch (error) {
+      if (error instanceof InvalidTarget) throw error;
+      result = { runID: snapshot?.runID ?? null, status: "unverified", changes: [], reason: error.message };
+    }
+    const messages = {
+      matches: "Checkout matches the approved candidate.",
+      changed: "Checkout changed since approval.",
+      unverified: "Could not verify the checkout.",
+    };
+    if (options.json) output(JSON.stringify(result, null, 2));
+    else {
+      output(messages[result.status]);
+      if (result.reason) output(clean(result.reason));
+    }
+    return result.status === "matches" ? 0 : result.status === "changed" ? 1 : 2;
   }
   let snapshot = await targetRun(options, api, isRepository);
   if (options.action === "inspect") {

@@ -15,6 +15,7 @@ import { toolSynopsis } from "./tool-synopsis.mjs";
 const execute = promisify(execFile);
 const assets = new Map([
   ["/", ["./web/index.html", "text/html"]],
+  ["/mark.svg", ["./web/mark.svg", "image/svg+xml"]],
   ["/monitor.css", ["./web/monitor.css", "text/css"]],
   ["/monitor.js", ["./web/monitor.js", "text/javascript"]],
   ["/agent-feed.js", ["./web/agent-feed.js", "text/javascript"]],

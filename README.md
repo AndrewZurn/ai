@@ -327,8 +327,9 @@ the run until resumed so changed requirements cannot retain old approvals.
 On a blocked run, `/swarm-resume <clarification>` records the text as an updated
 requirement and returns to the orchestrator for plan review before work restarts.
 After `APPROVED`, ordinary messages leave the completed run unchanged; start a
-new `/swarm --plan <path>` for follow-up work. Candidate file changes can still
-invalidate approval.
+new `/swarm --plan <path>` for follow-up work. Use `oc2-swarms verify <run-id>`
+to check the current checkout against the approved candidate. A match, change,
+or verification failure leaves the recorded approval intact.
 The default agent remains Plan and ordinary Build behavior is unchanged.
 
 Shared swarm options are set in `config/opencode/common.json`, in the
@@ -381,8 +382,9 @@ oc2-swarms help interrupt
 ```
 
 `oc2-swarms web` opens **Swarm Command** on <http://127.0.0.1:43117>.
-Leave the command running while you watch; Ctrl+C stops the monitor. Select
-**Needs attention** to filter the fleet, or open a run to see its agent orbit.
+Leave the command running while you watch; Ctrl+C stops the monitor. Filter the
+fleet by **Needs attention**, **In progress**, or **Finished**. Select **Tracked
+runs** to show the full fleet. Open a run to see its agent orbit.
 Select the plan filename beneath the run title to read the original Markdown in a
 dialog. For older plugins, the viewer labels the local checkout copy instead.
 Select an agent to see its recent messages and tool calls below the orbit.

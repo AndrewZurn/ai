@@ -5,16 +5,68 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Swarm Command · Fleet monitor</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/monitor.css">
   <script type="module" src="/monitor.js"></script>
 </head>
 <body>
   <header class="mast">
-    <a href="#" class="brand"><span class="mark" aria-hidden="true">◈</span> Swarm <b>Command</b></a>
-    <span class="instrument">FLIGHT OPERATIONS</span>
-    <span id="link" role="status">Connecting</span>
+    <div class="wrap">
+      <a href="#" class="brand"><img class="mark" src="/mark.svg" alt="">Swarm Command</a>
+      <span class="instrument">Local telemetry</span>
+      <span id="link" role="status">Connecting</span>
+    </div>
   </header>
-  <main id="display"><h1>Fleet overview</h1><p>Connecting to the OpenCode service…</p></main>
-  <footer>SWARM COMMAND <span>LOCAL TELEMETRY &nbsp; / &nbsp; OPERATOR CONSOLE</span></footer>
+  <main class="wrap" id="display"><h1>Fleet overview</h1><p>Connecting to the OpenCode service…</p></main>
+  <footer class="wrap">Swarm Command <span>OpenCode / Operator console</span></footer>
+
+  <template id="fleet-header">
+    <div class="fleet-hero">
+      <div class="kicker">Flight operations</div>
+      <h1>Fleet overview</h1>
+      <p class="muted">Live swarms across your loaded checkouts.</p>
+      <svg class="planet" aria-hidden="true" viewBox="0 0 600 220" fill="none">
+        <defs>
+          <radialGradient id="atmosphere">
+            <stop stop-color="#8151ff" stop-opacity=".55"/>
+            <stop offset="1" stop-color="#6539ff" stop-opacity="0"/>
+          </radialGradient>
+          <radialGradient id="globe" cx=".63" cy=".72" r=".77">
+            <stop stop-color="#0d0e21"/><stop offset=".68" stop-color="#211953"/>
+            <stop offset=".93" stop-color="#623dd2"/><stop offset="1" stop-color="#c1abff"/>
+          </radialGradient>
+          <linearGradient id="trail">
+            <stop stop-color="#9881ff" stop-opacity="0"/><stop offset=".45" stop-color="#e3d7ff"/>
+            <stop offset="1" stop-color="#908aff" stop-opacity=".18"/>
+          </linearGradient>
+          <g id="satellite" fill="white">
+            <circle r="15" fill="url(#atmosphere)"/><circle r="5" fill="#a98aff"/><circle r="2.8"/>
+          </g>
+        </defs>
+        <ellipse cx="341" cy="111" rx="264" ry="141" fill="url(#atmosphere)"/>
+        <g stroke="#c0b1ff" stroke-width=".8">
+          <path d="M91 81h8m-4-4v8m77 99h8m-4-4v8M480 38h8m-4-4v8m52 105h8m-4-4v8"/>
+          <g transform="translate(341 110)">
+            <ellipse rx="251" ry="62" transform="rotate(-14)" stroke-dasharray="2 5" opacity=".5"/>
+            <ellipse rx="205" ry="51" transform="rotate(12)" opacity=".32"/>
+            <ellipse rx="192" ry="44" transform="rotate(-18)" opacity=".6"/>
+            <g transform="rotate(24)">
+              <circle r="83" fill="url(#globe)"/>
+              <g opacity=".52" stroke-dasharray="1 3" stroke-linecap="round">
+                <ellipse rx="19" ry="83"/><ellipse rx="38" ry="83"/>
+                <ellipse rx="55" ry="83"/><ellipse rx="69" ry="83"/><ellipse rx="79" ry="83"/>
+                <path d="M-83 0Q0 48 83 0M-81-18Q0 30 81-18M-75-36Q0 9 75-36M-64-53Q0-16 64-53M-46-69Q0-48 46-69
+                  M-81 18Q0 65 81 18M-75 36Q0 78 75 36M-64 53Q0 88 64 53M-46 69Q0 89 46 69"/>
+              </g>
+            </g>
+            <path d="M-192 0a192 44 0 0 0 384 0" transform="rotate(-18)" stroke="url(#trail)" stroke-width="1.6"/>
+            <path d="M-205 0a205 51 0 0 0 410 0" transform="rotate(12)" opacity=".6"/>
+          </g>
+        </g>
+        <use href="#satellite" x="194" y="43"/><use href="#satellite" x="287" y="173"/>
+        <use href="#satellite" x="480" y="96"/><use href="#satellite" x="530" y="169"/>
+      </svg>
+    </div>
+  </template>
 </body>
 </html>

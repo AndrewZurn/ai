@@ -286,7 +286,7 @@ test("loopback server scopes writes to explicit local dashboard actions and shar
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const get = (route, init) => fetch(base + route, init);
-  for (const file of ["/", "/monitor.css", "/monitor.js", "/deck-display.js", "/agent-feed.js", "/operator.js"])
+  for (const file of ["/", "/mark.svg", "/monitor.css", "/monitor.js", "/deck-display.js", "/agent-feed.js", "/operator.js"])
     assert.equal((await get(file)).status, 200);
   assert.deepEqual(await (await get("/fleet")).json(), []);
   assert.equal((await get("/run?root=missing")).status, 404);

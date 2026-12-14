@@ -328,6 +328,33 @@ test("writes a private self-contained report at repository-root/.swarms with saf
   assert.match(await fs.readFile(report.path, "utf8"), /independently verified/);
 });
 
+test("publication retry accepts an unchanged report published before the approval wording changed", async t => {
+  const { root, run, narrative, record, write } = await fixture(t);
+  narrative.summary += " Unicode replacement character: \uFFFD.";
+  const file = `.swarms/${reportFilename(run)}`;
+  const destination = path.join(root, file);
+  const legacy = renderReport(run, narrative, { legacyApprovalText: true });
+  await fs.mkdir(path.dirname(destination));
+  await fs.writeFile(destination, legacy, { mode: 0o600 });
+  const sha256 = createHash("sha256").update(legacy).digest("hex");
+  const { dev, ino, birthtimeMs } = await fs.stat(destination);
+  await record({ file, kind: "report", sha256, identity: { dev, ino, birthtime: birthtimeMs } });
+  const result = await write(run, narrative);
+  assert.equal(result.sha256, sha256);
+  assert.equal(result.bytes, Buffer.byteLength(legacy));
+  assert.equal(await fs.readFile(destination, "utf8"), legacy);
+  await assert.rejects(write(run, { ...narrative, summary: "Different report" }), /refusing to overwrite/);
+  const bytes = Buffer.from(legacy);
+  const replacement = Buffer.from("\uFFFD");
+  const offset = bytes.indexOf(replacement);
+  assert.notEqual(offset, -1);
+  const malformed = Buffer.concat([bytes.subarray(0, offset), Buffer.from([0xff]),
+    bytes.subarray(offset + replacement.length)]);
+  assert.equal(malformed.toString("utf8"), legacy);
+  await fs.writeFile(destination, malformed);
+  await assert.rejects(write(run, narrative), /refusing to overwrite/);
+});
+
 test("only recorded unchanged untracked artifacts are excluded; lookalikes and tracked files are reviewed", async t => {
   const { root, run, narrative, write, artifacts } = await fixture(t);
   const before = await snapshot(root);

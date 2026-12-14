@@ -16,6 +16,9 @@ permissions:
     resource: "git diff *"
     effect: allow
   - action: shell
+    resource: "git grep *"
+    effect: allow
+  - action: shell
     resource: "git log *"
     effect: allow
   - action: shell
@@ -32,6 +35,9 @@ permissions:
     effect: allow
   - action: shell
     resource: "sed *"
+    effect: allow
+  - action: shell
+    resource: "grep *"
     effect: allow
   - action: shell
     resource: "printf *"

@@ -6,6 +6,16 @@ import { openOutputs, syncOutputs } from "/agent-outputs.js";
 
 const display = document.querySelector("#display");
 const link = document.querySelector("#link");
+const fleetHeader = document.querySelector("#fleet-header").innerHTML;
+const icons = {
+  all: "M12 3 2 8l10 5 10-5Z M2 12l10 5 10-5 M2 16l10 5 10-5",
+  attention: "M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3Z M12 9v4m0 3.5v.1",
+  working: "M2 12h5l3-9 4 18 3-9h5",
+  finished: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0 M7.5 12l3 3 6-6",
+  unavailable: "M3 3l18 18M6 6Q3 7 2 8m7-3q7-2 13 3M5 12q2-2 5-2m5 0 4 2m-11 4q4-4 8 0m-4 4v.1",
+  next: "m9 6 6 6-6 6",
+};
+const icon = name => `<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[name]}"/></svg>`;
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const clock = ms => ms ? new Date(ms).toLocaleTimeString([], { hour12: false }) : "—";
@@ -19,7 +29,7 @@ const finished = row => ["APPROVED", "CANCELLED"].includes(row.state);
 let fleet = [], run = null, missing = false, loaded = false;
 let online = false, fresh = false, generation = 0, busy = false, queued = false, needFleet = true;
 let connectionEpoch = 0;
-let filter = false, selected = "", only = false, anchor = null, slot = 0;
+let filter = "all", selected = "", only = false, anchor = null, slot = 0;
 let seen = null, pulse = null, pulseTimer, lastConfirmed = null;
 let rendered = "";
 let receipt = "";
@@ -34,28 +44,32 @@ function fleetRow(row) {
       "<b>Checkout unavailable</b>"}<div class="path">${esc(row.directory)}</div></div>
     <div>${chip(row.state ?? "UNAVAILABLE")} ${row.unavailable ? `<small>Stale · ${clock(row.confirmed)}</small>` : ""}
     <div>${esc(cue)}</div>${request ? `<a class="text-button" data-key="request:${esc(row.root)}" href="${esc(href(row, request.role))}">Inspect request ↗</a>` : ""}</div>
-    <div>${latest ? `<time>${clock(latest.at)}</time><div>${esc(latest.label)}</div>` : '<span class="muted">No signal yet</span>'}</div>
+    <div class="latest">${latest ? `<time>${clock(latest.at)}</time><div>${esc(latest.label)}</div>` : '<span class="muted">No signal yet</span>'}</div>
+    ${row.id ? icon("next") : ""}
   </article>`;
 }
 
 function fleetView() {
-  const alerts = fleet.filter(attention), complete = fleet.filter(finished);
-  const working = fleet.filter(r => !attention(r) && !finished(r) && !r.unavailable);
-  const unavailable = fleet.filter(r => r.unavailable && !attention(r) && !finished(r));
-  function group(title, rows, empty) {
-    return `<section class="group"><div class="heading"><h2>${esc(title)}</h2><span class="count">${rows.length}</span></div>
+  const groups = [
+    { key: "attention", title: "Needs attention", rows: fleet.filter(attention), empty: "No swarms need your attention." },
+    { key: "working", title: "In progress", rows: fleet.filter(r => !attention(r) && !finished(r) && !r.unavailable), empty: "No runs in progress." },
+    { key: "unavailable", title: "Unavailable", rows: fleet.filter(r => r.unavailable && !attention(r) && !finished(r)) },
+    { key: "finished", title: "Finished", rows: fleet.filter(finished), empty: "Approved and cancelled runs appear here." },
+  ];
+  const stats = [{ key: "all", title: "Tracked runs", rows: fleet.filter(r => r.id) }, ...groups.filter(g => g.key !== "unavailable")];
+
+  function group({ key, title, rows, empty }) {
+    if (!rows.length && !empty) return "";
+    return `<section class="group"><div class="heading ${key}">${icon(key)}<h2>${title}</h2><span class="count">${rows.length}</span></div>
       ${rows.map(fleetRow).join("") || `<p class="empty">${empty}</p>`}</section>`;
   }
-  return `<div class="hero fleet-hero"><div class="kicker">Operations / 01</div><h1>Fleet overview</h1>
-    <p class="muted">Live swarms across your loaded checkouts.</p></div>
-    <div class="stats">
-    <button class="stat" data-action="all" data-key="all" aria-pressed="${!filter}"><strong>${fleet.filter(r => r.id).length}</strong>Tracked runs</button>
-    <button class="stat input" data-action="attention" data-key="attention" aria-pressed="${filter}"><strong>${alerts.length}</strong>Needs attention</button>
-    <div class="stat"><strong>${working.length}</strong>In progress</div></div>
-    ${!loaded ? `<p class="empty">${online ? "Reading fleet telemetry…" : "Fleet data unavailable · waiting for OpenCode."}</p>` :
-      group("Needs attention", alerts, "No swarms need your attention.") +
-      (filter ? "" : group("In progress", working, "No runs in progress.") +
-        (unavailable.length ? group("Unavailable", unavailable, "") : "") + group("Finished", complete, "Approved and cancelled runs appear here."))}`;
+  const header = `${fleetHeader}<div class="stats" role="group" aria-label="Filter runs">
+    ${stats.map(({ key, title, rows }) => `<button class="stat ${key}" data-filter="${key}" data-key="${key}" aria-pressed="${filter === key}">
+      <span>${title}</span><strong>${loaded ? rows.length : "—"}</strong>${icon(key)}</button>`).join("")}</div>`;
+  if (!loaded) return header + `<p class="empty">${online ? "Reading fleet telemetry…" : "Fleet data unavailable · waiting for OpenCode."}</p>`;
+  if (!fleet.length && filter === "all") return header + `<section class="panel standby">${icon("all")}<h2>No runs yet</h2>
+    <p class="muted">Start a swarm in OpenCode to see its agents and signals here.</p></section>`;
+  return header + groups.filter(g => filter === "all" || filter === g.key).map(group).join("");
 }
 
 function stations() {
@@ -71,7 +85,7 @@ function stations() {
     const [x1, y1] = points.get(from), [x2, y2] = points.get(to);
     return `<line class="edge ${style}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
   }
-  return `<section class="panel"><div class="heading"><div><div class="kicker">01 / Topology</div><h2>Agent orbit</h2></div></div>
+  return `<section class="panel"><div class="heading"><div><div class="kicker">01 / Topology</div><h2>Agent orbit</h2></div><span class="count">${rows.length}</span></div>
     <div class="orbit ${rows.length > 9 ? "dense" : ""}"><svg aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none">
     <ellipse class="ring" cx="50" cy="50" rx="36" ry="38"/><ellipse class="ring" cx="50" cy="50" rx="21" ry="22"/>
     ${rows.slice(1).map(row => edge("orchestrator", row.role, row.active ? "active" : "")).join("")}
@@ -149,7 +163,7 @@ function render() {
   mountAgentFeed(display.querySelector("#agent-feed"), run, run?.rows.find(row => row.role === selected));
   if (focus) {
     const target = display.querySelector(`[data-key="${CSS.escape(focus)}"]:not(:disabled)`) ??
-      display.querySelector(run ? '[data-action="previous"]:not(:disabled), .station' : '[data-action="attention"]');
+      display.querySelector(run ? '[data-action="previous"]:not(:disabled), .station' : '.stat[aria-pressed="true"]');
     target?.focus({ preventScroll: true });
   }
 }
@@ -192,9 +206,8 @@ display.addEventListener("click", event => {
     const signals = visibleSignals(), index = signals.findIndex(s => s.id === el.dataset.signal);
     selectSignal(signals[index], index - signalWindow(signals, anchor, slot).start);
   }
+  if (el.dataset.filter) filter = filter === el.dataset.filter ? "all" : el.dataset.filter;
   switch (el.dataset.action) {
-    case "all": filter = false; break;
-    case "attention": filter = !filter; break;
     case "only": only = !only; follow(); break;
     case "latest": follow(); if (!only) selected = ""; break;
     case "previous": step(-1); break;

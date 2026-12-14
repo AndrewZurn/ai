@@ -43,14 +43,18 @@ async function pluginHost(t, options = {}) {
   ]);
   const hook = domain => async (name, callback) => hooks.set(`${domain}:${name}`, callback);
   const register = registry => async callback => callback({ add: item => registry.set(item.name, item) });
+  const rpcContext = { error: (_, message) => { throw new Error(message); } };
+  let operator;
   const ctx = {
     location: { directory }, options,
-    rpc: { register: async (_, methods) => ({ events: { emit: async (_, event) => {
-      const context = { error: (_, message) => { throw new Error(message); } };
-      await methods.control({ runID: event.runID, action: "resume", protocolVersion: 3,
-        inboxesChecked: true, request: event.request, expectedBlockID: event.blockID,
-        expectedStopRevision: event.stopRevision }, context);
-    } } }) },
+    rpc: { register: async (_, methods) => {
+      operator = methods;
+      return { events: { emit: async (_, event) => {
+        await methods.control({ runID: event.runID, action: "resume", protocolVersion: 3,
+          inboxesChecked: true, request: event.request, expectedBlockID: event.blockID,
+          expectedStopRevision: event.stopRevision }, rpcContext);
+      } } };
+    } },
     storage: {
       get: async key => structuredClone(storage.get(key)),
       set: async (key, value) => storage.set(key, structuredClone(value)),
@@ -120,6 +124,7 @@ async function pluginHost(t, options = {}) {
       await recovered.promise;
     },
     command: (name, text = "") => commands.get(name).execute({ sessionID: root, prompt: { text } }),
+    verify: runID => operator.verify({ runID }, rpcContext),
     async tool(name, input, role = "orchestrator") {
       const { content } = await tools.get(`swarm_${name}`).execute(input, { sessionID: sessionID(role) });
       const result = JSON.parse(content);
@@ -528,11 +533,14 @@ test("slash enrollment, exhausted resume and reloads complete a two-round repair
   assert.equal(result.phase, "APPROVED");
   assert.deepEqual(result.requiredReviewers, [...reviewers, uiReviewer]);
   assert.equal(path.dirname(result.htmlReport.path), path.join(f.directory, ".swarms"));
-  assert.match(await fs.readFile(result.htmlReport.path, "utf8"), /Guard implementation review/);
+  const html = await fs.readFile(result.htmlReport.path, "utf8");
+  assert.match(html, /Guard implementation review/);
+  assert.match(html, /oc2-swarms verify &lt;run-id&gt;/);
   execFileSync("git", ["add", "-A"], { cwd: f.directory });
   await f.load();
   assert.equal((await f.tool("status", {})).phase, "APPROVED",
     "staging the owned report must preserve approval across reload");
+  assert.equal((await f.verify(f.active().id)).status, "matches");
   await f.tool("report_html", narrative);
   assert.deepEqual(f.opened, [result.htmlReport.path]);
   const completed = structuredClone(f.active());
@@ -551,15 +559,11 @@ test("slash enrollment, exhausted resume and reloads complete a two-round repair
   await f.hooks.get("tool:execute.before")({ tool: "subagent", sessionID: root });
   f.sessions.get(root).agent = "orchestrator";
   await fs.writeFile(file, "unreviewed change\n");
-  for (const [command, phase] of [
-    ["swarm-status", "BLOCKED"], ["swarm-resume", "BUILDING"], ["swarm-cancel", "CANCELLED"],
-  ]) {
-    await f.command(command);
-    assert.equal(f.active().phase, phase);
-    assert.deepEqual(JSON.parse(f.synthetics.at(-1).text), {
-      ...statusView(f.active()),
-      ...(command === "swarm-resume" ? { message: "Review rounds added: 1." } : {}),
-    });
-    assert(f.synthetics.at(-1).text.length < 6000);
-  }
+  await f.command("swarm-status");
+  assert.deepEqual(JSON.parse(f.synthetics.at(-1).text), statusView(completed));
+  assert(f.synthetics.at(-1).text.length < 6000);
+  const verification = await f.verify(completed.id);
+  assert.equal(verification.status, "changed");
+  assert(verification.changes.some(change => change.path === path.basename(file)));
+  assert.deepEqual(f.active(), completed);
 });

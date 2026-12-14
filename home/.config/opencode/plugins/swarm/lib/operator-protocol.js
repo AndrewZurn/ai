@@ -37,6 +37,18 @@ export const operatorDefinition = {
       input: { ...object({ request: string }), required: [] },
       output: snapshotSchema,
     },
+    verify: {
+      input: object({ runID: string }),
+      output: object({
+        runID: string, candidate: string,
+        status: { type: "string", enum: ["matches", "changed", "unverified"] },
+        changes: { type: "array", items: {
+          ...object({ kind: string, path: string }), required: ["kind"],
+        } },
+        reason: { type: ["string", "null"] },
+      }),
+      errors,
+    },
     control: {
       output: snapshotSchema,
       input: {

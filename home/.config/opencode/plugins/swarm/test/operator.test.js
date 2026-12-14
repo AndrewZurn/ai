@@ -60,6 +60,25 @@ test("operator controls reject stale IDs and forward the exact run and caller si
   assert.equal(typeof f.calls[0][2].operatorID, "string");
 });
 
+test("operator verification requires the exact approved run and forwards the caller signal", async () => {
+  const f = fixture();
+  const input = { runID: f.saved.id };
+  const signal = new AbortController().signal;
+  const context = { ...f.context, signal };
+  await assert.rejects(f.handlers.verify(input, context), /Only an approved run/);
+  f.saved.phase = "APPROVED";
+  f.saved.candidate = { id: "candidate_test" };
+  await assert.rejects(f.handlers.verify({ runID: "stale" }, context), /run changed/);
+  const result = { runID: input.runID, candidate: "candidate_test", status: "matches", changes: [], reason: null };
+  f.gate.verifyApproved = async (run, callerSignal) => {
+    assert.deepEqual(run, f.saved);
+    assert.equal(callerSignal, signal);
+    return result;
+  };
+  assert.deepEqual(await f.handlers.verify(input, context), result);
+  assert.equal(f.calls.length, 0);
+});
+
 test("an operator inspection can be aborted while storage is unavailable", async () => {
   const f = fixture();
   f.gate.ctx.storage.get = () => new Promise(() => {});

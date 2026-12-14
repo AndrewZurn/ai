@@ -827,10 +827,12 @@ test("test engineer preapproves local testing, not arbitrary shell commands or p
   for (const command of [
     "git status", "git status --short",
     "git diff --no-ext-diff --no-textconv --cached -- src/app.js",
+    "git grep", "git grep -n 'pipelineTest\\|pipelineIntegrationTest' -- build.gradle.kts",
     "git log --oneline -5", "git ls-files --others --exclude-standard",
     "git check-ignore coverage/report.json", "git rev-parse --show-toplevel",
     "mktemp -d", "node --test test/*.test.js",
     "sed", "sed -n '1,40p' file.txt",
+    "grep", "grep -n 'pipelineTest' build.gradle.kts", "grep -R -n -- 'pipelineTest' src",
     "sed -i.bak 's/before/after/g' /approved-temp/fixture.txt",
     "printf", "printf '%s\\n' result",
     "node -e 'console.log(1)'", "node /approved-temp/probe.mjs",

@@ -2672,24 +2672,47 @@ test("stale, duplicate, and malformed reports cannot corrupt the ledger", async 
   assert.equal(Object.keys(f.state().reports).length, 1);
 });
 
-test("an edit blocks pending approval and a new deletion revokes issued approval", async () => {
-  for (const approved of [false, true]) {
-    const f = fixture();
-    await reviewReady(f);
-    await approveReviewers(f, approved ? reviewers : reviewers.slice(0, 1));
-    if (approved) {
-      const manifest = f.state().candidate.manifest;
-      manifest.files[1] = { path: "untracked.test.js", kind: "deleted", mode: null, digest: "deleted" };
-      f.setSnapshot({ digest: "approved-file-deleted", manifest });
-    } else f.change();
-    const result = await f.tool("status", {});
-    assert.equal(result.phase, "BLOCKED");
-    assert.match(result.reason, /contents changed/);
-    if (approved) {
-      assert.deepEqual(result.candidateInvalidation.changes, [{ kind: "deleted", path: "untracked.test.js" }]);
-    }
-    await assert.rejects(f.tool("report", reportInput(f), reviewers[1]), /Stale dispatch/);
-  }
+test("an edit blocks pending approval", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  await approveReviewers(f, reviewers.slice(0, 1));
+  f.change();
+  const result = await f.tool("status", {});
+  assert.equal(result.phase, "BLOCKED");
+  assert.match(result.reason, /contents changed/);
+  await assert.rejects(f.tool("report", reportInput(f), reviewers[1]), /Stale dispatch/);
+});
+
+test("completed runs only fingerprint on demand and a timeout leaves the ledger intact", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  await approveReviewers(f);
+  const approved = f.state();
+  let calls = 0;
+  let signal;
+  f.restart({ operationTimeout: 20, snapshot: (_directory, _artifacts, options) => {
+    calls++;
+    signal = options.signal;
+    return new Promise(() => {});
+  } });
+  await f.gate.reconcile();
+  assert.deepEqual(await f.tool("status", {}), approved);
+  assert.equal(calls, 0);
+  const result = await f.gate.verifyApproved(approved);
+  assert.equal(calls, 1);
+  assert.equal(signal.aborted, true);
+  assert.equal(result.status, "unverified");
+  assert.match(result.reason, /fingerprint timed out after 20ms/);
+  assert.deepEqual(f.state(), approved);
+});
+
+test("an active review still blocks if its fingerprint times out", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  f.restart({ operationTimeout: 20, snapshot: () => new Promise(() => {}) });
+  const status = await f.tool("status", {});
+  assert.equal(status.phase, "BLOCKED");
+  assert.match(status.reason, /Candidate cannot be verified: Swarm candidate fingerprint timed out/);
 });
 
 for (const [phase, field] of [["REVIEWING", "head"], ["REPORTING", "index"]]) {
@@ -2707,21 +2730,23 @@ for (const [phase, field] of [["REVIEWING", "head"], ["REPORTING", "index"]]) {
   });
 }
 
-test("approved executable-mode changes still block after Git bookkeeping changes", async () => {
+test("explicit verification detects executable-mode changes despite Git bookkeeping changes", async () => {
   const f = fixture();
   await reviewReady(f);
   await approveReviewers(f);
+  const approved = f.state();
   const manifest = f.state().candidate.manifest;
   manifest.head = "new-head";
   manifest.index = "new-index";
   manifest.files[0].mode = 0o755;
   f.setSnapshot({ digest: "changed-mode-and-git", manifest });
-  const result = await f.tool("status", {});
-  assert.equal(result.phase, "BLOCKED");
-  assert.deepEqual(result.candidateInvalidation.changes, [{ kind: "mode", path: "code.js" }]);
+  const result = await f.gate.verifyApproved(approved);
+  assert.equal(result.status, "changed");
+  assert.deepEqual(result.changes, [{ kind: "mode", path: "code.js" }]);
+  assert.deepEqual(await f.tool("status", {}), approved);
 });
 
-test("approved legacy candidates without manifests still fail closed on fingerprint changes", async () => {
+test("explicit verification uses digest comparison for legacy candidates without manifests", async () => {
   const f = fixture();
   await reviewReady(f);
   await approveReviewers(f);
@@ -2730,7 +2755,29 @@ test("approved legacy candidates without manifests still fail closed on fingerpr
   f.data.set(f.gate.key, original);
   const manifest = { head: "new-head", index: "new-index", files: [] };
   f.setSnapshot({ digest: "different", manifest });
-  assert.equal((await f.tool("status", {})).phase, "BLOCKED");
+  assert.equal((await f.gate.verifyApproved(original)).status, "changed");
+  assert.equal((await f.tool("status", {})).phase, "APPROVED");
+});
+
+test("explicit verification caps reported differences and only marks actual omissions", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  await approveReviewers(f);
+  const approved = f.state();
+  const manifest = structuredClone(approved.candidate.manifest);
+  manifest.files.push(...Array.from({ length: 19 }, (_, index) => ({
+    path: `a-${index}.js`, kind: "file", mode: 0o644, digest: "added",
+  })));
+  manifest.files[0].mode = 0o755;
+  f.setSnapshot({ digest: "changed", manifest });
+  const exact = await f.gate.verifyApproved(approved);
+  assert.equal(exact.changes.length, 20);
+  assert.doesNotMatch(exact.reason, /omitted/);
+  manifest.files[0].digest = "new content";
+  f.setSnapshot({ digest: "changed again", manifest });
+  const truncated = await f.gate.verifyApproved(approved);
+  assert.deepEqual(truncated.changes, exact.changes);
+  assert.match(truncated.reason, /further changes omitted/);
 });
 
 test("candidate exclusions are pinned across recovery, resume, invalid edits and legacy runs", async t => {
@@ -2771,7 +2818,7 @@ test("candidate exclusions are pinned across recovery, resume, invalid edits and
   assert.deepEqual(calls.at(-1), ["**/dist/**"], "new enrollment uses the new config");
 });
 
-test("generated Playwright output preserves reviews and approval but source changes still block", async t => {
+test("explicit verification ignores enrolled Playwright output and detects source changes", async t => {
   const { root } = await gitRepo(t, "swarm-ignore-git-");
   await fs.writeFile(path.join(root, "code.js"), "source\n");
   const f = fixture({
@@ -2790,9 +2837,30 @@ test("generated Playwright output preserves reviews and approval but source chan
   await f.restart().reconcile();
   assert.equal(f.state().phase, "APPROVED");
   assert.equal(f.state().candidate.id, candidate);
+  const approved = f.state();
+  assert.equal((await f.gate.verifyApproved(approved)).status, "matches");
   await fs.writeFile(path.join(root, "code.js"), "changed source\n");
-  assert.equal((await f.tool("status", {})).phase, "BLOCKED");
-  assert(f.state().candidateInvalidation.changes.some(change => change.path === "code.js"));
+  const result = await f.gate.verifyApproved(approved);
+  assert.equal(result.status, "changed");
+  assert(result.changes.some(change => change.path === "code.js"));
+  assert.deepEqual(await f.tool("status", {}), approved);
+});
+
+test("explicit verification cannot match after a new nested Git checkout appears", async t => {
+  const { root } = await gitRepo(t, "swarm-nested-checkout-");
+  const f = fixture({ snapshot: (_directory, artifacts, options) => snapshot(root, artifacts, options) });
+  t.after(() => f.gate.close());
+  await reviewReady(f);
+  await approveReviewers(f);
+  const approved = f.state();
+  const nested = path.join(root, "nested");
+  await fs.mkdir(nested);
+  execFileSync("git", ["init", "-q"], { cwd: nested });
+  await fs.writeFile(path.join(nested, "code.js"), "new code\n");
+  const result = await f.gate.verifyApproved(approved);
+  assert.equal(result.status, "unverified");
+  assert.match(result.reason, /Cannot fingerprint directory\/submodule or special file: nested/);
+  assert.deepEqual(f.state(), approved);
 });
 
 test("approved real Git staging, commits and history changes preserve contents and detect hidden edits", async t => {
@@ -2825,14 +2893,16 @@ test("approved real Git staging, commits and history changes preserve contents a
     ["rm", "--cached", "--", "ignored.js"],
   ]) {
     git(...args);
-    assert.deepEqual(await f.tool("status", {}), approved, args.join(" "));
+    assert.equal((await f.gate.verifyApproved(approved)).status, "matches", args.join(" "));
   }
   await f.restart().reconcile();
   assert.deepEqual(f.state(), approved, "Git-only changes must survive reload without new review rounds");
   assert(!git("ls-files", "--cached", "--others", "--exclude-standard").toString().includes("ignored.js"));
   await fs.writeFile(path.join(root, "ignored.js"), "unreviewed edit hidden from git ls-files\n");
-  assert.equal((await f.tool("status", {})).phase, "BLOCKED");
-  assert(f.state().candidateInvalidation.changes.some(change => change.path === "ignored.js"));
+  const result = await f.gate.verifyApproved(approved);
+  assert.equal(result.status, "changed");
+  assert(result.changes.some(change => change.path === "ignored.js"));
+  assert.deepEqual(f.state(), approved);
 });
 
 for (const approvedKind of ["file", "directory"]) {
@@ -2863,14 +2933,42 @@ for (const approvedKind of ["file", "directory"]) {
     git("reset", "--mixed", "--quiet", "HEAD^");
     await assert.rejects(snapshot(root), /Unsafe parent|Cannot fingerprint directory/,
       "active reviews must keep rejecting index topology conflicts");
-    assert.deepEqual(await f.tool("status", {}), approved,
+    assert.equal((await f.gate.verifyApproved(approved)).status, "matches",
       "index-only topology conflicts must not change approved contents");
     await f.restart().reconcile();
     assert.deepEqual(f.state(), approved, "the original paths must survive reload");
     await fs.writeFile(path.join(root, approvedKind === "file" ? "src" : "src/addition.js"),
       "unreviewed change\n");
-    assert.equal((await f.tool("status", {})).phase, "BLOCKED",
+    assert.equal((await f.gate.verifyApproved(approved)).status, "changed",
       "normalizing the index must not conceal changed or additional working files");
+  });
+
+  test(`explicit verification detects when an approved ${approvedKind} is replaced`, async t => {
+    const { root, git } = await gitRepo(t, "swarm-replaced-topology-");
+    const source = path.join(root, "src");
+    const child = path.join(source, "index.js");
+    const writeSource = async kind => {
+      if (kind === "directory") await fs.mkdir(source);
+      await fs.writeFile(kind === "directory" ? child : source, "code\n");
+    };
+    await writeSource(approvedKind);
+    git("add", "-A");
+    git("commit", "-qm", "Approved topology");
+    const f = fixture({ snapshot: (_directory, artifacts, options) => snapshot(root, artifacts, options) });
+    t.after(() => f.gate.close());
+    await reviewReady(f);
+    await approveReviewers(f);
+    const approved = f.state();
+    await fs.rm(source, { recursive: true });
+    await writeSource(approvedKind === "file" ? "directory" : "file");
+    await assert.rejects(snapshot(root), /Unsafe parent directory|Cannot fingerprint directory/);
+    const result = await f.gate.verifyApproved(approved);
+    assert.equal(result.status, "changed");
+    const changes = approvedKind === "file"
+      ? [{ kind: "deleted", path: "src" }, { kind: "added", path: "src/index.js" }]
+      : [{ kind: "added", path: "src" }, { kind: "deleted", path: "src/index.js" }];
+    assert.deepEqual(result.changes, changes);
+    assert.deepEqual(f.state(), approved);
   });
 }
 

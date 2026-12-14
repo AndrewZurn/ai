@@ -50,6 +50,12 @@ export async function registerOperator(ctx, gate, definition) {
   };
   const registration = await ctx.rpc.register(definition, {
     inspect,
+    verify: handle(async (input, context) => {
+      const run = await read(context.signal);
+      requireThat(run?.id === input.runID, "The run changed; select the current run and retry.");
+      requireThat(run.phase === "APPROVED" && run.candidate, "Only an approved run can be verified.");
+      return gate.verifyApproved(run, context.signal);
+    }),
     prompt: handle((input, context) => gate.locked(async () => {
       const run = gate.run;
       requireThat(run?.id === input.runID && run.root === input.root &&

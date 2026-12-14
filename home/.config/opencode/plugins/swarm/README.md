@@ -237,7 +237,7 @@ credentials, downloads, package installs, or shared-service changes.
 /swarm-cancel
 ```
 
-- Status rechecks the candidate and prints authoritative state. On a mismatch,
+- Status rechecks active candidates and prints authoritative state. On a mismatch,
   it retains up to 20 path/type/mode/index/HEAD changes without storing file
   contents. Use `/swarm-status` for diagnostics; ordinary messages during
   active work remain requirement clarifications and can block the run. Status
@@ -316,8 +316,8 @@ credentials, downloads, package installs, or shared-service changes.
   plan, requirements, approvals, and workflow state unchanged. Their attached files
   and skills are not added to the run. They do not answer pending plan questions
   or request implementation changes; send those without a prefix. Existing
-  blockers remain blocked, and candidate file changes still invalidate approval
-  through the normal checks. The saved plan is not refreshed from disk.
+  blockers remain blocked, and the normal candidate checks continue until
+  approval. The saved plan is not refreshed from disk.
 - In `PLAN_REVIEW`/`CLARIFYING`, ordinary answers are recorded for the orchestrator
   and do not require resume. After implementation starts and before completion,
   new user prompts become clarifications and block the run,
@@ -326,9 +326,8 @@ credentials, downloads, package installs, or shared-service changes.
   conservatively counts as new input; use `/swarm-status` instead.
   After `APPROVED`, ordinary messages leave the completed run, requirements,
   and report unchanged. Start a new
-  `/swarm --plan <path>` for follow-up work. After `APPROVED`, staging, unstaging,
-  commits, and history changes preserve approval when reviewed file contents and
-  modes are unchanged. Candidate file changes can still invalidate approval.
+  `/swarm --plan <path>` for follow-up work. Use `oc2-swarms verify <run-id>` to
+  compare the current checkout with the approved candidate.
   Unprefixed messages received before approval still invalidate the run if their
   handling waits for report generation to finish.
 - Start a new `/swarm` explicitly after cancellation, approval, or a blocker if
@@ -865,19 +864,19 @@ contain task/code details: inspect them before sharing.
 During active review, only **untracked** reports and temporary files with durable
 controller provenance, matching filesystem identity, private permissions, and
 matching content hashes are excluded from candidate fingerprints. After
-`APPROVED`, staging or committing these unchanged artifacts also preserves
-approval. Artifacts already included in the reviewed candidate are never exempted
+`APPROVED`, explicit verification also excludes these unchanged artifacts after
+staging or committing them. Artifacts already included in the reviewed candidate are never exempted
 by this post-approval rule. A generated-looking filename alone does not establish
 ownership. Changed/replaced artifacts and other `.swarms` contents remain
 reviewed. Provenance persists across runs and plugin restarts, preventing
 reporting from invalidating its own candidate.
-Before checking a candidate, recovery removes recorded temporary files whose
+Before checking an active candidate, recovery removes recorded temporary files whose
 original filesystem identity and private permissions still match, including
 empty/partial files left by an interrupted write. Tracked files, previously
 approved paths, replaced files, and symlinks are preserved and remain subject
 to fingerprint checks.
-The plugin does not edit `.gitignore`. Reports are historical snapshots, not
-live approval indicators; later code/requirement changes can revoke approval.
+The plugin does not edit `.gitignore`. Reports are historical snapshots of
+the reviewed candidate; check the current checkout with `oc2-swarms verify`.
 
 On macOS, reports open in Safari so an HTML editor association cannot intercept
 them. Linux uses `xdg-open`; Windows uses its file-URL handler. Browser launching
@@ -1029,6 +1028,7 @@ It uses OpenCode's CLI discovery/authentication, not direct database access.
 oc2-swarms list                         # Active and blocked runs
 oc2-swarms list --all --json             # Include approved/cancelled records
 oc2-swarms inspect <run-or-session-id>
+oc2-swarms verify <run-or-session-id>     # Compare checkout with an approved candidate
 oc2-swarms interrupt <run-or-session-id>  # Pause and stop execution
 oc2-swarms resume <run-or-session-id>     # Explicitly continue a blocked run
 oc2-swarms cancel <run-or-session-id>     # End the run; preserve history/code
@@ -1041,6 +1041,10 @@ cancel, not session deletion or process termination. New work still requires
 and does not acquire the workflow queue or add synthetic messages/model turns.
 It shows run state, stop errors, participants and outstanding admissions, not
 task prompts, requirements or source contents.
+Verification is also read-only. It returns `matches` (exit 0), `changed`
+(exit 1), or `unverified` (exit 2), and does not change the run or report.
+Use `--timeout-seconds` to allow a slow checkout more time within the server's
+configured operation limit.
 `--help`, `help <command>` and `<command> --help` work without a running service
 and include examples, options, safety details and exit codes.
 
@@ -1059,7 +1063,7 @@ inspect the errors, then explicitly retry interrupt/cancel. This includes
 undelivered user input, not only plugin messages; history and code are not deleted.
 
 The plugin registers authenticated `swarm-operator` RPC methods (`inspect`,
-`control`, `confirm`) during setup without storage reads. Operator controls do not
+`verify`, `control`, `confirm`) during setup without storage reads. Operator controls do not
 depend on an agent turn. Cancel/interrupt preemption is bound to the exact saved
 run ID; a stale caller cannot abort another run's enrollment. Inspection remains
 available while the workflow queue is busy, unless the service or storage itself
@@ -1134,12 +1138,12 @@ metered by this plugin; the round/deadline limits bound workflow turns, not cost
   Generated HTML artifacts use the narrow exception described above.
 - From candidate submission through reporting, any HEAD, index, or candidate
   file change blocks the run.
-  After `APPROVED`, only file content, mode, type, or path changes invalidate it;
-  Git-only changes do not. Reviewed paths remain checked even if subsequently
-  untracked or ignored, and committing an approved deletion is allowed.
-  The original candidate ID, Git fingerprints, reviewer evidence, and HTML remain
-  unchanged: approval follows the reviewed contents, not a new commit's history
-  or staged version. Legacy candidates without per-file manifests stay strict.
+  After `APPROVED`, verification is on demand. It compares file content, mode,
+  type, and path; Git-only changes do not affect the result. Reviewed paths are
+  checked even if subsequently untracked or ignored, and committing an approved
+  deletion is allowed. Legacy candidates without per-file manifests still need
+  a matching digest. Verification preserves the original candidate, reviewer
+  evidence, and HTML.
 - Candidate submissions retain content-free per-path fingerprints and HEAD/index
   identities. Invalidation records a bounded comparison for status and the block
   reason. It identifies observed changes, not which session or process caused
@@ -1148,8 +1152,8 @@ metered by this plugin; the round/deadline limits bound workflow turns, not cost
   and external symlink targets are **outside** candidate identity. Make required
   specifications/tests tracked or non-ignored. This is not a reproducible build
   or a defense against a hostile process changing files between checks.
-- Fingerprints are rechecked on submissions, status, relevant filesystem/session
-  events, and recovery sweeps. An external change revokes approval when detected.
+- Active candidates are rechecked on submissions, status, relevant
+  filesystem/session events, and recovery sweeps.
 - Run one controller per canonical checkout on one OpenCode service. This is
   not a distributed lock across independent servers. Other applications or
   ordinary Build sessions are not prevented from changing that checkout;
@@ -1178,8 +1182,7 @@ metered by this plugin; the round/deadline limits bound workflow turns, not cost
   Plugin registrations and ordinary shell access are not a security boundary
   against malicious users or plugins.
 - Switching the primary session back to Build releases workflow-only tool
-  restrictions. Historical status remains readable, and the saved candidate can
-  still be invalidated by later changes.
+  restrictions. Historical status remains readable.
 - Original user context and attachments go to all participants using their
   configured providers. Existing profile provider allowlists are unchanged.
   Requirements and review evidence persist in OpenCode's local plugin storage.
@@ -1232,5 +1235,5 @@ the test engineer (`playwright`) and UI design (`ui-browser`), specification rev
 receives their completed evidence afterward, and all four approvals are required.
 Confirm the orchestrator generates the HTML in `.swarms`, the browser opens, and status
 then becomes `APPROVED` with `htmlReport.path`. Add a non-ignored source file and
-confirm status becomes `BLOCKED`. Do not use
+confirm status stays `APPROVED` and `oc2-swarms verify` reports a change. Do not use
 production data or a valuable dirty checkout for the first live run.

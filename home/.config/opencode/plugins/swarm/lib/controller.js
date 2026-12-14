@@ -55,16 +55,16 @@ function snapshotChanges(previous, current, contentOnly = false) {
       if (old.kind !== next.kind || old.digest !== next.digest)
         changes.push({ kind: "content", path: file });
     }
-    if (changes.length >= maxMismatchPaths) break;
+    if (changes.length > maxMismatchPaths) break;
   }
   return changes;
 }
 
 function mismatchSummary(changes) {
   if (!changes.length) return "File-level details are unavailable.";
-  const summary = changes.map(change =>
+  const summary = changes.slice(0, maxMismatchPaths).map(change =>
     change.path ? `${change.kind}: ${change.path}` : `${change.kind} changed`);
-  return `${summary.join("; ")}${changes.length === maxMismatchPaths ? "; further changes omitted" : ""}`;
+  return `${summary.join("; ")}${changes.length > maxMismatchPaths ? "; further changes omitted" : ""}`;
 }
 
 export class SwarmController {
@@ -149,7 +149,6 @@ export class SwarmController {
     const artifacts = await this.artifacts();
     if (artifacts.some(entry => entry.kind === "temporary")) {
       const protectedPaths = await trackedFiles(directory);
-      for (const file of options.reviewedPaths ?? []) protectedPaths.add(file);
       await recoverReportTemps(directory, {
         artifacts, tracked: protectedPaths,
         record: entry => this.recordArtifact(entry),
@@ -778,21 +777,12 @@ export class SwarmController {
 
   async checkCandidate() {
     if (!this.run?.candidate ||
-      !["HANDOFF", "SELECTING", "REVIEWING", "REVIEW_HANDOFF", "TRIAGING", "REPORTING", "APPROVED"].includes(this.run.phase)) return;
+      !["HANDOFF", "SELECTING", "REVIEWING", "REVIEW_HANDOFF", "TRIAGING", "REPORTING"].includes(this.run.phase)) return;
     try {
-      const approved = this.run.phase === "APPROVED";
       const expected = this.run.phase === "TRIAGING" ? this.run.triageRequest : this.run.candidate;
-      const reviewedPaths = approved
-        ? expected.manifest?.files?.map(file => file.path) ?? expected.files ?? [] : [];
-      const current = await this.fingerprint(this.directory, {
-        reviewedPaths, approved,
-      });
-      const changes = snapshotChanges(expected.manifest, current.manifest, approved);
-      // Preserve the original review provenance. Only completed approvals may
-      // ignore Git bookkeeping; legacy candidates without manifests stay strict.
-      const sameContents = approved && expected.manifest?.files && current.manifest?.files &&
-        changes.length === 0;
-      if (current.digest !== expected.digest && !sameContents) {
+      const current = await this.fingerprint(this.directory);
+      if (current.digest !== expected.digest) {
+        const changes = snapshotChanges(expected.manifest, current.manifest);
         this.run.candidateInvalidation = {
           at: this.now(), expected: expected.digest, actual: current.digest,
           changes: changes.slice(0, maxMismatchPaths),
@@ -803,6 +793,32 @@ export class SwarmController {
       }
     } catch (error) {
       await this.block(`Candidate cannot be verified: ${error.message}`);
+    }
+  }
+
+  async verifyApproved(run, signal) {
+    const expected = run.candidate;
+    const result = { runID: run.id, candidate: expected.id, changes: [], reason: null };
+    try {
+      const current = await this.runtime.wait("candidate fingerprint", async workSignal => {
+        // Read the artifact ledger without running report recovery or writing to it.
+        const artifacts = await this.ctx.storage.get(`${this.key}/artifacts`, { signal: workSignal }) ?? [];
+        return this.snapshot(this.directory, artifacts, {
+          approved: true,
+          reviewedPaths: expected.manifest?.files?.map(file => file.path) ?? expected.files ?? [],
+          candidateIgnore: run.candidateIgnore ?? [],
+          signal: workSignal,
+        });
+      }, undefined, signal);
+      const changes = snapshotChanges(expected.manifest, current.manifest, true);
+      // Legacy candidates without file manifests must match the original digest.
+      const sameContents = expected.manifest?.files && current.manifest?.files && changes.length === 0;
+      if (current.digest === expected.digest || sameContents) return { ...result, status: "matches" };
+      return {
+        ...result, status: "changed", changes: changes.slice(0, maxMismatchPaths), reason: mismatchSummary(changes),
+      };
+    } catch (error) {
+      return { ...result, status: "unverified", reason: error.message };
     }
   }
 

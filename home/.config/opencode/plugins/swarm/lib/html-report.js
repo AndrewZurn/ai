@@ -41,9 +41,12 @@ export function renderExecutiveSummary(run, narrative) {
     ].map(([label, value]) => `<li><strong>${escape(label)}:</strong> ${escape(value)}</li>`).join("")}</ul>`);
 }
 
-export function renderReport(run, narrative) {
+export function renderReport(run, narrative, { legacyApprovalText = false } = {}) {
   const required = requiredReviewers(run);
   requireThat(approvedReviews(run), "HTML completion reports require all required matching approvals and no open findings.");
+  const approvalText = legacyApprovalText
+    ? "This is a point-in-time record for the candidate above, not a live approval indicator. Later code or requirement changes can invalidate workflow approval."
+    : "This report is a point-in-time record of approval for the candidate above. Use <code>oc2-swarms verify &lt;run-id&gt;</code> to check whether the current checkout still matches.";
   const executiveSummary = renderExecutiveSummary(run, narrative);
   const triages = historyByPhase(run, "TRIAGED");
   const cards = [
@@ -146,7 +149,7 @@ ${run.plan ? section("Plan review and clarifications",
         (entry.answers ?? []).map(answer => fields([
           ["Question", answer.question], ["Answer", answer.answer],
         ])).join("")}</article>`).join("")) : ""}
-${section("Limitations", pre(narrative.limitations) + "<p>This is a point-in-time record for the candidate above, not a live approval indicator. Later code or requirement changes can invalidate workflow approval. Review and finite testing do not prove the absence of defects. Evidence is reported by the named agents, not independently certified by this renderer.</p>")}
+${section("Limitations", pre(narrative.limitations) + `<p>${approvalText} Review and finite testing do not prove the absence of defects. Evidence is reported by the named agents, not independently certified by this renderer.</p>`)}
 </main>
 </body>
 </html>
@@ -189,7 +192,7 @@ async function sameFile(file, content, recorded) {
       "An existing report is not private (0600); refusing to accept it.");
     requireThat(matchesIdentity(recorded.identity, stat),
     "An existing report no longer matches its recorded identity.");
-    requireThat(await handle.readFile("utf8") === content,
+    requireThat((await handle.readFile()).equals(Buffer.from(content, "utf8")),
       "An existing report has different contents; refusing to overwrite it.");
   } finally {
     await handle.close();
@@ -200,7 +203,7 @@ export async function writeReport(run, narrative, provenance) {
   requireThat(provenance && Array.isArray(provenance.artifacts) &&
     typeof provenance.record === "function", "Report publication requires controller provenance.");
   const filename = reportFilename(run);
-  const content = renderReport(run, narrative);
+  let content = renderReport(run, narrative);
   const root = await fs.realpath(run.directory);
   const directory = path.join(root, ".swarms");
   await fs.mkdir(directory, { mode: 0o700 }).catch(error => {
@@ -214,10 +217,9 @@ export async function writeReport(run, narrative, provenance) {
   const handle = await fs.open(temporary, "wx", 0o600);
   const relative = file => path.relative(root, file).split(path.sep).join("/");
   const [destFile, tempFile] = [relative(destination), relative(temporary)];
-  const digest = sha256(content);
   const owned = provenance.artifacts.find(entry => entry.file === destFile && entry.kind === "report");
   const artifact = {
-    file: destFile, kind: "report", identity: identity(await handle.stat()), sha256: digest,
+    file: destFile, kind: "report", identity: identity(await handle.stat()), sha256: sha256(content),
   };
   try {
     try {
@@ -235,6 +237,11 @@ export async function writeReport(run, narrative, provenance) {
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
       requireThat(owned, "An existing report is not a recorded swarm artifact.");
+      // Publication may have completed before an upgrade saved the approval.
+      if (owned.sha256 !== artifact.sha256) {
+        const previous = renderReport(run, narrative, { legacyApprovalText: true });
+        if (sha256(previous) === owned.sha256) content = previous;
+      }
       await sameFile(destination, content, owned);
     }
   } finally {
@@ -245,6 +252,6 @@ export async function writeReport(run, narrative, provenance) {
   }
   return {
     path: destination, candidate: run.candidate.id,
-    sha256: digest, bytes: Buffer.byteLength(content), created: run.reportRequest.created,
+    sha256: sha256(content), bytes: Buffer.byteLength(content), created: run.reportRequest.created,
   };
 }

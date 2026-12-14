@@ -33,6 +33,10 @@ function fixture() {
       .filter(([, s]) => s.time.busy > (s.time.idle ?? 0)).map(([id]) => [id, { type: "running" }])) };
     if (endpoint.startsWith("/api/rpc/")) {
       if (options.directory === "/empty") return { output: null };
+      if (endpoint.endsWith("/verify")) {
+        assert.deepEqual(options.data.input, { runID: saved.runID });
+        return { output: { runID: saved.runID, candidate: "candidate_test", ...saved.verification } };
+      }
       if (endpoint.endsWith("/control")) {
         assert.equal(options.data.input.runID, saved.runID);
         const action = options.data.input.action;
@@ -109,6 +113,38 @@ test("no arguments lists loaded swarms without sending a model turn or mutation"
   assert(rows[0].sessions.every(s => s.modelSource === "session"));
   assert(!f.calls.some(c => c.endpoint.includes("/message?")));
   assert(f.calls.every(c => c.method === "get" || c.endpoint.endsWith("/inspect")));
+});
+
+test("verify reports the checkout result without changing the approved run", async () => {
+  const f = fixture();
+  const args = ["verify", "run_test", "--directory", "/repo"];
+  await assert.rejects(f.invoke(args), /Only an approved run/);
+  f.saved.phase = "APPROVED";
+  for (const [status, reason, exit] of [
+    ["matches", null, 0],
+    ["changed", "content: code.js", 1],
+    ["unverified", "Fingerprint timed out.", 2],
+  ]) {
+    f.saved.verification = { status, reason, changes: [] };
+    assert.equal(await f.invoke([...args, "--json"]), exit);
+    assert.deepEqual(JSON.parse(f.lines.at(-1)), {
+      runID: "run_test", candidate: "candidate_test", ...f.saved.verification,
+    });
+  }
+  f.failures.add("/api/rpc/swarm-operator/verify");
+  assert.equal(await f.invoke(args), 2);
+  assert.deepEqual(f.lines.slice(-2), ["Could not verify the checkout.", "simulated API failure"]);
+  f.failures.add("/api/rpc/swarm-operator/inspect");
+  for (const lookupArgs of [args, ["verify", "run_test"]]) {
+    assert.equal(await f.invoke([...lookupArgs, "--json"]), 2);
+    const result = JSON.parse(f.lines.at(-1));
+    assert.equal(result.status, "unverified");
+    assert.equal(result.runID, null);
+  }
+  f.failures.delete("/api/rpc/swarm-operator/inspect");
+  await assert.rejects(f.invoke(["verify", "run_missing", "--directory", "/repo"]), /not the current swarm/);
+  assert.equal(f.saved.phase, "APPROVED");
+  assert(f.calls.every(call => call.method === "get" || /\/(inspect|verify)$/.test(call.endpoint)));
 });
 
 test("a new client rejects an old server before creating a stop fence or sending native mutations", async () => {
