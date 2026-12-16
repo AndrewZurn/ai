@@ -2,6 +2,7 @@
   "description": "OpenCode Go and local inference",
   "allowed_providers": [
     "opencode-go",
+    "openai",
     "mlx",
     "local-llama",
     "ollama",
