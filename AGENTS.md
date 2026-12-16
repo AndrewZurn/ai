@@ -38,6 +38,8 @@ Use the scripts below as the primary validation mechanisms.
   - `node --test home/.config/opencode/plugins/openai-usage/test/*.test.js`
 - Test the mandatory swarm plugin without providers or downloads:
   - `node --test home/.config/opencode/plugins/swarm/test/*.test.js`
+- Test the microVM spike preflight and synthetic fixture without a VM or downloads:
+  - `node --test scripts/agent-sandbox/spike/*.test.mjs`
 
 ### Single-Test Equivalents
 
