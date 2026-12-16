@@ -1,0 +1,20 @@
+plugins {
+    id 'java'
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.testcontainers:testcontainers:1.21.3'
+}
+
+test {
+    inputs.property('redisImage', providers.environmentVariable('SPIKE_REDIS_RUN_IMAGE'))
+    testLogging {
+        events 'passed', 'failed'
+        showStandardStreams = true
+    }
+}

@@ -1,0 +1,5 @@
+services:
+  redis:
+    image: ${SPIKE_REDIS_RUN_IMAGE:?Run through containers.sh}
+    pull_policy: never
+    network_mode: none

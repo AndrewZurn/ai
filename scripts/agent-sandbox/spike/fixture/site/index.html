@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>MicroVM browser probe</title>
+<h1>MicroVM browser probe</h1>
+<button type="button">Run check</button>
+<p role="status">Waiting for check</p>
+<script>
+  document.querySelector("button").addEventListener("click", () => {
+    document.querySelector("[role=status]").textContent = "Guest click confirmed";
+  });
+</script>
+</html>

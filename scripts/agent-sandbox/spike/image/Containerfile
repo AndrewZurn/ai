@@ -1,0 +1,31 @@
+ARG BASE
+FROM ${BASE} AS toolchain
+
+# Keep apt signature checks; only disable expiry of the dated Release files.
+# Node's bundled CAs also work on slim images that omit system certificates.
+RUN node -e 'console.log(require("node:tls").rootCertificates.join("\n"))' > /tmp/build-ca.pem \
+ && rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources \
+ && printf '%s\n' \
+    'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261210T000000Z/ trixie main' \
+    'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261210T000000Z/ trixie-security main' \
+    > /etc/apt/sources.list \
+ && apt-get -o Acquire::https::CaInfo=/tmp/build-ca.pem update \
+ && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::CaInfo=/tmp/build-ca.pem install -y --no-install-recommends \
+    bash ca-certificates chromium chromium-sandbox coreutils curl \
+    docker.io docker-cli docker-compose git iproute2 iptables \
+    openjdk-21-jdk-headless procps python3 tar util-linux \
+ && docker compose version \
+ && command -v dockerd \
+ && dpkg-query -W > /usr/local/share/spike-packages.txt \
+ && rm -rf /var/lib/apt/lists/* /tmp/build-ca.pem
+
+FROM toolchain AS browser-offline
+WORKDIR /opt/spike-browser
+COPY package.json package-lock.json ./
+RUN npm ci --cache /opt/spike-npm-cache --ignore-scripts --omit=optional --no-audit --no-fund \
+ && rm -rf node_modules \
+ && npm ci --offline --cache /opt/spike-npm-cache --ignore-scripts --omit=optional --no-audit --no-fund \
+ && test -f node_modules/@playwright/mcp/cli.js \
+ && rm -rf node_modules \
+ && chown -R node:node /opt/spike-npm-cache
+WORKDIR /
