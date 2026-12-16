@@ -207,6 +207,18 @@ When native V2 LSP support ships, recheck its configuration and lifecycle
 requirements, then verify diagnostics in real Gradle/Maven projects before
 treating the integration as active.
 
+#### Preview a local web app on another device
+
+From the app's OpenCode project location, run `/preview` or `/preview /settings`.
+Open the returned HTTPS URL on a device connected to the tailnet. This mode
+requires connected Tailscale with HTTPS Serve enabled. To test from a device
+on the same Wi-Fi without Tailscale, run `/preview --lan /settings` and open the
+returned HTTP URL. If the machine has several LAN addresses, provide
+`--lan-ip <address>` with `--lan`.
+
+Use `/preview stop` from the same location when finished. The preview runs
+independently of the OpenCode turn and uses a separate Tailscale port.
+
 #### Add a profile
 
 1. Copy `config/opencode/profiles/personal.json` to a new `<name>.json`.

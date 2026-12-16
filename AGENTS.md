@@ -30,6 +30,8 @@ Use the scripts below as the primary validation mechanisms.
   - `bash scripts/test-links.sh`
 - Test OpenCode profiles and the launcher in isolated temporary homes:
   - `node --test scripts/opencode-profile.test.mjs`
+- Test the OpenCode preview command without Tailscale (LAN cases need a private IPv4 address):
+  - `node --test scripts/opencode-preview.test.mjs`
 - Test the swarm operator utility and web monitor without a live service:
   - `node --test scripts/opencode/*.test.mjs`
 - Test the OpenCode Go usage plugin with Node's built-in runner:
