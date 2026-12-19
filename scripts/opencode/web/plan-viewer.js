@@ -1,3 +1,5 @@
+import { authFetch } from "/auth.js";
+
 const dialog = document.createElement("dialog");
 dialog.className = "plan-viewer";
 dialog.setAttribute("aria-labelledby", "plan-heading");
@@ -26,17 +28,22 @@ async function markdown() {
   return renderer;
 }
 
+function clearPlan() {
+  controller?.abort();
+  article.replaceChildren();
+  dialog.querySelector(".path").textContent = "";
+  status.textContent = "";
+}
 dialog.querySelector("button").onclick = () => dialog.close();
 export function closePlan() {
-  if (!dialog.open) return;
-  controller?.abort();
-  dialog.close();
+  if (dialog.open) dialog.close();
+  clearPlan();
 }
 window.addEventListener("hashchange", closePlan);
 dialog.addEventListener("close", () => {
-  controller?.abort();
-  article.replaceChildren();
-  document.querySelector('[data-key="plan"]')?.focus({ preventScroll: true });
+  clearPlan();
+  if (!document.querySelector("#display")?.inert)
+    document.querySelector('[data-key="plan"]')?.focus({ preventScroll: true });
 });
 
 export async function openPlan(run) {
@@ -48,7 +55,8 @@ export async function openPlan(run) {
   dialog.showModal();
   try {
     const query = new URLSearchParams({ root: run.root, id: run.id });
-    const [response, parser] = await Promise.all([fetch(`/plan?${query}`, { signal }), markdown()]);
+    const [response, parser] = await Promise.all([authFetch(`/plan?${query}`, { signal }), markdown()]);
+    if (signal.aborted || !dialog.open) return;
     if (!response.ok) throw new Error("Plan unavailable");
     const plan = await response.json();
     if (signal.aborted || !dialog.open) return;

@@ -153,6 +153,15 @@ dialog input,dialog select,dialog textarea { display:block; width:100%; backgrou
 dialog textarea { min-height:74px }
 dialog .toolbar { padding:12px 0 0; border:0 }
 dialog .dialog-close { margin-inline-start:auto }
+.auth-dialog { width:min(400px,94vw) }
+.auth-dialog h2 { margin:6px 0 4px; font-size:20px }
+.auth-dialog [type=submit] { background:#a98bff; border-color:transparent; color:#110c25; font-weight:650; width:100% }
+.auth-dialog [type=submit]:enabled:hover { background:#c3adff; color:#110c25 }
+.auth-dialog .retry-sign-out { width:100%; border-color:var(--amber); color:var(--amber) }
+.auth-dialog .retry-sign-out:enabled:hover { border-color:var(--amber); color:white }
+.auth-dialog [role=status] { min-height:1.5em; margin:8px 0 0; color:var(--red); font-size:13px }
+.auth-dialog [role=status].pending { color:var(--soft) }
+.mast .sign-out { font-size:12px; padding:5px 11px; border-radius:20px }
 :is(.plan-viewer,.output-viewer) { width:min(850px,94vw); padding:0 }
 :is(.plan-viewer,.output-viewer)[open] { display:flex; flex-direction:column }
 :is(.plan-viewer,.output-viewer) header { display:flex; justify-content:space-between; align-items:center; gap:16px; padding:16px 24px; border-bottom:1px solid var(--line) }
@@ -193,6 +202,7 @@ footer { display:flex; justify-content:space-between; gap:10px; border-top:1px s
   .brand { font-size:17px; gap:8px }
   .mark { width:28px }
   #link { font-size:10px; padding:4px 9px }
+  .mast .sign-out { font-size:11px; padding:4px 9px }
   .instrument { display:none }
   .planet,.fleet-hero::before { width:min(62vw,290px); right:max(-12%,-54px); top:47px }
   .planet { mask-image:radial-gradient(ellipse 24% 50% at 57% 50%,black 76%,transparent) }

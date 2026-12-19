@@ -10,6 +10,7 @@ import { discover, parallel } from "./opencode-swarms.mjs";
 import { isPlanForm, pendingRequests, readDeckPageSet } from "../../home/.config/opencode/plugins/swarm/lib/deck-client.js";
 import { stateLabel } from "../../home/.config/opencode/plugins/swarm/lib/deck-display.js";
 import { controlState, manageRun, replyToRequest, requestDetails } from "./swarm-web-actions.mjs";
+import { createAuth, resolveLanCredentials, selectLanHost } from "./swarm-web-auth.mjs";
 import { toolSynopsis } from "./tool-synopsis.mjs";
 
 const execute = promisify(execFile);
@@ -18,6 +19,7 @@ const assets = new Map([
   ["/mark.svg", ["./web/mark.svg", "image/svg+xml"]],
   ["/monitor.css", ["./web/monitor.css", "text/css"]],
   ["/monitor.js", ["./web/monitor.js", "text/javascript"]],
+  ["/auth.js", ["./web/auth.js", "text/javascript"]],
   ["/agent-feed.js", ["./web/agent-feed.js", "text/javascript"]],
   ["/agent-outputs.js", ["./web/agent-outputs.js", "text/javascript"]],
   ["/operator.js", ["./web/operator.js", "text/javascript"]],
@@ -357,53 +359,126 @@ export function observeService(notify) {
   return () => { stopped = true; clearTimeout(retry); child?.kill(); };
 }
 
-export function monitorServer(data, observe = observeService) {
+async function readJsonBody(req, maxBytes) {
+  let length = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    length += chunk.length;
+    if (length > maxBytes) return { error: 413 };
+    chunks.push(chunk);
+  }
+  let input;
+  try { input = JSON.parse(Buffer.concat(chunks)); }
+  catch { return { error: 400 }; }
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { error: 400 };
+  return { input };
+}
+
+export function monitorServer(data, observe = observeService, options = {}) {
+  const auth = options.auth ? createAuth(options.auth, { now: options.now, deriveKey: options.deriveKey }) : null;
   const clients = new Set();
   let stop, connected = false;
   const send = (res, message) => res.write(`data: ${JSON.stringify(message)}\n\n`);
+  function closeSessionStreams(sessionKey) {
+    for (const client of [...clients]) {
+      if (client.sessionKey !== sessionKey) continue;
+      clients.delete(client);
+      client.res.end();
+    }
+    if (!clients.size) { stop?.(); stop = null; connected = false; }
+  }
   const server = createServer(async (req, res) => {
-    const host = `127.0.0.1:${server.address().port}`;
+    const address = server.address();
+    const host = address.family === "IPv6" ? `[${address.address}]:${address.port}` : `${address.address}:${address.port}`;
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'");
-    const end = (status, type, body) => res.writeHead(status, { "Content-Type": `${type}; charset=utf-8` }).end(body);
+    res.setHeader("Content-Security-Policy",
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'");
+    const end = (status, type, body, extraHeaders = {}) =>
+      res.writeHead(status, { "Content-Type": `${type}; charset=utf-8`, ...extraHeaders }).end(body);
     if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== `http://${host}`) ||
-        req.headers["sec-fetch-site"] === "cross-site") return end(403, "text/plain", "Local access only");
+        req.headers["sec-fetch-site"] === "cross-site")
+      return end(403, "text/plain", auth ? "Dashboard access only" : "Local access only");
     try {
       const url = new URL(req.url, `http://${host}`);
-      if (req.method === "POST" && url.pathname === "/action") {
-        if (req.headers.origin !== `http://${host}` || req.headers["x-swarm-action"] !== "confirm" ||
-            req.headers["content-type"] !== "application/json") return end(403, "text/plain", "Local dashboard only");
-        let length = 0;
-        const chunks = [];
-        for await (const chunk of req) {
-          length += chunk.length;
-          if (length > 65536) return end(413, "text/plain", "Action is too large.");
-          chunks.push(chunk);
-        }
-        let input;
-        try { input = JSON.parse(Buffer.concat(chunks)); }
-        catch { return end(400, "text/plain", "Invalid action"); }
-        if (!input || typeof input !== "object") return end(400, "text/plain", "Invalid action");
-        try { return end(200, "application/json", JSON.stringify(await data.act(input))); }
-        catch (error) { return end(409, "application/json", JSON.stringify({ message: error.message.slice(0, 600) })); }
+      if (url.pathname === "/auth/status") {
+        if (req.method !== "GET") return end(405, "text/plain", "Method not allowed");
+        if (!auth) return end(200, "application/json", JSON.stringify({ required: false, authenticated: true }));
+        const sessionKey = auth.sessionFor(req);
+        return end(200, "application/json", JSON.stringify(sessionKey
+          ? { required: true, authenticated: true, username: auth.username }
+          : { required: true, authenticated: false }));
       }
-      if (req.method !== "GET") return end(405, "text/plain", "Method not allowed");
-      if (assets.has(url.pathname)) {
+      if (url.pathname === "/auth/login") {
+        if (!auth) return end(404, "text/plain", "Not found");
+        if (req.method !== "POST") return end(405, "text/plain", "Method not allowed");
+        if (req.headers.origin !== `http://${host}` || req.headers["x-swarm-action"] !== "confirm" ||
+            req.headers["content-type"] !== "application/json")
+          return end(403, "text/plain", "Dashboard access only");
+        const parsed = await readJsonBody(req, 4096);
+        if (parsed.error === 413) return end(413, "application/json", JSON.stringify({ message: "Sign-in request is too large." }));
+        if (parsed.error) return end(400, "application/json", JSON.stringify({ message: "Invalid sign-in request." }));
+        const result = await auth.login(req, parsed.input.username, parsed.input.password, closeSessionStreams);
+        if (!result.ok) {
+          return end(result.status, "application/json", JSON.stringify({ message: result.message }),
+            result.retryAfter ? { "Retry-After": String(result.retryAfter) } : {});
+        }
+        return end(200, "application/json", JSON.stringify({
+          authenticated: true, username: result.username, proof: result.proof,
+        }), { "Set-Cookie": result.cookie });
+      }
+      if (url.pathname === "/auth/logout") {
+        if (!auth) return end(404, "text/plain", "Not found");
+        if (req.method !== "POST") return end(405, "text/plain", "Method not allowed");
+        if (req.headers.origin !== `http://${host}` || req.headers["x-swarm-action"] !== "confirm")
+          return end(403, "text/plain", "Dashboard access only");
+        const result = auth.logout(req, closeSessionStreams);
+        if (!result.ok) return end(result.status, "application/json", JSON.stringify({ message: result.message }));
+        return end(200, "application/json", JSON.stringify({ authenticated: false }), { "Set-Cookie": result.cookie });
+      }
+      if (req.method === "GET" && assets.has(url.pathname)) {
         const [file, type] = assets.get(url.pathname);
         return end(200, type, await readFile(new URL(file, import.meta.url)));
       }
+      if (req.method === "POST" && url.pathname === "/action") {
+        if (req.headers.origin !== `http://${host}` || req.headers["x-swarm-action"] !== "confirm" ||
+            req.headers["content-type"] !== "application/json")
+          return end(403, "text/plain", auth ? "Dashboard access only" : "Local dashboard only");
+        const sessionKey = auth ? auth.sessionFor(req) : null;
+        if (auth && !sessionKey)
+          return end(401, "application/json", JSON.stringify({ message: "Sign in required." }));
+        const parsed = await readJsonBody(req, 65536);
+        if (parsed.error === 413) return end(413, "text/plain", "Action is too large.");
+        if (parsed.error) return end(400, "text/plain", "Invalid action");
+        if (auth && !auth.isActive(sessionKey))
+          return end(401, "application/json", JSON.stringify({ message: "Sign in required." }));
+        try { return end(200, "application/json", JSON.stringify(await data.act(parsed.input))); }
+        catch (error) { return end(409, "application/json", JSON.stringify({ message: error.message.slice(0, 600) })); }
+      }
+      if (req.method !== "GET") return end(405, "text/plain", "Method not allowed");
+      const sessionKey = auth ? auth.sessionFor(req) : null;
+      if (auth && !sessionKey)
+        return end(401, "application/json", JSON.stringify({ message: "Sign in required." }));
       if (url.pathname === "/events") {
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        clients.add(res);
+        const client = { res, sessionKey };
+        clients.add(client);
         send(res, { type: connected ? "connected" : "offline" });
         stop ??= observe(message => {
           if (message.type !== "refresh" || message.membershipChanged) data.resetHistory?.();
           if (message.type !== "refresh") connected = message.type === "connected";
-          for (const client of clients) send(client, message);
+          for (const current of [...clients]) {
+            if (auth && !auth.isActive(current.sessionKey)) {
+              clients.delete(current);
+              current.res.end();
+              continue;
+            }
+            send(current.res, message);
+          }
+          if (!clients.size) { stop?.(); stop = null; connected = false; }
         });
         res.on("close", () => {
-          clients.delete(res);
+          clients.delete(client);
           if (!clients.size) { stop?.(); stop = null; connected = false; }
         });
         return;
@@ -432,13 +507,30 @@ export function monitorServer(data, observe = observeService) {
   return server;
 }
 
-export async function launchMonitor(api, isRepository, output) {
-  const server = monitorServer(monitorData(api, isRepository));
-  server.listen(43117, "127.0.0.1");
+export async function launchMonitor(api, isRepository, output, options = {}) {
+  const bindHost = options.lan ? selectLanHost(options.lanIP, options.interfaces) : "127.0.0.1";
+  const auth = options.lan ? await resolveLanCredentials({
+    username: options.username,
+    env: options.env,
+    stdin: options.stdin,
+    stderr: options.stderr,
+  }) : null;
+  const server = monitorServer(monitorData(api, isRepository), options.observe ?? observeService, { auth });
+  const port = options.port ?? 43117;
+  server.listen(port, bindHost);
   await once(server, "listening");
-  const url = "http://127.0.0.1:43117/";
-  output(`Swarm Command: ${url} · Ctrl+C to stop`);
-  execFile(process.platform === "darwin" ? "open" : "xdg-open", [url], error => {
-    if (error) output(`Open ${url} in your browser.`);
-  });
+  const actualPort = server.address().port;
+  const url = `http://${bindHost}:${actualPort}/`;
+  if (auth) {
+    output(`Swarm Command (LAN): ${url} · Sign in as "${auth.username}" · Ctrl+C to stop`);
+    output("LAN sign-in is enabled (plain HTTP on your local network only).");
+  } else {
+    output(`Swarm Command: ${url} · Ctrl+C to stop`);
+  }
+  if (options.openBrowser !== false) {
+    execFile(process.platform === "darwin" ? "open" : "xdg-open", [url], error => {
+      if (error) output(`Open ${url} in your browser.`);
+    });
+  }
+  return server;
 }

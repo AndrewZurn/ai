@@ -1,3 +1,5 @@
+import { authFetch } from "/auth.js";
+
 const dialog = document.createElement("dialog");
 dialog.className = "output-viewer";
 dialog.setAttribute("aria-labelledby", "outputs-heading");
@@ -30,7 +32,8 @@ async function load() {
   if (!visibleContent) status.textContent = "Reading latest output…";
   try {
     const query = new URLSearchParams({ root: run.root, id: run.id, role: row.role, session: row.sessionID });
-    const response = await fetch(`/output?${query}`, { signal });
+    const response = await authFetch(`/output?${query}`, { signal });
+    if (signal.aborted || !dialog.open) return;
     if (!response.ok) throw new Error();
     const output = await response.json();
     if (signal.aborted) return;
@@ -79,17 +82,29 @@ export function syncOutputs(next, preferred = select.value) {
   if (key !== version) { version = key; void load(); }
 }
 
+function clearOutputs() {
+  controller?.abort();
+  sections.replaceChildren();
+  select.replaceChildren();
+  dialog.querySelector(".stage").textContent = "";
+  status.textContent = "";
+  run = version = visibleSession = visibleContent = null;
+}
+
 export function openOutputs(current, preferred) {
   dialog.showModal();
   syncOutputs(current, preferred);
+}
+export function closeOutputs() {
+  if (dialog.open) dialog.close();
+  clearOutputs();
 }
 select.onchange = () => syncOutputs(run);
 dialog.querySelector("header button").onclick = () => dialog.close();
 dialog.querySelector(".output-controls button").onclick = load;
 window.addEventListener("hashchange", () => { if (dialog.open) dialog.close(); });
 dialog.addEventListener("close", () => {
-  controller?.abort();
-  sections.replaceChildren();
-  run = version = visibleSession = visibleContent = null;
-  document.querySelector('[data-key="outputs"]')?.focus({ preventScroll: true });
+  clearOutputs();
+  if (!document.querySelector("#display")?.inert)
+    document.querySelector('[data-key="outputs"]')?.focus({ preventScroll: true });
 });

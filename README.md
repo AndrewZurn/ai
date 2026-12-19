@@ -386,6 +386,7 @@ For operator recovery without an agent, use the terminal utility:
 oc2-swarms list
 oc2-swarms list --all
 oc2-swarms web
+oc2-swarms web --lan
 oc2-swarms inspect <run-or-session-id>
 oc2-swarms interrupt <run-or-session-id>
 oc2-swarms resume <run-or-session-id>
@@ -394,6 +395,17 @@ oc2-swarms help interrupt
 ```
 
 `oc2-swarms web` opens **Swarm Command** on <http://127.0.0.1:43117>.
+To open it from another device on the same local network, run `oc2-swarms web --lan`
+(add `--lan-ip <IPv4>` if the machine has several private LAN addresses, and optional
+`--username <name>`). LAN mode binds only to the selected RFC1918 private IPv4
+address and always requires a username and password via an in-app sign-in popup.
+Credentials come from `--username` (or `OPENCODE_SWARMS_WEB_USER`) and an interactive
+hidden terminal password prompt (or `OPENCODE_SWARMS_WEB_PASSWORD`). All telemetry,
+live events, and operator controls stay blocked until sign-in sets both an `HttpOnly`,
+`SameSite=Strict` session cookie and an origin-scoped session proof (`X-Swarm-Session`),
+preventing other HTTP services on the same LAN IP (such as `/preview --lan` apps) from
+reusing the cookie. Use **Sign out** in the header to lock the browser session and revoke
+it on the server. LAN mode uses plain HTTP on the local network; use it only on a trusted LAN.
 Leave the command running while you watch; Ctrl+C stops the monitor. Filter the
 fleet by **Needs attention**, **In progress**, or **Finished**. Select **Tracked
 runs** to show the full fleet. Open a run to see its agent orbit.

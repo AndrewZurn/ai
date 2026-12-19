@@ -1,8 +1,23 @@
+import { authFetch } from "/auth.js";
+
 const dialog = document.createElement("dialog");
 document.body.append(dialog);
 let sending = false;
 dialog.addEventListener("cancel", event => { if (sending) event.preventDefault(); });
+dialog.addEventListener("close", () => { dialog.replaceChildren(); });
 window.addEventListener("hashchange", () => { if (dialog.open && !sending) dialog.close(); });
+export function closeOperator() {
+  if (dialog.open) dialog.close();
+  dialog.replaceChildren();
+}
+function submissionID() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 const node = (tag, text) => {
   const el = document.createElement(tag);
   if (text !== undefined) el.textContent = text;
@@ -142,7 +157,7 @@ export function openOperator(run, action, request, onChange) {
   } else {
     base.expected = run.controls;
     if (action === "prompt") {
-      base.submission = crypto.randomUUID();
+      base.submission = submissionID();
       form.append(node("p", "The orchestrator receives this message. Side questions leave requirements unchanged. " +
         "Updating requirements after implementation starts invalidates the candidate and blocks the run until you resume."));
       values = fieldsEditor(form, [
@@ -183,20 +198,24 @@ export function openOperator(run, action, request, onChange) {
     form.inert = true;
     result.textContent = "Sending…";
     try {
-      const response = await fetch("/action", { method: "POST",
+      const response = await authFetch("/action", { method: "POST",
         headers: { "Content-Type": "application/json", "X-Swarm-Action": "confirm" },
         body: JSON.stringify({ ...base, ...values(event.submitter?.value) }) });
+      if (!dialog.open) return;
       const reply = await response.json();
       if (!response.ok) throw new Error(reply.message ?? "Action failed.");
       dialog.close();
       onChange(reply.message);
     } catch (error) {
+      if (!dialog.open) return;
       result.textContent = error.message || "Could not confirm the action. Check the run before retrying.";
       if (action === "prompt") {
         try {
-          const fleet = await fetch("/fleet");
+          const fleet = await authFetch("/fleet");
+          if (!dialog.open) return;
           if (fleet.ok) {
-            const response = await fetch(`/run?${new URLSearchParams({ root: run.root, id: run.id })}`);
+            const response = await authFetch(`/run?${new URLSearchParams({ root: run.root, id: run.id })}`);
+            if (!dialog.open) return;
             const current = response.ok ? await response.json() : null;
             if (current?.controls && !["APPROVED", "CANCELLED"].includes(current.phase) &&
                 JSON.stringify(current.controls) !== JSON.stringify(base.expected)) {

@@ -1,8 +1,9 @@
+import { PROOF_KEY, authFetch, checkAuth, requireSignIn, signOut } from "/auth.js";
 import { signalWindow, signature } from "/deck-display.js";
 import { mountAgentFeed } from "/agent-feed.js";
-import { openOperator } from "/operator.js";
+import { closeOperator, openOperator } from "/operator.js";
 import { closePlan, openPlan } from "/plan-viewer.js";
-import { openOutputs, syncOutputs } from "/agent-outputs.js";
+import { closeOutputs, openOutputs, syncOutputs } from "/agent-outputs.js";
 
 const display = document.querySelector("#display");
 const link = document.querySelector("#link");
@@ -33,6 +34,8 @@ let filter = "all", selected = "", only = false, anchor = null, slot = 0;
 let seen = null, pulse = null, pulseTimer, lastConfirmed = null;
 let rendered = "";
 let receipt = "";
+let authRequired = false, locked = false, reauthenticating = false, checkingSession = false;
+let streamController = null, pollTimer = null, refreshTimer = null, signOutButton = null;
 
 function fleetRow(row) {
   const latest = row.latest;
@@ -152,6 +155,7 @@ function detailView() {
 }
 
 function render() {
+  if (locked) return;
   const focus = document.activeElement?.dataset.key;
   const live = online && fresh;
   link.className = live ? "live" : "";
@@ -228,25 +232,27 @@ display.addEventListener("keydown", event => {
 });
 
 async function json(path) {
-  const res = await fetch(path);
+  const res = await authFetch(path);
+  if (res.status === 401) throw new Error("Unauthorized");
   if (res.status === 404) return null;
   if (!res.ok) throw new Error("Telemetry unavailable");
   return res.json();
 }
 async function refresh(discovery = false) {
+  if (locked) return;
   needFleet ||= discovery;
   queued = true;
   if (busy) return;
   busy = true;
   try {
-    while (queued) {
+    while (queued && !locked) {
       queued = false;
       const epoch = generation, connection = connectionEpoch, params = route();
       try {
         if (needFleet || !params.has("root")) {
           needFleet = false;
           const data = await json("/fleet");
-          if (epoch !== generation) continue;
+          if (locked || epoch !== generation) continue;
           const previous = new Map(fleet.map(r => [r.directory, r]));
           fleet = data.map(row => {
             const old = previous.get(row.directory);
@@ -257,7 +263,7 @@ async function refresh(discovery = false) {
         }
         if (params.has("root")) {
           const next = await json(`/run?${params}`);
-          if (epoch !== generation) continue;
+          if (locked || epoch !== generation) continue;
           const latest = next?.latest;
           if (run && latest && !run.signals.some(s => s.id === latest.id)) {
             pulse = latest; clearTimeout(pulseTimer);
@@ -273,7 +279,7 @@ async function refresh(discovery = false) {
         fresh = connection === connectionEpoch;
         lastConfirmed = Date.now();
       } catch {
-        if (epoch !== generation) continue;
+        if (locked || epoch !== generation) continue;
         fresh = false; needFleet = true;
       }
       render();
@@ -281,22 +287,183 @@ async function refresh(discovery = false) {
   } finally { busy = false; }
 }
 function navigate() {
+  if (locked) return;
   generation++; clearSelection(); selected = route().get("role") ?? ""; run = null; missing = false;
   fresh = false; lastConfirmed = null; pulse = null; receipt = ""; render(); void refresh(true);
 }
-window.addEventListener("hashchange", navigate);
-const events = new EventSource("/events");
-function offline() { online = false; fresh = false; needFleet = true; render(); }
-events.onerror = offline;
-let refreshTimer;
-events.onmessage = ({ data }) => {
-  const event = JSON.parse(data);
-  if (event.type === "offline") return offline();
-  if (event.type === "connected") {
-    connectionEpoch++; online = true; fresh = false; render(); void refresh(true); return;
+function stopLive() {
+  streamController?.abort(); streamController = null;
+  clearInterval(pollTimer); pollTimer = null;
+  clearTimeout(refreshTimer); refreshTimer = null;
+  clearTimeout(pulseTimer); pulseTimer = null;
+  mountAgentFeed(null);
+  closePlan();
+  closeOutputs();
+  closeOperator();
+}
+function lockDisplay(message = "Sign in to open Swarm Command.") {
+  locked = true;
+  generation++;
+  stopLive();
+  fleet = []; run = null; missing = false; loaded = false;
+  online = false; fresh = false; lastConfirmed = null; pulse = null; receipt = "";
+  clearSelection();
+  if (signOutButton) signOutButton.hidden = true;
+  link.className = "";
+  link.textContent = "LOCKED";
+  display.classList.add("stale");
+  display.inert = true;
+  display.innerHTML = rendered = `<h1>Sign in required</h1><p class="muted">${esc(message)}</p>`;
+}
+function mountSignOut() {
+  if (!signOutButton) {
+    signOutButton = document.createElement("button");
+    signOutButton.type = "button";
+    signOutButton.className = "sign-out";
+    signOutButton.textContent = "Sign out";
+    signOutButton.onclick = async () => {
+      signOutButton.disabled = true;
+      lockDisplay("Signing out…");
+      try {
+        await signOut();
+        void unlockFlow("Signed out.", { statusTone: "info" });
+      } catch (error) {
+        const detail = (error.message || "Could not confirm sign-out on the server.").replace(/([^.!?])$/, "$1.");
+        void unlockFlow(
+          `${detail} Reloading may restore access until sign-out succeeds.`,
+          { retrySignOut: true },
+        );
+      } finally {
+        signOutButton.disabled = false;
+      }
+    };
+    document.querySelector(".mast .wrap")?.append(signOutButton);
   }
-  if (run && ((event.directory && event.directory !== run.directory) || (event.root && event.root !== run.root))) return;
-  if (!refreshTimer) refreshTimer = setTimeout(() => { refreshTimer = null; void refresh(); }, 200);
-};
-setInterval(() => void refresh(true), 15000);
-navigate();
+  signOutButton.hidden = false;
+}
+async function verifySession() {
+  if (!authRequired || locked || checkingSession) return;
+  checkingSession = true;
+  try {
+    const status = await checkAuth();
+    if (!status.stale && status.required && !status.authenticated) void unlockFlow("Session ended. Sign in again.");
+  } catch { /* Keep the offline state until the server returns. */ }
+  finally { checkingSession = false; }
+}
+async function unlockFlow(message = "", options = {}) {
+  if (reauthenticating) return;
+  reauthenticating = true;
+  lockDisplay();
+  try {
+    await requireSignIn(message, options);
+  } finally {
+    reauthenticating = false;
+  }
+  locked = false;
+  display.inert = false;
+  rendered = "";
+  if (authRequired) mountSignOut();
+  startLive();
+}
+function waitAbortable(ms, signal) {
+  return new Promise(resolve => {
+    if (signal.aborted) { resolve(); return; }
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+async function streamEvents(onMessage, onOffline, signal) {
+  while (!signal.aborted) {
+    try {
+      const response = await authFetch("/events", {
+        headers: { Accept: "text/event-stream" },
+        signal,
+      });
+      if (response.status === 401) {
+        if (locked) return;
+        // Stale proof was replaced by a newer login in another tab; retry with current proof.
+        await waitAbortable(250, signal);
+        continue;
+      }
+      if (!response.ok || !response.body) throw new Error("Stream unavailable");
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+        for (const raw of lines) {
+          const line = raw.replace(/\r$/, "");
+          if (!line.startsWith("data:")) continue;
+          try { onMessage(JSON.parse(line.slice(5))); } catch {}
+        }
+      }
+    } catch {
+      if (signal.aborted) return;
+    }
+    if (signal.aborted) return;
+    onOffline();
+    await waitAbortable(2500, signal);
+  }
+}
+function startLive() {
+  if (locked) return;
+  stopLive();
+  streamController = new AbortController();
+  function offline() {
+    if (locked) return;
+    online = false; fresh = false; needFleet = true; render();
+    if (authRequired) void verifySession();
+  }
+  void streamEvents(event => {
+    if (locked) return;
+    if (event.type === "offline") return offline();
+    if (event.type === "connected") {
+      connectionEpoch++; online = true; fresh = false; render(); void refresh(true); return;
+    }
+    if (run && ((event.directory && event.directory !== run.directory) || (event.root && event.root !== run.root))) return;
+    if (!refreshTimer) refreshTimer = setTimeout(() => { refreshTimer = null; void refresh(); }, 200);
+  }, offline, streamController.signal);
+  pollTimer = setInterval(() => void refresh(true), 15000);
+  navigate();
+}
+window.addEventListener("hashchange", navigate);
+window.addEventListener("swarm-unauthorized", () => {
+  if (authRequired && !reauthenticating) void unlockFlow("Session ended. Sign in again.");
+});
+window.addEventListener("storage", event => {
+  if (authRequired && event.key === PROOF_KEY && !event.newValue && !reauthenticating)
+    void unlockFlow("Signed out.", { statusTone: "info" });
+});
+async function boot() {
+  display.inert = true;
+  try {
+    let status = await checkAuth();
+    if (status.stale) status = await checkAuth();
+    authRequired = Boolean(status.required);
+    if (authRequired) {
+      const label = document.querySelector(".instrument");
+      if (label) label.textContent = "LAN telemetry";
+      if (!status.authenticated) {
+        await unlockFlow();
+        return;
+      }
+      mountSignOut();
+    }
+    display.inert = false;
+    startLive();
+  } catch {
+    display.inert = false;
+    link.className = "";
+    link.textContent = "OFFLINE";
+    display.innerHTML = rendered = '<h1>Connection error</h1><p class="muted">Could not verify Swarm Command status. Reload the page to retry.</p>';
+  }
+}
+void boot();

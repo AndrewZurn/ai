@@ -1,19 +1,40 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
-import { argumentsFor } from "./opencode-swarms.mjs";
-import { monitorData, monitorServer } from "./swarm-web.mjs";
+import { argumentsFor, helpFor } from "./opencode-swarms.mjs";
+import { launchMonitor, monitorData, monitorServer } from "./swarm-web.mjs";
 import { controlState, manageRun, replyToRequest } from "./swarm-web-actions.mjs";
+import { createAuth, lanAddresses, resolveLanCredentials, selectLanHost } from "./swarm-web-auth.mjs";
 import { toolSynopsis } from "./tool-synopsis.mjs";
 
 test("web is untargeted and its help does not need service access", () => {
   assert.equal(argumentsFor(["web"]).action, "web");
   assert.equal(argumentsFor(["help", "web"]).helpAction, "web");
-  for (const args of [["ses_x"], ["--json"], ["--directory", "/tmp"], ["--all"]])
-    assert.throws(() => argumentsFor(["web", ...args]));
+  assert.deepEqual(
+    { lan: argumentsFor(["web", "--lan"]).lan, lanIP: argumentsFor(["web", "--lan"]).lanIP },
+    { lan: true, lanIP: undefined }
+  );
+  const lan = argumentsFor(["web", "--lan", "--lan-ip", "192.168.1.25", "--username", "admin"]);
+  assert.equal(lan.action, "web");
+  assert.equal(lan.lan, true);
+  assert.equal(lan.lanIP, "192.168.1.25");
+  assert.equal(lan.username, "admin");
+  const help = helpFor("web");
+  assert.match(help, /--lan-ip/);
+  assert.match(help, /--username/);
+  assert.match(help, /OPENCODE_SWARMS_WEB_PASSWORD/);
+  for (const args of [
+    ["ses_x"], ["--json"], ["--directory", "/tmp"], ["--all"],
+    ["--lan-ip", "192.168.1.25"], ["--username", "admin"],
+    ["--lan", "--lan-ip", "not-an-ip"], ["--lan", "--username", "   "],
+    ["--lan", "--username", "bad\nname"], ["--lan", "--lan-ip"], ["--lan", "--username"],
+  ]) assert.throws(() => argumentsFor(["web", ...args]));
+  assert.throws(() => argumentsFor(["list", "--lan"]), /only valid for web/);
 });
 
 test("fleet and detail use scoped deck data and live requests without leaking the operator ledger", async () => {
@@ -286,8 +307,11 @@ test("loopback server scopes writes to explicit local dashboard actions and shar
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const get = (route, init) => fetch(base + route, init);
-  for (const file of ["/", "/mark.svg", "/monitor.css", "/monitor.js", "/deck-display.js", "/agent-feed.js", "/operator.js"])
+  for (const file of ["/", "/mark.svg", "/monitor.css", "/monitor.js", "/auth.js", "/deck-display.js", "/agent-feed.js", "/operator.js"])
     assert.equal((await get(file)).status, 200);
+  assert.deepEqual(await (await get("/auth/status")).json(), { required: false, authenticated: true });
+  assert.equal((await get("/auth/login", { method: "POST" })).status, 404);
+  assert.equal((await get("/auth/logout", { method: "POST" })).status, 404);
   assert.deepEqual(await (await get("/fleet")).json(), []);
   assert.equal((await get("/run?root=missing")).status, 404);
   assert.equal((await get("/api/session")).status, 404);
@@ -306,4 +330,427 @@ test("loopback server scopes writes to explicit local dashboard actions and shar
   assert.equal(first.headers.get("Content-Type"), "text/event-stream");
   abort.abort();
   await released.promise;
+});
+
+test("LAN host selection binds only to local private IPv4 interfaces", () => {
+  const single = {
+    lo0: [{ family: "IPv4", internal: true, address: "127.0.0.1" }],
+    en0: [
+      { family: "IPv6", internal: false, address: "fe80::1" },
+      { family: "IPv4", internal: false, address: "192.168.1.42" },
+    ],
+    utun0: [{ family: "IPv4", internal: false, address: "100.64.0.10" }],
+  };
+  assert.deepEqual(lanAddresses(single), [{ name: "en0", address: "192.168.1.42" }]);
+  assert.equal(selectLanHost(undefined, single), "192.168.1.42");
+  assert.equal(selectLanHost("192.168.1.42", single), "192.168.1.42");
+  assert.throws(() => selectLanHost("100.64.0.10", single), /not a local private IPv4 interface/);
+  assert.throws(() => selectLanHost("127.0.0.1", single), /not a local private IPv4 interface/);
+
+  const multi = {
+    en0: [{ family: "IPv4", internal: false, address: "192.168.1.42" }],
+    bridge100: [{ family: "IPv4", internal: false, address: "172.16.0.5" }],
+  };
+  assert.throws(() => selectLanHost(undefined, multi), /Select a local LAN address with --lan-ip/);
+  assert.equal(selectLanHost("172.16.0.5", multi), "172.16.0.5");
+  assert.throws(() => selectLanHost(undefined, { lo0: single.lo0 }), /No private LAN IPv4 address/);
+});
+
+test("LAN credentials support env vars, non-TTY validation, and hidden interactive TTY prompts", async () => {
+  const fromEnv = await resolveLanCredentials({
+    username: "cli-user",
+    env: { OPENCODE_SWARMS_WEB_USER: "env-user", OPENCODE_SWARMS_WEB_PASSWORD: "  secret password  " },
+    stdin: { isTTY: false },
+    stderr: { isTTY: false },
+  });
+  assert.deepEqual(fromEnv, { username: "cli-user", password: "  secret password  " });
+
+  await assert.rejects(resolveLanCredentials({
+    env: {},
+    stdin: { isTTY: false },
+    stderr: { isTTY: false },
+  }), /LAN mode requires credentials/);
+
+  for (const badPassword of ["", "pass\n", "pass\r", "line1\r\nline2", "has\0nul"]) {
+    await assert.rejects(resolveLanCredentials({
+      env: { OPENCODE_SWARMS_WEB_USER: "admin", OPENCODE_SWARMS_WEB_PASSWORD: badPassword },
+      stdin: { isTTY: false },
+      stderr: { isTTY: false },
+    }), /LAN password/);
+  }
+
+  function mockTty() {
+    const stdin = new PassThrough();
+    stdin.isTTY = true;
+    stdin.isRaw = false;
+    const rawTransitions = [];
+    stdin.setRawMode = value => {
+      stdin.isRaw = value;
+      rawTransitions.push(value);
+    };
+    const chunks = [];
+    const stderr = { isTTY: true, write: chunk => { chunks.push(String(chunk)); } };
+    return { stdin, stderr, chunks, rawTransitions };
+  }
+
+  const interactive = mockTty();
+  const promptPromise = resolveLanCredentials({
+    env: {},
+    stdin: interactive.stdin,
+    stderr: interactive.stderr,
+    defaultUsername: "andrew",
+  });
+  interactive.stdin.write("\n");
+  await new Promise(resolve => setImmediate(resolve));
+  interactive.stdin.write("ab\x7f\x1b[Acd!\r");
+  const credentials = await promptPromise;
+  assert.deepEqual(credentials, { username: "andrew", password: "acd!" });
+  assert.equal(interactive.stdin.isRaw, false);
+  assert.deepEqual(interactive.rawTransitions.slice(-2), [true, false]);
+  assert(!interactive.chunks.join("").includes("acd!"), "password must never echo to stderr");
+
+  // Multibyte UTF-8 characters split across stream chunks must decode without corruption.
+  const utf8Tty = mockTty();
+  const utf8Promise = resolveLanCredentials({
+    username: "admin",
+    env: {},
+    stdin: utf8Tty.stdin,
+    stderr: utf8Tty.stderr,
+  });
+  const encoded = Buffer.from("café🔑\r", "utf8");
+  for (let i = 0; i < encoded.length; i++) utf8Tty.stdin.write(encoded.subarray(i, i + 1));
+  assert.deepEqual(await utf8Promise, { username: "admin", password: "café🔑" });
+  assert.equal(utf8Tty.stdin.isRaw, false);
+
+  const cancelled = mockTty();
+  const cancelPromise = resolveLanCredentials({
+    username: "admin",
+    env: {},
+    stdin: cancelled.stdin,
+    stderr: cancelled.stderr,
+  });
+  cancelled.stdin.write("par\x03");
+  await assert.rejects(cancelPromise, /cancelled/);
+  assert.equal(cancelled.stdin.isRaw, false);
+});
+
+test("login throttling bounds concurrent verification per IP and globally and releases reservations", async () => {
+  const gates = [];
+  const auth = createAuth(
+    { username: "operator", password: "secret" },
+    {
+      deriveKey: () => {
+        const gate = Promise.withResolvers();
+        gates.push(gate);
+        return gate.promise;
+      },
+    },
+  );
+  const reqFor = ip => ({ headers: {}, socket: { remoteAddress: ip } });
+
+  // Same IP: second concurrent login is rejected immediately without entering deriveKey.
+  const first = auth.login(reqFor("192.168.1.10"), "operator", "wrong");
+  assert.equal(gates.length, 1);
+  const sameIpBlocked = await auth.login(reqFor("192.168.1.10"), "operator", "wrong");
+  assert.equal(sameIpBlocked.status, 429);
+  assert.equal(gates.length, 1);
+
+  // Distinct IPs: up to 4 concurrent verifications globally; 5th is rejected immediately.
+  const others = [
+    auth.login(reqFor("192.168.1.11"), "operator", "wrong"),
+    auth.login(reqFor("192.168.1.12"), "operator", "wrong"),
+    auth.login(reqFor("192.168.1.13"), "operator", "wrong"),
+  ];
+  assert.equal(gates.length, 4);
+  const globalBlocked = await auth.login(reqFor("192.168.1.14"), "operator", "wrong");
+  assert.equal(globalBlocked.status, 429);
+  assert.equal(gates.length, 4);
+
+  // Rejecting one deriveKey still releases its reservation in finally.
+  gates[0].reject(new Error("simulated scrypt error"));
+  await assert.rejects(first, /simulated scrypt error/);
+  for (const gate of gates.slice(1)) gate.resolve(Buffer.alloc(32));
+  await Promise.all(others);
+
+  // After reservations release, the first IP can invoke deriveKey again.
+  const retry = auth.login(reqFor("192.168.1.10"), "operator", "wrong");
+  assert.equal(gates.length, 5);
+  gates[4].resolve(Buffer.alloc(32));
+  assert.equal((await retry).status, 401);
+});
+
+test("authenticated monitorServer requires both cookie and origin-scoped proof, enforces rate limits, and rechecks session before actions", async t => {
+  let currentTime = 1_000_000;
+  let notify, observers = 0, fleetCalls = 0, actCalls = 0;
+  let released = Promise.withResolvers();
+  const server = monitorServer(
+    {
+      fleet: async () => { fleetCalls++; return [{ id: "run_1", directory: "/repo" }]; },
+      detail: async () => ({ id: "run_1" }),
+      plan: async () => ({ content: "# Plan", source: "enrollment" }),
+      activity: async () => ({ entries: [], stats: {} }),
+      act: async input => { actCalls++; return { ok: true, action: input.action }; },
+    },
+    emit => {
+      notify = emit;
+      observers++;
+      emit({ type: "connected" });
+      return () => released.resolve();
+    },
+    { auth: { username: "operator", password: "correct horse" }, now: () => currentTime },
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const port = server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  const req = (route, init) => fetch(base + route, init);
+  const sessionHeaders = (cookie, proof, extra = {}) => ({
+    ...(cookie && { Cookie: cookie }),
+    ...(proof && { "X-Swarm-Session": proof }),
+    ...extra,
+  });
+  const postHeaders = (cookie, proof, extra = {}) => sessionHeaders(cookie, proof, {
+    Origin: base,
+    "X-Swarm-Action": "confirm",
+    "Content-Type": "application/json",
+    ...extra,
+  });
+
+  // Public shell assets and status load without leaking username or telemetry.
+  assert.equal((await req("/")).status, 200);
+  assert.equal((await req("/auth.js")).status, 200);
+  assert.deepEqual(await (await req("/auth/status")).json(), { required: true, authenticated: false });
+
+  // Every protected endpoint rejects unauthenticated requests without touching data or observe.
+  const protectedGets = ["/fleet", "/run?root=r&id=1", "/plan?root=r&id=1", "/activity?root=r&id=1&role=builder&session=s", "/output?root=r&id=1&role=builder&session=s", "/events"];
+  for (const route of protectedGets) {
+    assert.equal((await req(route)).status, 401, `${route} must require sign-in`);
+  }
+  assert.equal((await req("/action", { method: "POST", headers: postHeaders(), body: JSON.stringify({ action: "interrupt" }) })).status, 401);
+  assert.equal(fleetCalls, 0);
+  assert.equal(actCalls, 0);
+  assert.equal(observers, 0);
+
+  // CSRF headers are still enforced on auth endpoints.
+  assert.equal((await req("/auth/login", { method: "POST", body: "{}" })).status, 403);
+  assert.equal((await req("/auth/login", {
+    method: "POST",
+    headers: { Origin: "https://evil.example", "X-Swarm-Action": "confirm", "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "operator", password: "correct horse" }),
+  })).status, 403);
+  assert.equal((await req("/auth/status", { headers: { "Sec-Fetch-Site": "cross-site" } })).status, 403);
+
+  // Five failed logins trigger rate-limit lockout even for valid credentials.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const failed = await req("/auth/login", {
+      method: "POST",
+      headers: postHeaders(),
+      body: JSON.stringify({ username: "operator", password: "wrong" }),
+    });
+    assert.equal(failed.status, 401);
+  }
+  const locked = await req("/auth/login", {
+    method: "POST",
+    headers: postHeaders(),
+    body: JSON.stringify({ username: "operator", password: "correct horse" }),
+  });
+  assert.equal(locked.status, 429);
+  assert(Number(locked.headers.get("retry-after")) >= 1);
+
+  // After lockout expires, valid login issues an HttpOnly cookie AND an origin-scoped proof.
+  currentTime += 31_000;
+  const login = await req("/auth/login", {
+    method: "POST",
+    headers: postHeaders(),
+    body: JSON.stringify({ username: "operator", password: "correct horse" }),
+  });
+  assert.equal(login.status, 200);
+  const loginBody = await login.json();
+  assert.equal(loginBody.authenticated, true);
+  assert.equal(loginBody.username, "operator");
+  assert.match(loginBody.proof, /^[0-9a-f]{64}$/);
+  const setCookie = login.headers.get("set-cookie");
+  assert.match(setCookie, /^swarm_session=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=\/$/);
+  const cookie = setCookie.split(";")[0];
+  const proof = loginBody.proof;
+
+  // Parameterize missing cookie, missing proof, and mismatched proof across all protected endpoints.
+  const wrongProof = "0".repeat(64);
+  for (const [label, headers, actionHeaders] of [
+    ["cookie without proof", { Cookie: cookie }, postHeaders(cookie)],
+    ["proof without cookie", { "X-Swarm-Session": proof }, postHeaders(undefined, proof)],
+    ["cookie with wrong proof", sessionHeaders(cookie, wrongProof), postHeaders(cookie, wrongProof)],
+  ]) {
+    assert.deepEqual(await (await req("/auth/status", { headers })).json(),
+      { required: true, authenticated: false }, `/auth/status must reject ${label}`);
+    for (const route of protectedGets) {
+      assert.equal((await req(route, { headers })).status, 401, `${route} must reject ${label}`);
+    }
+    assert.equal((await req("/action", {
+      method: "POST", headers: actionHeaders, body: JSON.stringify({ action: "resume" }),
+    })).status, 401, `/action must reject ${label}`);
+  }
+  for (const logoutHeaders of [
+    { Origin: base, "X-Swarm-Action": "confirm", Cookie: cookie },
+    sessionHeaders(cookie, wrongProof, { Origin: base, "X-Swarm-Action": "confirm" }),
+  ]) {
+    assert.equal((await req("/auth/logout", { method: "POST", headers: logoutHeaders })).status, 401);
+  }
+
+  // Valid cookie + matching proof unlocks telemetry, actions, and SSE.
+  assert.deepEqual(await (await req("/auth/status", { headers: sessionHeaders(cookie, proof) })).json(),
+    { required: true, authenticated: true, username: "operator" });
+  assert.equal((await (await req("/fleet", { headers: sessionHeaders(cookie, proof) })).json())[0].id, "run_1");
+  const acted = await req("/action", {
+    method: "POST",
+    headers: postHeaders(cookie, proof),
+    body: JSON.stringify({ action: "resume" }),
+  });
+  assert.equal(acted.status, 200);
+  assert.deepEqual(await acted.json(), { ok: true, action: "resume" });
+  assert.equal(actCalls, 1);
+
+  // Deterministically synchronize on initial auth passing and first body chunk arriving
+  // before mutating session state mid-body.
+  async function postMidBodyAction(headers, beforeFinish) {
+    const initialAuthPassed = Promise.withResolvers();
+    const firstChunkReceived = Promise.withResolvers();
+    const onPrepend = incoming => {
+      if (incoming.url !== "/action") return;
+      server.off("request", onPrepend);
+      const push = incoming.push.bind(incoming);
+      incoming.push = (chunk, encoding) => {
+        const ok = push(chunk, encoding);
+        if (chunk?.length) firstChunkReceived.resolve();
+        return ok;
+      };
+    };
+    const onAfter = (incoming, response) => {
+      if (incoming.url !== "/action") return;
+      server.off("request", onAfter);
+      if (response.writableEnded) initialAuthPassed.reject(new Error("Action rejected before reading body."));
+      else initialAuthPassed.resolve();
+    };
+    server.prependListener("request", onPrepend);
+    server.on("request", onAfter);
+    const responseStatus = Promise.withResolvers();
+    const post = httpRequest({ host: "127.0.0.1", port, path: "/action", method: "POST", headers }, res => {
+      res.resume();
+      res.once("end", () => responseStatus.resolve(res.statusCode));
+    });
+    post.on("error", responseStatus.reject);
+    post.write('{"action":');
+    await Promise.all([initialAuthPassed.promise, firstChunkReceived.promise]);
+    await beforeFinish();
+    post.end('"interrupt"}');
+    return responseStatus.promise;
+  }
+
+  // Open SSE stream is torn down when the owning session logs out, AND an in-flight
+  // POST /action whose body finishes after revocation must not execute data.act().
+  const stream = await req("/events", { headers: sessionHeaders(cookie, proof) });
+  assert.equal(stream.status, 200);
+  const reader = stream.body.getReader();
+  assert.match(new TextDecoder().decode((await reader.read()).value), /connected/);
+  assert.equal(observers, 1);
+
+  const revokedStatus = await postMidBodyAction(postHeaders(cookie, proof), async () => {
+    const logout = await req("/auth/logout", {
+      method: "POST",
+      headers: sessionHeaders(cookie, proof, { Origin: base, "X-Swarm-Action": "confirm" }),
+    });
+    assert.equal(logout.status, 200);
+    assert.match(logout.headers.get("set-cookie"), /Max-Age=0/);
+  });
+  assert.equal(revokedStatus, 401);
+  assert.equal(actCalls, 1, "revoked session must not execute an action whose body arrived after logout");
+  await released.promise;
+  assert.equal((await reader.read()).done, true);
+  assert.equal((await req("/fleet", { headers: sessionHeaders(cookie, proof) })).status, 401);
+
+  // Session expiry rejects subsequent calls, blocks mid-body actions, and ends active SSE streams.
+  released = Promise.withResolvers();
+  const relogin = await req("/auth/login", {
+    method: "POST",
+    headers: postHeaders(),
+    body: JSON.stringify({ username: "operator", password: "correct horse" }),
+  });
+  const secondCookie = relogin.headers.get("set-cookie").split(";")[0];
+  const { proof: secondProof } = await relogin.json();
+  const stream2 = await req("/events", { headers: sessionHeaders(secondCookie, secondProof) });
+  const reader2 = stream2.body.getReader();
+  await reader2.read();
+
+  const expiredStatus = await postMidBodyAction(postHeaders(secondCookie, secondProof), async () => {
+    currentTime += 13 * 60 * 60 * 1000;
+  });
+  assert.equal(expiredStatus, 401);
+  assert.equal(actCalls, 1, "expired session must not execute an action whose body arrived after expiry");
+
+  notify({ type: "refresh", root: "r" });
+  await released.promise;
+  assert.equal((await reader2.read()).done, true);
+  assert.equal((await req("/fleet", { headers: sessionHeaders(secondCookie, secondProof) })).status, 401);
+
+  // Logging out an already-expired session clears the stale cookie cleanly.
+  const expiredLogout = await req("/auth/logout", {
+    method: "POST",
+    headers: sessionHeaders(secondCookie, secondProof, { Origin: base, "X-Swarm-Action": "confirm" }),
+  });
+  assert.equal(expiredLogout.status, 200);
+  assert.match(expiredLogout.headers.get("set-cookie"), /Max-Age=0/);
+});
+
+test("launchMonitor --lan binds exclusively to the selected private LAN IPv4 address", async t => {
+  const [lan] = lanAddresses();
+  if (!lan) return t.skip("No local private IPv4 address available.");
+  const lines = [];
+  const api = async (_, route) => {
+    if (route === "/api/debug/location") return [];
+    if (route === "/api/session/active") return { data: {} };
+    assert.fail(`Unexpected ${route}`);
+  };
+  const server = await launchMonitor(api, async () => false, line => lines.push(line), {
+    lan: true,
+    lanIP: lan.address,
+    username: "lan-admin",
+    env: { OPENCODE_SWARMS_WEB_PASSWORD: "lan-secret-value" },
+    stdin: { isTTY: false },
+    stderr: { isTTY: false },
+    port: 0,
+    openBrowser: false,
+    observe: () => () => {},
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const port = server.address().port;
+  const base = `http://${lan.address}:${port}`;
+  assert(lines[0].includes(base));
+  assert(!lines.join("\n").includes("lan-secret-value"), "password must never appear in startup output");
+
+  assert.deepEqual(await (await fetch(`${base}/auth/status`)).json(), { required: true, authenticated: false });
+  assert.equal((await fetch(`${base}/fleet`)).status, 401);
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/auth/status`), "LAN mode must not bind loopback");
+
+  // Spoofed Host header (e.g. DNS rebinding or loopback host on LAN socket) must be rejected.
+  const spoofedStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest({ host: lan.address, port, path: "/auth/status", headers: { Host: `127.0.0.1:${port}` } }, res => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(spoofedStatus, 403);
+
+  const login = await fetch(`${base}/auth/login`, {
+    method: "POST",
+    headers: { Origin: base, "X-Swarm-Action": "confirm", "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "lan-admin", password: "lan-secret-value" }),
+  });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  const { proof } = await login.json();
+  assert.equal((await fetch(`${base}/fleet`, { headers: { Cookie: cookie } })).status, 401);
+  assert.deepEqual(await (await fetch(`${base}/fleet`, { headers: { Cookie: cookie, "X-Swarm-Session": proof } })).json(), []);
 });

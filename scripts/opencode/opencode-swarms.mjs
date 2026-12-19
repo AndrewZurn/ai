@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import { isIPv4 } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -13,10 +14,18 @@ class InvalidTarget extends Error {}
 
 const commands = {
   web: {
-    usage: "web",
-    description: "Open the swarm fleet monitor and operator controls in a local browser.",
-    details: "Serves http://127.0.0.1:43117 while this command runs. Press Ctrl+C to stop.",
-    examples: ["oc2-swarms web"],
+    usage: "web [--lan [--lan-ip <IPv4>] [--username <name>]]",
+    description: "Open the swarm fleet monitor and operator controls in a browser.",
+    details: "Serves http://127.0.0.1:43117 by default while this command runs. Press Ctrl+C to stop.\n" +
+      "Use --lan to bind to one local private IPv4 address instead of loopback.\n" +
+      "LAN mode always requires username/password sign-in through an in-app popup.\n" +
+      "Supply credentials with --username (or OPENCODE_SWARMS_WEB_USER) and an interactive\n" +
+      "hidden password prompt (or OPENCODE_SWARMS_WEB_PASSWORD).",
+    examples: [
+      "oc2-swarms web",
+      "oc2-swarms web --lan",
+      "oc2-swarms web --lan --lan-ip 192.168.1.25 --username admin",
+    ],
   },
   list: {
     usage: "list [--all] [--json]",
@@ -93,7 +102,11 @@ ${exitCodes}`;
 
 export function helpFor(action) {
   const command = commands[action];
-  const options = action === "web" ? "Options:\n  --timeout-seconds <n>     Per-API timeout (default: 15)\n" +
+  const options = action === "web" ? "Options:\n" +
+    "  --lan                     Bind to one local private IPv4 address with login required\n" +
+    "  --lan-ip <IPv4>           Select a specific local private IPv4 address (requires --lan)\n" +
+    "  --username <name>         Set the LAN login username (requires --lan)\n" +
+    "  --timeout-seconds <n>     Per-API timeout (default: 15)\n" +
     "  --help, -h               Show help without contacting the service" : flags;
   const footer = action === "verify" ? options : `${options}\n\n${exitCodes}`;
   return command ? `Usage: oc2-swarms ${command.usage}\n\n${command.description}\n\n` +
@@ -102,19 +115,28 @@ export function helpFor(action) {
 }
 
 export function argumentsFor(argv) {
-  const options = { action: "list", timeout: 15_000, json: false, all: false };
+  const options = { action: "list", timeout: 15_000, json: false, all: false, lan: false };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") options.json = true;
     else if (arg === "--all") options.all = true;
+    else if (arg === "--lan") options.lan = true;
     else if (["--help", "-h"].includes(arg)) options.help = true;
-    else if (["--directory", "--timeout-seconds", "--request"].includes(arg)) {
+    else if (["--directory", "--timeout-seconds", "--request", "--lan-ip", "--username"].includes(arg)) {
       const value = argv[++i];
       if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}.`);
       if (arg === "--request") options.request = value;
       else if (arg === "--directory") options.directory = path.resolve(value);
-      else {
+      else if (arg === "--lan-ip") {
+        if (!isIPv4(value)) throw new Error("--lan-ip requires a valid IPv4 address.");
+        options.lanIP = value;
+      } else if (arg === "--username") {
+        const name = value.trim();
+        if (!name || name.length > 128 || /[\x00-\x1f\x7f]/.test(name))
+          throw new Error("--username must be 1 to 128 characters without control characters.");
+        options.username = name;
+      } else {
         const seconds = Number(value);
         if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 600)
           throw new Error("Timeout must be greater than zero and at most 600 seconds.");
@@ -145,6 +167,9 @@ export function argumentsFor(argv) {
   if (options.request && options.action !== "resume") throw new Error("--request is only valid for resume.");
   if (options.directory && untargeted) throw new Error("--directory requires a target action.");
   if (options.json && options.action === "web") throw new Error("--json is not available for web.");
+  if (options.lan && options.action !== "web") throw new Error("--lan is only valid for web.");
+  if (options.lanIP && !options.lan) throw new Error("--lan-ip requires --lan.");
+  if (options.username !== undefined && !options.lan) throw new Error("--username requires --lan.");
   return options;
 }
 
@@ -315,7 +340,11 @@ export async function run(argv, {
   api ??= transport(options.timeout);
   if (options.action === "web") {
     const { launchMonitor } = await import("./swarm-web.mjs");
-    await launchMonitor(api, isRepository, output);
+    await launchMonitor(api, isRepository, output, {
+      lan: options.lan,
+      lanIP: options.lanIP,
+      username: options.username,
+    });
     return 0;
   }
   if (options.action === "list") {

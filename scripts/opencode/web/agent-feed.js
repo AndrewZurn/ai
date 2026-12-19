@@ -1,3 +1,4 @@
+import { authFetch } from "/auth.js";
 import { duration } from "/deck-display.js";
 
 // Keep the selected session's feed independent of fleet refreshes and log navigation.
@@ -45,7 +46,7 @@ function show(entries) {
 
 async function refresh(feed) {
   try {
-    const response = await fetch(`/activity?${feed.key}`, { signal: feed.controller.signal });
+    const response = await authFetch(`/activity?${feed.key}`, { signal: feed.controller.signal });
     if (feed !== current) return;
     if (response.status === 404) {
       list.replaceChildren();
@@ -82,8 +83,15 @@ export function mountAgentFeed(container, run, row) {
     current = null;
     list.replaceChildren();
     metrics.replaceChildren();
+    status.textContent = "";
   }
-  if (!key) return;
+  if (!key) {
+    list.replaceChildren();
+    metrics.replaceChildren();
+    status.textContent = "";
+    panel.remove();
+    return;
+  }
   if (panel.parentNode !== container) container.append(panel);
   if (current) {
     if (current.round !== container.dataset.round) {
