@@ -188,6 +188,17 @@ export class SwarmController {
     return this.run.jobs.findLast(job => job.role === role);
   }
 
+  // Delivery is durable evidence even if compaction removes the prompt before
+  // our next context read. Never clear an existing stop requirement here.
+  async observeDelivery({ sessionID, inboxID }) {
+    return this.locked(async () => {
+      const job = this.run?.jobs.find(job => job.sessionID === sessionID && job.id === inboxID);
+      if (!job?.sent || job.consumed || job.inboxConfirmed || job.admissionUncertain) return;
+      job.consumed = true;
+      await this.save();
+    });
+  }
+
   async messages(sessionID, type) {
     const messages = [...await this.ctx.session.context({ sessionID })].reverse();
     // Reuse host observations already needed for completion/enqueue recovery.
@@ -633,7 +644,9 @@ export class SwarmController {
     await this.save();
   }
 
-  async stopParticipants({ rootInboxConfirmed = false, participantInboxesConfirmed = false, idleOnly = false } = {}) {
+  async stopParticipants({
+    rootInboxConfirmed = false, participantInboxesConfirmed = false, idleOnly = false, requirePresent = false,
+  } = {}) {
     const rootJobs = this.run.jobs.filter(job =>
       job.sessionID === this.run.root && this.unverifiedAdmission(job));
     if (!this.settled(this.run.root)) this.run.rootStopRequired = true;
@@ -651,7 +664,7 @@ export class SwarmController {
       try {
         session = await this.ctx.session.get({ sessionID });
       } catch (error) {
-        if (error?._tag === "SessionNotFoundError") {
+        if (!requirePresent && error?._tag === "SessionNotFoundError") {
           for (const job of this.run.jobs.filter(job => job.sessionID === sessionID)) job.inboxConfirmed = true;
           return;
         }
@@ -676,10 +689,12 @@ export class SwarmController {
         this.run.rootStopRequired = true;
         // A root tool may be the caller. Do not deadlock by interrupting its own
         // turn: the operator must interrupt the root before retrying recovery.
-        requireThat(!isBusy(session),
-          "The orchestrator has an uncertain admission; interrupt its session before retrying.");
-        requireThat(rootInboxConfirmed,
-          "The orchestrator inbox is unconfirmed; use oc2-swarms interrupt/cancel to clear queued input.");
+        requireThat(!isBusy(session), this.run.phase === "APPROVED"
+          ? "The previous orchestrator is still running. Wait for it to finish before rechecking."
+          : "The orchestrator has an uncertain admission; interrupt its session before retrying.");
+        requireThat(rootInboxConfirmed, this.run.phase === "APPROVED"
+          ? `The orchestrator inbox is unconfirmed; use oc2-swarms recheck ${this.run.id}.`
+          : "The orchestrator inbox is unconfirmed; use oc2-swarms interrupt/cancel to clear queued input.");
         for (const job of uncertain) job.inboxConfirmed = true;
         this.run.rootStopRequired = false;
         return;
@@ -706,8 +721,9 @@ export class SwarmController {
             job.admissionUncertain = false;
           }
         }
-        requireThat(!uncertain.some(job => this.unverifiedAdmission(job)),
-          `Session ${sessionID} has an uncertain inbox; use oc2-swarms interrupt/cancel to confirm queued input is cleared.`);
+        requireThat(!uncertain.some(job => this.unverifiedAdmission(job)), this.run.phase === "APPROVED"
+          ? `Session ${sessionID} has an uncertain inbox; use oc2-swarms recheck ${this.run.id}.`
+          : `Session ${sessionID} has an uncertain inbox; use oc2-swarms interrupt/cancel to confirm queued input is cleared.`);
       }
       if (participantInboxesConfirmed) for (const job of uncertain) job.inboxConfirmed = true;
     }));
@@ -1080,7 +1096,12 @@ export class SwarmController {
         skills: skills(message.skills),
       }));
       if (this.run) {
-        await this.confirmParticipantStops("Cannot start a new run: prior child turns could not be confirmed stopped.");
+        // A completed run's sessions may now be doing unrelated work.
+        const approved = this.run.phase === "APPROVED";
+        const message = approved
+          ? `Cannot confirm the previous approved run's sessions and inboxes. Run oc2-swarms recheck ${this.run.id} when idle, then retry.`
+          : `Cannot start a new run: prior child turns could not be confirmed stopped. Run oc2-swarms inspect ${this.run.id}.`;
+        await this.confirmParticipantStops(message, { idleOnly: approved });
         await this.ctx.storage.set(`${this.key}/${this.run.id}`, this.run);
       }
       this.run = {

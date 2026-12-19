@@ -38,10 +38,14 @@ import { SwarmController } from "./lib/controller.js";
 export default Plugin.define({
   id: "swarm-permission-probe",
   async setup(ctx) {
-    // Suppress only model prompt admission. Sessions, storage, authorization,
-    // hooks and the production enrollment/recovery/resume paths remain real.
+    // Simulate prompt delivery without invoking a model. Sessions, storage,
+    // authorization and the enrollment/recovery/resume paths remain real.
+    const deliveries = [];
     const gate = new SwarmController({
-      ...ctx, session: { ...ctx.session, prompt: async input => input },
+      ...ctx, session: { ...ctx.session, prompt: async input => {
+        deliveries.push({ sessionID: input.sessionID, inboxID: input.id });
+        return input;
+      } },
     }, ctx.location.directory, {
       operationTimeout: 3000,
       workflow: { version: 1, reviewers: { reviewer: { required: true, description: "Synthetic reviewer." } } },
@@ -75,9 +79,11 @@ export default Plugin.define({
           } else {
             run = await gate.start(sessionID, "Synthetic pinned-plan test", {}, "PLAN.md");
           }
+          // Delivery is observed after prompt admission releases the workflow lock.
+          for (const delivery of deliveries.splice(0)) await gate.observeDelivery(delivery);
           result = { allowed: true, plan: run.plan, phase: run.phase, reads };
-        } catch {
-          result = { allowed: false, diagnostic: gate.lastPlanFailure, reads };
+        } catch (error) {
+          result = { allowed: false, diagnostic: gate.lastPlanFailure, reads, error: error.message };
         }
         await fs.writeFile(path.join(ctx.location.directory, "result.json"), JSON.stringify(result));
       },
@@ -182,7 +188,7 @@ export default Plugin.define({
   assert.equal(recovered.reads, 0);
   assert.deepEqual(recovered.plan, initial.plan);
   const resumed = await probe(session.id, "resume");
-  assert.equal(resumed.allowed, true);
+  assert.equal(resumed.allowed, true, resumed.error);
   assert.equal(resumed.reads, 0);
   assert.deepEqual(resumed.plan, initial.plan);
   assert.equal((await probe(session.id, "cancel")).phase, "CANCELLED");

@@ -76,6 +76,28 @@ test("startup can replay an outbox only after plugin activation has returned", a
   assert.equal(f.storage.get(f.key).jobs[0].sent, true);
 });
 
+test("the plugin records delivered inbox IDs even when the prompt has left context", { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const delivered = Promise.withResolvers();
+  const set = f.ctx.storage.set;
+  f.ctx.storage.set = async (key, value) => {
+    await set(key, value);
+    if (value.jobs[0].consumed) delivered.resolve();
+  };
+  f.ctx.event.subscribe = async function* ({ types, signal }) {
+    await f.recovered.promise;
+    if (types.includes("session.inbox.delivered")) yield {
+      location: f.ctx.location, type: "session.inbox.delivered",
+      data: { sessionID: "ses_root", inboxID: "msg_saved" },
+    };
+    if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+  };
+  await f.start();
+  await delivered.promise;
+  assert(f.storage.get(f.key).jobs[0].consumed);
+  assert.equal(f.admissions, 1);
+});
+
 test("hung storage reads do not delay agent, tool or command registration", async t => {
   const f = await fixture(t);
   const registered = new Set();

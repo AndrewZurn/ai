@@ -388,6 +388,7 @@ oc2-swarms list --all
 oc2-swarms web
 oc2-swarms web --lan
 oc2-swarms inspect <run-or-session-id>
+oc2-swarms recheck <run-or-session-id>
 oc2-swarms interrupt <run-or-session-id>
 oc2-swarms resume <run-or-session-id>
 oc2-swarms cancel <run-or-session-id>
@@ -441,8 +442,15 @@ the browser needs no service credentials or additional packages.
 
 `--help`, `help <command>` and `<command> --help` explain each subcommand,
 examples, options and exit codes without connecting to OpenCode.
-Listing/inspection do not start model turns. Interrupt blocks the run, cancels
-queued input, and stops its root and descendants; resume continues a blocked run.
+Listing/inspection do not start model turns. If an `APPROVED` run blocks new
+enrollment, `list --all` shows the `recheck` command even when `ACTIVE` is zero.
+Leave the sessions idle and run `oc2-swarms recheck <run-id>`. It confirms
+empty inboxes and clears the saved stop failures while keeping the approval
+and report. It never interrupts sessions or discards input. After confirmation,
+retry `/swarm --plan <path>`.
+
+Interrupt blocks the run, cancels queued input, and stops its root and
+descendants; resume continues a blocked run.
 `list` includes a per-participant `MODELS` summary (`agent: provider/model#variant`).
 `inspect` and `list --json` include each participant's live `agent` and
 `model` (`providerID`, `id`, and optional `variant`) in `sessions`.

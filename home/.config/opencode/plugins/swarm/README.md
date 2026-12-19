@@ -348,9 +348,13 @@ evidence, recovery blocks instead of assuming a context miss means non-admission
 Legacy outboxes without attempt state use this same conservative policy.
 Unsent submissions must show their prompt ID in host context before they can
 become durable admission evidence; a saved attempt reservation is not proof.
-Host acceptance (`sent`) is not proof that queued input was consumed. Before
-session reuse, prompt consumption must be observed or the native inbox must be
-confirmed clear. Uncertain root and child inboxes require explicit operator stop confirmation
+Host acceptance (`sent`) is not proof that queued input was consumed. The plugin
+records `session.inbox.delivered` events by session and prompt ID so that
+compaction can remove a prompt from context without losing proof of delivery.
+Before session reuse, prompt consumption must be observed or the native inbox
+must be confirmed clear. If an approved run blocks new enrollment, use
+`oc2-swarms recheck <run-id>` as described below. For unfinished runs,
+uncertain root and child inboxes require explicit operator stop confirmation
 before reuse, including when history inspection fails. The operator utility
 does not inspect inboxes for confirmation until controller admissions settle,
 but still attempts root and descendant execution interrupts while admissions
@@ -1034,6 +1038,7 @@ oc2-swarms list                         # Active and blocked runs
 oc2-swarms list --all --json             # Include approved/cancelled records
 oc2-swarms inspect <run-or-session-id>
 oc2-swarms verify <run-or-session-id>     # Compare checkout with an approved candidate
+oc2-swarms recheck <run-or-session-id>    # Confirm idle sessions and keep approval
 oc2-swarms interrupt <run-or-session-id>  # Pause and stop execution
 oc2-swarms resume <run-or-session-id>     # Explicitly continue a blocked run
 oc2-swarms cancel <run-or-session-id>     # End the run; preserve history/code
@@ -1053,6 +1058,18 @@ configured operation limit.
 `--help`, `help <command>` and `<command> --help` work without a running service
 and include examples, options, safety details and exit codes.
 
+If a new `/swarm` cannot confirm the previous `APPROVED` run's sessions, use
+`oc2-swarms list --all` to find the run ID. `ACTIVE` counts running sessions;
+an idle session can still have an unconfirmed inbox. This can occur if a
+delivery event was missed and compaction removed the prompt from context.
+Leave the sessions idle and run `oc2-swarms recheck <run-id>`. The CLI checks
+the root and all descendants for idle execution and empty inboxes. Missing
+participants, a changed session tree, pending admissions, or an operator stop
+prevent confirmation. The plugin checks the same approved run and stop revision
+under its lock before saving confirmation. The command preserves approval and
+the HTML report. It never sends interrupts or removes queued input. Retry
+`/swarm --plan <path>` after confirmation.
+
 Interrupt/cancel first persist a run-ID-bound operator fence. The CLI then
 cancels queued inputs and interrupts the root plus its descendant sessions
 through native session APIs. Confirmation clears the fence only after stop
@@ -1068,7 +1085,7 @@ inspect the errors, then explicitly retry interrupt/cancel. This includes
 undelivered user input, not only plugin messages; history and code are not deleted.
 
 The plugin registers authenticated `swarm-operator` RPC methods (`inspect`,
-`verify`, `control`, `confirm`) during setup without storage reads. Operator controls do not
+`verify`, `recheck`, `control`, `confirm`) during setup without storage reads. Operator controls do not
 depend on an agent turn. Cancel/interrupt preemption is bound to the exact saved
 run ID; a stale caller cannot abort another run's enrollment. Inspection remains
 available while the workflow queue is busy, unless the service or storage itself

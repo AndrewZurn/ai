@@ -37,6 +37,14 @@ function fixture() {
         assert.deepEqual(options.data.input, { runID: saved.runID });
         return { output: { runID: saved.runID, candidate: "candidate_test", ...saved.verification } };
       }
+      if (endpoint.endsWith("/recheck")) {
+        assert.deepEqual(options.data.input, {
+          runID: saved.runID, expectedStopRevision: saved.stopRevision, inboxesChecked: true,
+        });
+        saved.stopRevision++;
+        saved.stopFailures = [];
+        saved.rootStopRequired = false;
+      }
       if (endpoint.endsWith("/control")) {
         assert.equal(options.data.input.runID, saved.runID);
         const action = options.data.input.action;
@@ -145,6 +153,71 @@ test("verify reports the checkout result without changing the approved run", asy
   await assert.rejects(f.invoke(["verify", "run_missing", "--directory", "/repo"]), /not the current swarm/);
   assert.equal(f.saved.phase, "APPROVED");
   assert(f.calls.every(call => call.method === "get" || /\/(inspect|verify)$/.test(call.endpoint)));
+});
+
+test("recheck confirms an approved run only after reading the entire idle session tree", async () => {
+  const f = fixture();
+  const args = ["recheck", "run_test", "--directory", "/repo", "--json"];
+  await assert.rejects(f.invoke(args), /approved run/);
+  Object.assign(f.saved, { phase: "APPROVED", rootStopRequired: true, stopRevision: 3,
+    stopFailures: [{ sessionID: "ses_root", reason: "Inbox unconfirmed" }] });
+  f.inboxes.clear();
+  assert.equal(await f.invoke(args), 2, "busy participants");
+  for (const session of f.sessions.values()) session.time.idle = 3;
+  f.inboxes.set("ses_nested", [{ id: "msg_keep" }]);
+  assert.equal(await f.invoke(args), 2, "queued descendant input");
+  assert.deepEqual(f.inboxes.get("ses_nested"), [{ id: "msg_keep" }]);
+  f.inboxes.clear();
+  f.failures.add("/api/session/ses_child/inbox");
+  assert.equal(await f.invoke(args), 2, "unavailable inbox");
+  f.failures.clear();
+  f.saved.sessions[1].pendingAdmissions = ["session.prompt"];
+  assert.equal(await f.invoke(args), 2, "unsettled admission");
+  f.saved.sessions[1].pendingAdmissions = [];
+  f.saved.sessions.push({ sessionID: "ses_missing" });
+  assert.equal(await f.invoke(args), 2, "participant absent from discovery");
+  f.saved.sessions.pop();
+  f.saved.operatorStop = { id: "stop_pending" };
+  assert.equal(await f.invoke(args), 2, "outstanding operator stop");
+  delete f.saved.operatorStop;
+  assert(f.calls.every(call => call.method === "get" || call.endpoint.endsWith("/inspect")));
+  assert.equal(await f.invoke(args), 0);
+  const receipt = JSON.parse(f.lines.at(-1));
+  assert.equal(receipt.phase, "APPROVED");
+  assert.equal(receipt.rootStopRequired, false);
+  assert.deepEqual(receipt.stopFailures, []);
+  assert(f.calls.every(call => call.method === "get" || /\/(inspect|recheck)$/.test(call.endpoint)));
+});
+
+test("recheck distinguishes unavailable inspection from an invalid target in both lookup modes", async () => {
+  for (const lookup of [[], ["--directory", "/repo"]]) {
+    const f = fixture();
+    f.failures.add("/api/rpc/swarm-operator/inspect");
+    assert.equal(await f.invoke(["recheck", "run_test", "--json", ...lookup]), 2);
+    const failure = JSON.parse(f.lines.at(-1));
+    assert.equal(failure.runID, null);
+    assert.match(failure.error, /simulated API failure|could not be inspected/);
+    f.failures.clear();
+    await assert.rejects(f.invoke(["recheck", "run_missing", "--json", ...lookup]),
+      /not found|not the current swarm/);
+    assert(f.calls.every(call => call.method === "get" || call.endpoint.endsWith("/inspect")));
+  }
+});
+
+test("recheck refuses a session tree that changes during inspection", async () => {
+  const f = fixture();
+  Object.assign(f.saved, { phase: "APPROVED", rootStopRequired: true,
+    stopFailures: [{ sessionID: "ses_root", reason: "Inbox unconfirmed" }] });
+  for (const session of f.sessions.values()) session.time.idle = 3;
+  f.inboxes.clear();
+  const api = async (...args) => {
+    const result = await f.api(...args);
+    if (args[1].endsWith("/ses_root/inbox"))
+      f.sessions.set("ses_added", { id: "ses_added", parentID: "ses_root", time: {} });
+    return result;
+  };
+  assert.equal(await run(["recheck", "ses_root"], { api, output: () => {} }), 2);
+  assert(f.calls.every(call => call.method === "get" || call.endpoint.endsWith("/inspect")));
 });
 
 test("a new client rejects an old server before creating a stop fence or sending native mutations", async () => {
@@ -360,6 +433,17 @@ test("completed runs require --all and inspect exposes their saved operator snap
   assert.equal(JSON.parse(f.lines.pop()).runID, "run_test");
 });
 
+test("list --all points to recheck for an idle approved run with an unconfirmed inbox", async () => {
+  const f = fixture();
+  f.saved.phase = "APPROVED";
+  f.saved.stopFailures = [{ sessionID: f.saved.root, reason: "Inbox unconfirmed" }];
+  for (const session of f.sessions.values()) session.time.idle = 3;
+  assert.equal(await f.invoke(["list", "--all"]), 0);
+  assert.match(f.lines[1], /\tAPPROVED\t0\t/);
+  assert.match(f.lines[2], /oc2-swarms recheck run_test/);
+  assert(f.calls.every(call => call.method === "get" || call.endpoint.endsWith("/inspect")));
+});
+
 for (const action of ["interrupt", "cancel"]) {
   test(`${action} stops the selected root and descendants and cancels queued input`, async () => {
     const f = fixture();
@@ -544,7 +628,7 @@ test("invalid or bulk mutation arguments are rejected before contacting the serv
 test("general and every subcommand help work without a running service or target", async () => {
   for (const args of [
     ["--help"], ["-h"], ["help"], ["help", "interrupt"], ["list", "--help"],
-    ["inspect", "--help"], ["resume", "-h"], ["start", "--help"],
+    ["inspect", "--help"], ["recheck", "--help"], ["resume", "-h"], ["start", "--help"],
     ["interrupt", "--help"], ["cancel", "--help"], ["kill", "--help"],
   ]) {
     const lines = [];

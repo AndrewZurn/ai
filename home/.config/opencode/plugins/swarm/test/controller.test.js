@@ -968,6 +968,10 @@ function testOperator(f) {
     f.gate, operatorDefinition);
   const context = { error: (_, message) => { throw new Error(message); } };
   return {
+    recheck: (extra = {}) => handlers.recheck({
+      runID: f.state().id, expectedStopRevision: f.state().stopRevision ?? 0,
+      inboxesChecked: true, ...extra,
+    }, context),
     control: async (action, extra = {}) => {
       const receipt = await handlers.control({ runID: f.state().id, action, protocolVersion: 3, ...extra }, context);
       return action === "resume" ? receipt : handlers.beginStop({
@@ -2681,6 +2685,95 @@ test("an edit blocks pending approval", async () => {
   assert.equal(result.phase, "BLOCKED");
   assert.match(result.reason, /contents changed/);
   await assert.rejects(f.tool("report", reportInput(f), reviewers[1]), /Stale dispatch/);
+});
+
+test("an approved run with compacted prompts can be rechecked without cancelling its approval", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  await approveReviewers(f);
+  await f.finish("orchestrator");
+  const approved = f.state();
+  const deliveries = f.deliveries.size;
+  const interrupts = [];
+  f.ctx.session.interrupt = async ({ sessionID }) => { interrupts.push(sessionID); };
+  f.messages.set(approved.root, [{ type: "compaction", id: "msg_compact" }]);
+  await assert.rejects(f.start(), new RegExp(`oc2-swarms recheck ${approved.id}`));
+  assert.deepEqual(interrupts, [], "a failed enrollment must leave previous participants alone");
+  const blocked = f.state();
+  assert.equal(blocked.phase, "APPROVED");
+  assert.equal(blocked.rootStopRequired, true);
+  assert.deepEqual(blocked.stopFailures.map(failure => failure.sessionID), [approved.root]);
+  assert.doesNotMatch(blocked.stopFailures[0].reason, /interrupt|cancel/);
+  f.restart();
+  const operator = testOperator(f);
+  await assert.rejects(operator.recheck({ runID: "stale" }), /run changed/);
+  await assert.rejects(operator.recheck({ expectedStopRevision: 1 }), /run changed/);
+  await assert.rejects(operator.recheck({ inboxesChecked: false }), /inbox/i);
+  for (const id of [approved.root, approved.sessions.builder]) {
+    const session = f.sessions.get(id);
+    const previous = session.time;
+    session.time = { busy: 1 };
+    await assert.rejects(operator.recheck(), /busy|running/);
+    session.time = previous;
+    f.gate.runtime.pending = sessionID => sessionID === id ? ["session.prompt"] : [];
+    await assert.rejects(operator.recheck(), /unsettled admission/);
+    delete f.gate.runtime.pending;
+    assert.deepEqual(f.state(), blocked, "no partial confirmation");
+  }
+  f.data.set(f.gate.key, { ...blocked, operatorStop: { id: "stop_pending" } });
+  await assert.rejects(operator.recheck(), /stop.*pending|stop.*progress/i);
+  f.data.set(f.gate.key, blocked);
+  const get = f.ctx.session.get;
+  f.ctx.session.get = async input => {
+    if (input.sessionID === approved.sessions.builder)
+      throw Object.assign(new Error("Participant disappeared"), { _tag: "SessionNotFoundError" });
+    return get(input);
+  };
+  await assert.rejects(operator.recheck(), /Participant disappeared/);
+  assert.deepEqual(f.state(), blocked, "a missing child must leave the saved failure intact");
+  f.ctx.session.get = get;
+  const checked = await operator.recheck();
+  assert.equal(checked.phase, "APPROVED");
+  assert.equal(checked.rootStopRequired, false);
+  assert.deepEqual(checked.stopFailures, []);
+  assert.equal(f.deliveries.size, deliveries);
+  assert.deepEqual(f.state().history, approved.history);
+  assert.deepEqual(f.state().htmlReport, approved.htmlReport);
+  assert.deepEqual(f.state().reports, approved.reports);
+  await assert.rejects(operator.recheck({ expectedStopRevision: 0 }), /run changed/);
+  f.restart();
+  const builder = f.sessions.get(approved.sessions.builder);
+  const idle = builder.time;
+  builder.time = { busy: 1 };
+  await assert.rejects(f.start(), /oc2-swarms recheck/);
+  assert.equal(f.state().id, approved.id);
+  assert.match(f.state().stopFailures[0].reason, /still running/);
+  assert.deepEqual(interrupts, [], "recheck and retry must leave new work running");
+  builder.time = idle;
+  await f.start();
+  assert.deepEqual(interrupts, [], "successful replacement must not interrupt the old sessions");
+  assert.notEqual(f.state().id, approved.id);
+  assert.equal(f.data.get(`${f.gate.key}/${approved.id}`).phase, "APPROVED");
+  await assert.rejects(testOperator(f).recheck(), /approved run/);
+});
+
+test("observed inbox delivery survives compaction and permits replacement without operator recovery", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  await approveReviewers(f);
+  await f.finish("orchestrator");
+  const approved = f.state();
+  const job = approved.jobs.findLast(entry => entry.role === "orchestrator");
+  assert(job.sent && !job.consumed);
+  await f.gate.observeDelivery({ sessionID: approved.sessions.builder, inboxID: job.id });
+  await f.gate.observeDelivery({ sessionID: approved.root, inboxID: "msg_other" });
+  assert.deepEqual(f.state(), approved);
+  await f.gate.observeDelivery({ sessionID: approved.root, inboxID: job.id });
+  assert(f.state().jobs.find(entry => entry.id === job.id).consumed);
+  f.messages.set(approved.root, [{ type: "compaction", id: "msg_compact" }]);
+  f.restart();
+  await f.start();
+  assert.notEqual(f.state().id, approved.id);
 });
 
 test("completed runs only fingerprint on demand and a timeout leaves the ledger intact", async () => {

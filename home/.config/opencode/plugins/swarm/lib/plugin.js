@@ -262,10 +262,16 @@ export async function setup(ctx, dependencies = {}) {
           for await (const event of ctx.event.subscribe({
             types: ["session.execution.succeeded", "session.execution.failed",
               "session.execution.interrupted", "session.agent.selected", "session.moved", "filesystem.changed",
-              "permission.asked", "form.created"],
+              "session.inbox.delivered", "permission.asked", "form.created"],
             signal: abort.signal,
           })) {
             if (event.location?.directory !== ctx.location.directory) continue
+            if (event.type === "session.inbox.delivered") {
+              void gate.observeDelivery(event.data).catch(error => {
+                if (!abort.signal.aborted) console.error("swarm delivery observation failed", error)
+              })
+              continue
+            }
             if (event.type === "permission.asked" || event.type === "form.created") {
               // Each event has its own storage key. A slow write must not
               // delay recovery or other attention events on this stream.

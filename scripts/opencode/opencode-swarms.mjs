@@ -4,7 +4,7 @@ import { isIPv4 } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { operatorControl, recoveryAPI } from "../../home/.config/opencode/plugins/swarm/lib/operator-client.js";
+import { operatorControl, recheckApproved, recoveryAPI } from "../../home/.config/opencode/plugins/swarm/lib/operator-client.js";
 
 const execute = promisify(execFile);
 const terminal = new Set(["APPROVED", "CANCELLED"]);
@@ -48,6 +48,13 @@ const commands = {
     details: "Exit codes: 0 matches, 1 changed or invalid request, 2 could not verify.",
     examples: ["oc2-swarms verify run_...", "oc2-swarms verify ses_... --json"],
   },
+  recheck: {
+    usage: "recheck <run-or-session-id> [--directory <checkout>] [--json]",
+    description: "Confirm idle sessions and empty inboxes after an approved run blocks new enrollment.",
+    details: "Keeps the approval and report. Never interrupts a session or discards queued input.\n" +
+      "Leave the session tree idle until the check completes. Then retry /swarm --plan <path>.",
+    examples: ["oc2-swarms recheck run_...", "oc2-swarms recheck run_... --directory /path/to/repo"],
+  },
   resume: {
     usage: "resume <run-or-session-id> [--request <request-id>] [options]",
     description: "Resume an existing blocked swarm. Alias: start.",
@@ -88,6 +95,7 @@ Commands:
   list                       List active/blocked runs (default); --all includes completed
   inspect <id>               Read recovery state without starting an agent
   verify <id>                 Check the current checkout against an approved candidate
+  recheck <id>                Confirm idle sessions and empty inboxes while keeping approval
   resume <id>                 Continue a blocked run (alias: start)
   interrupt <id>              Pause, cancel queued input, and stop the selected session tree
   cancel <id>                 End a run without deleting history/code (alias: kill)
@@ -311,7 +319,7 @@ async function targetRun(options, api, isRepository) {
     catch (error) {
       if (sessionTarget && options.action === "interrupt")
         return { root: options.target, directory, phase: "UNAVAILABLE", error: error.message };
-      if (options.action === "verify") throw error;
+      if (["verify", "recheck"].includes(options.action)) throw error;
       throw new Error(`Cannot inspect swarm: ${error.message}. Emergency stop: oc2-swarms interrupt <root-session-id>`);
     }
     if (snapshot && (snapshot.runID === options.target ||
@@ -320,7 +328,7 @@ async function targetRun(options, api, isRepository) {
   }
   const rows = await discover(api, isRepository);
   const matches = rows.filter(row => row.runID === options.target);
-  if (options.action === "verify" && matches.length === 0 && rows.some(row => row.phase === "UNAVAILABLE"))
+  if (["verify", "recheck"].includes(options.action) && matches.length === 0 && rows.some(row => row.phase === "UNAVAILABLE"))
     throw new Error("Some checkouts could not be inspected. Use --directory <checkout> to target the run directly.");
   if (matches.length !== 1)
     throw new InvalidTarget("Run not found or ambiguous. Use list --all or --directory <checkout>.");
@@ -359,6 +367,8 @@ export async function run(argv, {
           .map(clean).join("\t"));
       for (const row of rows.filter(row => row.error))
         output(`Cannot inspect ${clean(row.directory)}: ${clean(row.error)}`);
+      for (const row of rows.filter(row => row.phase === "APPROVED" && row.stopFailures?.length))
+        output(`Unconfirmed session stops: run oc2-swarms recheck ${clean(row.runID)} when idle.`);
       if (!rows.length) output("No active or blocked swarms in the running service's loaded checkouts.");
     }
     return rows.some(row => row.phase === "UNAVAILABLE" || modelUnavailable(row)) ? 2 : 0;
@@ -385,6 +395,21 @@ export async function run(argv, {
       if (result.reason) output(clean(result.reason));
     }
     return result.status === "matches" ? 0 : result.status === "changed" ? 1 : 2;
+  }
+  if (options.action === "recheck") {
+    let snapshot;
+    try {
+      snapshot = await targetRun(options, api, isRepository);
+      if (snapshot.phase !== "APPROVED") throw new InvalidTarget("Only an approved run can be rechecked.");
+      const result = await recheckApproved(recoveryAPI(api, snapshot.directory), snapshot);
+      output(options.json ? JSON.stringify(result, null, 2)
+        : `Confirmed idle sessions and empty inboxes for ${clean(result.runID)}. Approval preserved.`);
+      return 0;
+    } catch (error) {
+      if (error instanceof InvalidTarget) throw error;
+      output(options.json ? JSON.stringify({ runID: snapshot?.runID ?? null, error: error.message }) : clean(error.message));
+      return 2;
+    }
   }
   let snapshot = await targetRun(options, api, isRepository);
   if (options.action === "inspect") {

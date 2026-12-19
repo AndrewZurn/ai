@@ -50,6 +50,30 @@ export async function registerOperator(ctx, gate, definition) {
   };
   const registration = await ctx.rpc.register(definition, {
     inspect,
+    recheck: handle((input, context) => gate.locked(async () => {
+      const run = gate.run;
+      requireThat(run?.id === input.runID && (run.stopRevision ?? 0) === input.expectedStopRevision,
+        "The run changed; inspect it and retry.");
+      requireThat(run.phase === "APPROVED" && run.stopFailures?.length,
+        "Only an approved run with unconfirmed stops can be rechecked.");
+      requireThat(!run.operatorStop && !run.stopsPending, "A stop is already in progress.");
+      requireThat(input.inboxesChecked === true, "Check all native inboxes before rechecking.");
+      const revision = input.expectedStopRevision + 1;
+      requireThat(Number.isSafeInteger(revision), "Stop revision exceeds the safe integer range.");
+      // Approved runs cannot dispatch new work. The client has only read native
+      // state, so no interrupt can outlive its acknowledgement. Save atomically
+      // after the server has also checked every participant under the lock.
+      const root = await gate.authorize(run.root, ["orchestrator"], true);
+      gate.requireIdleAndSettled(root, run.root, "Orchestrator", "rechecking");
+      const failures = await gate.stopParticipants({
+        rootInboxConfirmed: true, participantInboxesConfirmed: true, requirePresent: true,
+      });
+      requireThat(!failures.length, failures[0]?.reason);
+      run.stopFailures = [];
+      run.stopRevision = revision;
+      await gate.save();
+      return view(run);
+    }, context.signal)),
     verify: handle(async (input, context) => {
       const run = await read(context.signal);
       requireThat(run?.id === input.runID, "The run changed; select the current run and retry.");

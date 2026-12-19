@@ -20,6 +20,7 @@ async function parallel(items, action) {
 export function recoveryAPI(api, directory) {
   return {
     control: input => rpc("control", input),
+    recheck: input => rpc("recheck", input),
     finishStop: input => rpc("finishStop", input),
     confirm: input => rpc("confirm", input),
     beginStop: input => rpc("beginStop", input),
@@ -71,15 +72,40 @@ async function descendants(api, root) {
 export async function needsStop(api, snapshot) {
   if (snapshot.operatorStop || snapshot.rootStopRequired || snapshot.stopsPending ||
       snapshot.stopFailures?.length || snapshot.sessions?.some(s => s.pendingAdmissions?.length)) return true;
-  const tree = await descendants(api, snapshot.root);
+  return treeNeedsStop(api, snapshot.root);
+}
+
+async function treeNeedsStop(api, root, required = []) {
+  const tree = await descendants(api, root);
+  if (required.some(({ sessionID }) => !tree.includes(sessionID)))
+    throw new Error("A saved participant is missing from the session tree. Inspect the run before retrying.");
   const busy = await parallel(tree, async sessionID => {
     const [session, inbox] = await Promise.all([api.getSession(sessionID), api.listInbox(sessionID)]);
     if (!Array.isArray(inbox)) throw new Error("Inbox inspection returned no inbox array.");
     return session.time.busy > (session.time.idle ?? 0) || inbox.length > 0;
   });
   if (busy.some(Boolean)) return true;
-  const after = await descendants(api, snapshot.root);
+  const after = await descendants(api, root);
   return after.length !== tree.length || after.some(id => !tree.includes(id));
+}
+
+export async function recheckApproved(api, snapshot) {
+  if (snapshot.protocolVersion !== operatorProtocolVersion || !Number.isSafeInteger(snapshot.stopRevision))
+    throw new Error("Unsupported recovery protocol; reload the swarm plugin and use the updated recovery client.");
+  if (snapshot.phase !== "APPROVED" || !snapshot.stopFailures?.length)
+    throw new Error("Only an approved run with unconfirmed stops can be rechecked.");
+  if (snapshot.operatorStop || snapshot.stopsPending || snapshot.sessions.some(s => s.pendingAdmissions?.length))
+    throw new Error("A stop or admission is pending. Inspect the run before retrying.");
+  if (await treeNeedsStop(api, snapshot.root, snapshot.sessions))
+    throw new Error("The session tree changed, is busy or has queued input. Wait until it is idle and retry.");
+  const receipt = await api.recheck({
+    runID: snapshot.runID, expectedStopRevision: snapshot.stopRevision, inboxesChecked: true,
+  });
+  if (receipt?.runID !== snapshot.runID || receipt.phase !== "APPROVED" ||
+      receipt.stopRevision !== snapshot.stopRevision + 1 || receipt.rootStopRequired ||
+      receipt.operatorStop || receipt.stopsPending || receipt.stopFailures?.length !== 0)
+    throw new Error("The approved run's inboxes could not be confirmed. Inspect the run before retrying.");
+  return receipt;
 }
 
 export async function directResume(api, snapshot, extra = {}) {

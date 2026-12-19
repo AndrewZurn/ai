@@ -37,6 +37,13 @@ export const operatorDefinition = {
       input: { ...object({ request: string }), required: [] },
       output: snapshotSchema,
     },
+    recheck: {
+      input: object({
+        runID: string, expectedStopRevision: { type: "integer", minimum: 0 },
+        inboxesChecked: { type: "boolean", const: true },
+      }),
+      output: snapshotSchema, errors,
+    },
     verify: {
       input: object({ runID: string }),
       output: object({
