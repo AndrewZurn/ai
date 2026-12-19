@@ -4,6 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { isTemporaryReportArtifact, reportFilename } from "./artifact-paths.js";
 import { lstatIfPresent, matchesIdentity } from "./file-stat.js";
+import { brand, illustration, icon, styles } from "./report-theme.js";
 import {
   approvedReviews, requiredReviewers, requireThat, reviewRounds, roundReviewers, sha256, validateExecutiveSummary,
 } from "./protocol.js";
@@ -12,7 +13,8 @@ const escape = value => String(value ?? "").replace(/[&<>"']/g, character => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[character]);
 const pre = value => `<pre>${escape(value)}</pre>`;
-const section = (title, content) => `<section><h2>${escape(title)}</h2>${content}</section>`;
+const section = (title, content, id) =>
+  `<section${id ? ` id="${id}"` : ""}><h2>${escape(title)}</h2>${content}</section>`;
 const fields = entries => `<dl>${entries.map(([label, value]) =>
   `<dt>${escape(label)}</dt><dd>${escape(value)}</dd>`).join("")}</dl>`;
 const details = (title, content) => `<details><summary>${escape(title)}</summary>${content}</details>`;
@@ -22,7 +24,43 @@ const bullets = values => `<ul>${values.map(value => `<li>${escape(value)}</li>`
 const historyByPhase = (run, phase) => run.history.filter(entry => entry.phase === phase);
 const countStatus = (items, status) => items.filter(item => item.status === status).length;
 
+function verdictLabel(verdict) {
+  const label = {
+    approve: "Approved", changes_requested: "Changes requested", blocked: "Blocked",
+  }[verdict] ?? verdict ?? "No report recorded";
+  return `<span class="verdict ${escape(verdict ?? "missing")}">${escape(label)}</span>`;
+}
+
 export function renderExecutiveSummary(run, narrative) {
+  validateExecutiveSummary(run, narrative);
+  const { executiveSummary: executive } = narrative;
+  const recorded = reviewRounds(run);
+  const takeaways = [
+    ["flag", "Key findings", executive.findings],
+    ["check", "Verification", executive.verification],
+    ["risk", "Risks and limits", narrative.limitations],
+    ["arrow", "Next action", executive.actions],
+  ].map(([glyph, label, text]) =>
+    `<div><dt>${icon(glyph)}${label}</dt><dd>${paragraphs(text)}</dd></div>`).join("");
+  const rounds = executive.rounds.map((round, index) => `<article class="round">
+    <h4>Round ${escape(round.candidate.split(":")[0])}</h4>
+    ${paragraphs(round.summary)}
+    ${round.reviewers.map(reviewer => `<div class="reviewer-summary">
+      <h5>${escape(reviewer.reviewer)} ${verdictLabel(recorded[index].reports[reviewer.reviewer]?.verdict)}</h5>
+      ${paragraphs(reviewer.summary)}${bullets(reviewer.findings)}</div>`).join("")}
+    </article>`).join("");
+  return `<section id="summary">
+    <div class="heading"><h2>Executive summary</h2>
+      <span>${icon("clock")}2–3 min read</span></div>
+    <div class="outcome">${paragraphs(narrative.summary)}</div>
+    <dl class="takeaways">${takeaways}</dl>
+    <p class="credit">Written by the orchestrator from the recorded ledger.</p>
+    <div id="rounds"><h3>Review rounds</h3>${rounds}</div>
+  </section>`;
+}
+
+// Keep the previous layout byte-for-byte for retries after publication but before approval.
+function legacyExecutiveSummary(run, narrative) {
   validateExecutiveSummary(run, narrative);
   const executive = narrative.executiveSummary;
   const recorded = new Map(reviewRounds(run).map(round => [round.candidate.id, round]));
@@ -41,41 +79,78 @@ export function renderExecutiveSummary(run, narrative) {
     ].map(([label, value]) => `<li><strong>${escape(label)}:</strong> ${escape(value)}</li>`).join("")}</ul>`);
 }
 
-export function renderReport(run, narrative, { legacyApprovalText = false } = {}) {
+function reportHeader(run, title, approval, metrics) {
+  const created = new Date(run.reportRequest.created).toISOString();
+  const date = `${created.slice(0, 10)} · ${created.slice(11, 16)} UTC`;
+  return `<header id="top">
+    <div class="mast"><div class="wrap">
+      <strong>${brand}Swarm Command</strong>
+      <span>${icon("folder")}${escape(path.basename(run.directory))}</span>
+      <time datetime="${created}">${date}</time>
+    </div></div>
+    <div class="wrap">
+      <div class="hero">
+        <div><p class="eyebrow">Review report</p><h1>${escape(title)}</h1>
+          <p class="approval">${icon("check")}${approval}</p></div>
+        ${illustration}
+      </div>
+      <div class="metrics">${metrics.map(([label, value, glyph]) =>
+        `<div>${icon(glyph)}<strong>${escape(value)}</strong><span>${label}</span></div>`).join("")}</div>
+    </div>
+  </header>`;
+}
+
+function contents(sections) {
+  const links = [["summary", "Executive summary"], ["rounds", "Review rounds"], ...sections]
+    .map(([id, title, , short]) => `<a href="#${id}">${short ?? title}</a>`).join("");
+  return `<nav aria-label="Report contents">
+    <div><p class="eyebrow">On this page</p>${links}
+      <a class="top" href="#top">${icon("up")}Back to top</a></div>
+    <details><summary>Jump to section</summary>${links}</details>
+  </nav>`;
+}
+
+export function renderReport(run, narrative, { legacyApprovalText = false, legacyLayout = legacyApprovalText } = {}) {
   const required = requiredReviewers(run);
   requireThat(approvedReviews(run), "HTML completion reports require all required matching approvals and no open findings.");
   const approvalText = legacyApprovalText
     ? "This is a point-in-time record for the candidate above, not a live approval indicator. Later code or requirement changes can invalidate workflow approval."
     : "This report is a point-in-time record of approval for the candidate above. Use <code>oc2-swarms verify &lt;run-id&gt;</code> to check whether the current checkout still matches.";
-  const executiveSummary = renderExecutiveSummary(run, narrative);
+  const executiveSummary = legacyLayout ? legacyExecutiveSummary(run, narrative) : renderExecutiveSummary(run, narrative);
   const triages = historyByPhase(run, "TRIAGED");
-  const cards = [
-    ["Review rounds", run.round],
-    ["Findings", run.findings.length],
-    ["Resolved", countStatus(run.findings, "resolved")],
-    ["Dismissed", countStatus(run.findings, "dismissed")],
-  ].map(([label, value]) => `<div class="card"><strong>${escape(value)}</strong><span>${escape(label)}</span></div>`).join("");
+  const approval = required.length === 1 ? "Required reviewer approved" : `All ${required.length} required reviewers approved`;
+  const metrics = [
+    ["Review rounds", run.round, "layers"],
+    ["Findings", run.findings.length, "flag"],
+    ["Resolved", countStatus(run.findings, "resolved"), "check"],
+    ["Dismissed", countStatus(run.findings, "dismissed"), "minus"],
+  ];
+  const verdict = (value, separator = " — ") =>
+    legacyLayout ? separator + escape(value) : ` ${verdictLabel(value)}`;
   const verdicts = required.map(role => {
     const report = run.reports[role];
-    return `<article><h3>${escape(role)} — ${escape(report.verdict)}</h3>
+    return `<article><h3>${escape(role)}${verdict(report.verdict)}</h3>
       ${pre(report.summary)}${details("Verification evidence", pre(report.evidence))}</article>`;
   }).join("");
+  // Older reports placed the last values below each field list without labels.
+  const record = (entries, notes) => legacyLayout
+    ? fields(entries) + notes.map(([, value]) => pre(value)).join("")
+    : fields([...entries, ...notes]);
   const findings = run.findings.map(finding => details(
     `${finding.severity} · ${finding.status} · ${finding.id}`,
-    fields([
+    record([
       ["Owner", finding.reviewer], ["Location", finding.location], ["Kind", finding.kind],
       ["Reported in round", finding.round],
-    ]) +
-    pre(finding.description) +
-    details("Expected / actual / reproduction", fields([
+    ], [["Description", finding.description]]) +
+    details("Expected / actual / reproduction", record([
       ["Expected", finding.expected], ["Actual", finding.actual],
-    ]) + pre(finding.reproduction) + pre(finding.recommendation)) +
+    ], [["Reproduction", finding.reproduction], ["Recommendation", finding.recommendation]])) +
     (finding.decisions ?? []).map(decision => `<article><h4>Round ${escape(decision.round)} — ${escape(decision.outcome)}</h4>
-      ${fields([
+      ${record([
         ["Orchestrator action", decision.triage?.action ?? "Legacy record"],
         ["Orchestrator reason", decision.triage?.reason ?? "Not recorded"],
         ["Builder response", decision.proposal?.action],
-      ])}${pre(decision.proposal?.reason)}${pre(decision.reason)}</article>`).join(""),
+      ], [["Builder reason", decision.proposal?.reason], ["Owner verification", decision.reason]])}</article>`).join(""),
   )).join("") || "<p>No findings were reported.</p>";
   const triageHistory = triages.map(entry => `<article>
     <h3>${escape(entry.request)}</h3>${pre(entry.summary)}
@@ -85,17 +160,86 @@ export function renderReport(run, narrative, { legacyApprovalText = false } = {}
   const rounds = reviewRounds(run).filter(entry => entry.candidate.id !== run.candidate.id)
     .map(entry => details(entry.candidate.id,
       pre(entry.candidate.summary) + details("Builder evidence", pre(entry.candidate.evidence)) +
-       roundReviewers(entry).filter(role => entry.reports?.[role]).map(role => `<h4>${escape(role)} —
-        ${escape(entry.reports[role].verdict)}</h4>${pre(entry.reports[role].summary)}
+      roundReviewers(entry).filter(role => entry.reports?.[role]).map(role => `<h4>${escape(role)}${
+        verdict(entry.reports[role].verdict, " —\n        ")}</h4>${pre(entry.reports[role].summary)}
         ${details("Review evidence", pre(entry.reports[role].evidence))}`).join(""),
     )).join("");
-  return `<!doctype html>
+  const evidence = [
+    ["Implementation", run.candidate.summary], ["Test evidence", run.candidate.evidence],
+    ["UI evidence", run.candidate.ui?.evidence],
+  ].map(([label, value]) => {
+    if (legacyLayout) return pre(value);
+    return value ? `<h3>${label}</h3>${pre(value)}` : "";
+  }).join("");
+  const sections = [
+    ["run", "Run and candidate", fields([
+      ["Run", run.id], ["Repository", run.directory], ["Orchestrator", run.root],
+      ["Candidate", run.candidate.id],
+      ["UI changes", run.candidate.ui?.changes ?? "Not recorded (legacy run)"],
+      ["Generated", new Date(run.reportRequest.created).toISOString()],
+    ])],
+    ["verdicts", "Final review verdicts", verdicts, "Final verdicts"],
+    ...(run.candidateIgnore === undefined ? [] : [
+      ["exclusions", "Candidate exclusions", "<p>Only untracked generated paths matching these enrolled patterns are excluded. Tracked files and previously reviewed paths remain protected.</p>" +
+        pre(JSON.stringify(run.candidateIgnore, null, 2))],
+    ]),
+    run.workflow && ["selection", "Reviewer selection",
+      details("Saved configuration and agent descriptions", pre(JSON.stringify(run.workflow, null, 2))) +
+      historyByPhase(run, "REVIEWERS_SELECTED").map(entry =>
+        `<article><h3>${escape(entry.candidate)}</h3><p>Mandatory reviewers were included automatically.</p>${
+          fields(entry.decisions.map(decision => [
+            `${decision.reviewer}: ${decision.action}`, decision.reason,
+          ]))}</article>`).join("")],
+    ["triage", "Orchestrator triage", triageHistory],
+    ["findings", "Findings, fixes, and owner verification", findings, "Findings and fixes"],
+    ["evidence", "Final implementation and test evidence", evidence, "Test evidence"],
+    ["history", "Earlier review rounds", rounds || "<p>This candidate passed on its first review round.</p>", "Earlier rounds"],
+    ["task", "Task and requirements", details("Original task", pre(run.requirements)), "Requirements"],
+    run.plan && ["plan", "Plan review and clarifications",
+      fields([["Plan file", run.plan.path], ["Plan SHA-256", run.plan.sha256]]) +
+      details("Referenced plan", pre(run.plan.content)) +
+      historyByPhase(run, "PLAN_REVIEWED").map(entry =>
+        `<article><h3>${escape(entry.decision)}</h3>${pre(entry.summary)}${
+          (entry.questions ?? []).map(question => pre(question)).join("")}${
+          (entry.answers ?? []).map(answer => fields([
+            ["Question", answer.question], ["Answer", answer.answer],
+          ])).join("")}</article>`).join(""), "Plan review"],
+    ["limits", "Limitations", pre(narrative.limitations) + `<p>${approvalText} Review and finite testing do not prove the absence of defects. Evidence is reported by the named agents, not independently certified by this renderer.</p>`],
+  ];
+  const head = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>${escape(narrative.title)}</title>
+<title>${escape(narrative.title)}</title>`;
+  if (legacyLayout) {
+    const ledger = sections.map(entry => entry ? section(entry[1], entry[2]) : "").join("\n");
+    return legacyPage(head, required.length, narrative.title, metrics, executiveSummary, ledger);
+  }
+  const ledger = sections.filter(Boolean);
+  return `${head}
+<style>${styles}</style>
+</head>
+<body>
+${reportHeader(run, narrative.title, approval, metrics)}
+<div class="wrap layout">
+${contents(ledger)}
+<main>
+${executiveSummary}
+${ledger.map(([id, title, content]) => section(title, content, id)).join("\n")}
+<a class="top" href="#top">${icon("up")}Back to top</a>
+</main>
+</div>
+</body>
+</html>
+`;
+}
+
+function legacyPage(head, reviewers, title, metrics, executiveSummary, ledger) {
+  const cards = metrics.map(([label, value]) =>
+    `<div class="card"><strong>${escape(value)}</strong><span>${escape(label)}</span></div>`).join("");
+  return `${head}
 <style>
 :root{color-scheme:light dark;font:16px/1.6 system-ui,sans-serif}
 body{max-width:1100px;margin:0 auto;padding:2rem;background:#101723;color:#e8edf5}
@@ -115,41 +259,12 @@ details{padding:.8rem;border:1px solid #344257;border-radius:.4rem;margin:.6rem 
 </style>
 </head>
 <body>
-<header><p class="badge">All ${required.length} required reviewers approved this candidate</p>
-<h1>${escape(narrative.title)}</h1>
+<header><p class="badge">All ${reviewers} required reviewers approved this candidate</p>
+<h1>${escape(title)}</h1>
 <div class="cards">${cards}</div></header>
 <main>
 ${executiveSummary}
-${section("Run and candidate", fields([
-    ["Run", run.id], ["Repository", run.directory], ["Orchestrator", run.root],
-    ["Candidate", run.candidate.id],
-    ["UI changes", run.candidate.ui?.changes ?? "Not recorded (legacy run)"],
-    ["Generated", new Date(run.reportRequest.created).toISOString()],
-  ]))}
-${section("Final review verdicts", verdicts)}${run.candidateIgnore === undefined ? "" : "\n" +
-    section("Candidate exclusions", "<p>Only untracked generated paths matching these enrolled patterns are excluded. Tracked files and previously reviewed paths remain protected.</p>" +
-      pre(JSON.stringify(run.candidateIgnore, null, 2)))}
-${run.workflow ? section("Reviewer selection", details("Saved configuration and agent descriptions", pre(JSON.stringify(run.workflow, null, 2))) +
-    historyByPhase(run, "REVIEWERS_SELECTED").map(entry =>
-      `<article><h3>${escape(entry.candidate)}</h3><p>Mandatory reviewers were included automatically.</p>${
-        fields(entry.decisions.map(decision => [
-          `${decision.reviewer}: ${decision.action}`, decision.reason,
-        ]))}</article>`).join("")) : ""}
-${section("Orchestrator triage", triageHistory)}
-${section("Findings, fixes, and owner verification", findings)}
-${section("Final implementation and test evidence", pre(run.candidate.summary) + pre(run.candidate.evidence) + pre(run.candidate.ui?.evidence))}
-${section("Earlier review rounds", rounds || "<p>This candidate passed on its first review round.</p>")}
-${section("Task and requirements", details("Original task", pre(run.requirements)))}
-${run.plan ? section("Plan review and clarifications",
-    fields([["Plan file", run.plan.path], ["Plan SHA-256", run.plan.sha256]]) +
-    details("Referenced plan", pre(run.plan.content)) +
-    historyByPhase(run, "PLAN_REVIEWED").map(entry =>
-      `<article><h3>${escape(entry.decision)}</h3>${pre(entry.summary)}${
-        (entry.questions ?? []).map(question => pre(question)).join("")}${
-        (entry.answers ?? []).map(answer => fields([
-          ["Question", answer.question], ["Answer", answer.answer],
-        ])).join("")}</article>`).join("")) : ""}
-${section("Limitations", pre(narrative.limitations) + `<p>${approvalText} Review and finite testing do not prove the absence of defects. Evidence is reported by the named agents, not independently certified by this renderer.</p>`)}
+${ledger}
 </main>
 </body>
 </html>
@@ -239,8 +354,13 @@ export async function writeReport(run, narrative, provenance) {
       requireThat(owned, "An existing report is not a recorded swarm artifact.");
       // Publication may have completed before an upgrade saved the approval.
       if (owned.sha256 !== artifact.sha256) {
-        const previous = renderReport(run, narrative, { legacyApprovalText: true });
-        if (sha256(previous) === owned.sha256) content = previous;
+        for (const legacyApprovalText of [false, true]) {
+          const previous = renderReport(run, narrative, { legacyLayout: true, legacyApprovalText });
+          if (sha256(previous) === owned.sha256) {
+            content = previous;
+            break;
+          }
+        }
       }
       await sameFile(destination, content, owned);
     }

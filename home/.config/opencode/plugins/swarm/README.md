@@ -818,6 +818,11 @@ as a self-contained HTML document with:
   repairs/dismissals, and final owner verification.
 - Final and earlier-round test/review evidence, original task, and limitations.
 
+The summary leads with the outcome, key findings, verification, risks, and
+next action. Use **On this page** (or **Jump to section** on narrow screens)
+to go directly to the review rounds, findings, or test evidence.
+Expand a finding to see the reproduction steps and the owner's verification.
+
 ### Executive summary contract
 
 The executive summary is a 2–3 minute decision brief, not a copy of the review

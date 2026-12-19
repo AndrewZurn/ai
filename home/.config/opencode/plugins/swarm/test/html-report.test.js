@@ -103,9 +103,34 @@ test("HTML summarizes authoritative verdicts, findings, triage, fixes, evidence,
   const executive = html.slice(html.indexOf("<h2>Executive summary</h2>"), html.indexOf("<h2>Run and candidate</h2>"));
   assert.match(executive, /<h4>Round 1<\/h4>[\s\S]+<h4>Round 2<\/h4>/);
   assert.match(executive, /<ul><li>The empty-input crash/);
+  assert.match(executive, /Key findings[\s\S]+Verification[\s\S]+Risks and limits[\s\S]+Next action[\s\S]+<h4>Round 1/);
+  assert.match(html, /<dt>Reproduction<\/dt><dd>parse\(&#39;&#39;\)<\/dd>/);
+  assert.match(html, /<dt>Owner verification<\/dt><dd>Verified the original reproduction<\/dd>/);
   assert.match(html, /point-in-time record/);
   assert.doesNotMatch(html, /<script|<iframe|<form|<link|<img/i);
   assert.match(html, /Content-Security-Policy/);
+});
+
+test("report navigation only links to rendered sections, including optional ledger entries", () => {
+  const { run, narrative } = data();
+  for (const includeOptional of [false, true]) {
+    if (includeOptional) {
+      run.plan = { path: "plan.md", sha256: "hash", content: "Check empty input." };
+      run.candidateIgnore = [];
+      run.workflow = { reviewers: Object.fromEntries(reviewers.map(role => [role, { required: true }])) };
+    }
+    const html = renderReport(run, narrative);
+    const ids = [...html.matchAll(/ id="([^"]+)"/g)].map(match => match[1]);
+    assert.equal(new Set(ids).size, ids.length);
+    const nav = html.match(/<nav [^>]+>([\s\S]*?)<\/nav>/)[1];
+    const links = new Set([...nav.matchAll(/href="#([^"]+)"/g)].map(match => match[1]));
+    for (const id of ["summary", "rounds", "verdicts", "findings", "evidence", "limits", "top"]) {
+      assert(links.has(id), id);
+    }
+    for (const id of ["plan", "selection", "exclusions"]) assert.equal(links.has(id), includeOptional);
+    for (const id of links) assert(ids.includes(id), id);
+    assert.doesNotMatch(html, /(?:href|src)="(?!#)|@import|url\((?!#)/i);
+  }
 });
 
 test("custom reviewer history and escaped selection reasons appear without fixed reviewer names", () => {
@@ -151,9 +176,9 @@ test("reviewer sections label missing reports separately from recorded verdicts 
   missing.findings = ["No finding or verification evidence was submitted."];
   const html = renderReport(run, narrative);
   const executive = html.slice(html.indexOf("<h2>Executive summary</h2>"), html.indexOf("<h2>Run and candidate</h2>"));
-  assert.match(executive, /<h5>test-engineer — No report recorded<\/h5>/);
-  assert.match(executive, /<h5>adversarial-reviewer — changes_requested<\/h5>/);
-  assert.match(executive, /<h5>test-engineer — approve<\/h5>/);
+  assert.match(executive, /<h5>test-engineer <span class="verdict missing">No report recorded<\/span><\/h5>/);
+  assert.match(executive, /<h5>adversarial-reviewer <span class="verdict changes_requested">Changes requested<\/span><\/h5>/);
+  assert.match(executive, /<h5>test-engineer <span class="verdict approve">Approved<\/span><\/h5>/);
   assert.match(executive, /No new findings; the empty-input regression passes/);
 });
 
@@ -167,7 +192,7 @@ test("historical UI reports keep their reviewer subsection even without legacy U
     reviewer: uiReviewer, summary: "Focus order needs repair.", findings: ["Keyboard order skips the save button."],
   });
   const html = renderReport(run, narrative);
-  assert.match(html, /<h5>ui-design-reviewer — changes_requested<\/h5>/);
+  assert.match(html, /<h5>ui-design-reviewer <span class="verdict changes_requested">Changes requested<\/span><\/h5>/);
 });
 
 test("round coverage is complete, unique and chronological even with repeated history snapshots", () => {
@@ -248,6 +273,7 @@ test("all model/reviewer text is escaped rather than executable HTML", () => {
   }
   for (const key of ["findings", "verification", "actions"]) narrative.executiveSummary[key] = payload;
   run.requirements = payload;
+  run.directory = `/repo/${payload}`;
   run.findings[0].description = payload;
   run.findings[0].decisions[0].triage.reason = payload;
   run.reports["test-engineer"].evidence = payload;
@@ -326,6 +352,17 @@ test("writes a private self-contained report at repository-root/.swarms with saf
   assert.equal((await snapshot(root, artifacts)).digest, before.digest, "report must not invalidate candidate");
   await assert.rejects(write(run, { ...narrative, summary: "Different report" }), /refusing to overwrite/);
   assert.match(await fs.readFile(report.path, "utf8"), /independently verified/);
+});
+
+test("both pre-redesign layouts retain their original bytes for publication retries", () => {
+  const { run, narrative } = data();
+  for (const [legacyApprovalText, expected] of [
+    [false, "20c0e9119f3625165c85dbb68de59cfc4716bd8a8a655f2ead8248705955c053"],
+    [true, "538154e4db3e4e61029b8d6ea12edd15f4f121d21a627158326d3dd7cbe9129a"],
+  ]) {
+    const legacy = renderReport(run, narrative, { legacyLayout: true, legacyApprovalText });
+    assert.equal(createHash("sha256").update(legacy).digest("hex"), expected);
+  }
 });
 
 test("publication retry accepts an unchanged report published before the approval wording changed", async t => {
@@ -494,11 +531,12 @@ test("upgrade retries preserve exact legacy HTML bytes after publication before 
   const { root, run, narrative, record, write } = await fixture(t);
   assert.equal(Object.hasOwn(run, "candidateIgnore"), false);
   // Old reports have no exclusions section, including no extra blank line.
-  const withPolicy = renderReport({ ...run, candidateIgnore: [] }, narrative);
+  const withPolicy = renderReport({ ...run, candidateIgnore: [] }, narrative, { legacyLayout: true });
   assert.match(withPolicy, /Candidate exclusions/);
   const legacyContent = withPolicy.replace(/\n<section><h2>Candidate exclusions<\/h2>.*?<\/section>/, "");
   assert.notEqual(legacyContent, withPolicy);
-  assert.equal(renderReport(run, narrative), legacyContent);
+  assert.equal(renderReport(run, narrative, { legacyLayout: true }), legacyContent);
+  assert.notEqual(renderReport(run, narrative), legacyContent);
   await fs.mkdir(path.join(root, ".swarms"), { mode: 0o700 });
   const file = path.join(root, ".swarms", reportFilename(run));
   await fs.writeFile(file, legacyContent, { mode: 0o600 });
