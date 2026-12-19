@@ -8,31 +8,31 @@
     "ca_file": "/Library/Application Support/Netskope/STAgent/data/nscacert.pem"
   },
   "config": {
-    "model": "openai/gpt-6.2-sol",
+    "model": "openai/gpt-6.3-astra#high",
     "agents": {
       "build": {
-        "model": "openai/gpt-6.2-sol#medium"
+        "model": "github-copilot/gemini-4-neon#xhigh"
       },
       "plan": {
-        "model": "openai/gpt-6.2-astra#high"
+        "model": "openai/gpt-6.3-astra#high"
       },
       "orchestrator": {
-        "model": "openai/gpt-6.2-astra#high"
+        "model": "openai/gpt-6.3-astra#high"
       },
       "builder": {
-        "model": "openai/gpt-6.2-sol#medium"
+        "model": "github-copilot/gemini-4-neon#xhigh"
       },
       "test-engineer": {
-        "model": "openai/gpt-6.2-sol#medium"
+        "model": "openai/gpt-6.3-astra#medium"
       },
       "ui-design-reviewer": {
-        "model": "openai/gpt-6.2-sol#medium"
+        "model": "openai/gpt-6.3-astra#medium"
       },
       "specification-reviewer": {
-        "model": "openai/gpt-6.2-astra#medium"
+        "model": "openai/gpt-6.3-astra#medium"
       },
       "adversarial-reviewer": {
-        "model": "openai/gpt-6.2-astra#medium"
+        "model": "openai/gpt-6.3-astra#medium"
       }
     },
     "policies": [
