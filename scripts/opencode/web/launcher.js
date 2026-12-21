@@ -32,15 +32,27 @@ export function openLauncher(onStarted) {
       <button class="refresh">Refresh</button></header>
     <div class="selection">
       <label>OpenCode project<select disabled autofocus></select></label>
-      <div class="path"></div>
-      <label>Plan<input type="search" placeholder="Search plans…" autocomplete="off" disabled></label>
-      <div class="plans" role="radiogroup" aria-label="Markdown plans"></div>
-      <small class="hint"></small>
-      <label>Additional instructions <span class="muted">(optional)</span>
-        <textarea maxlength="8192" placeholder="Add constraints or acceptance criteria."></textarea>
-      </label>
+      <div class="checkout" hidden>
+        <label hidden>Worktree<select></select></label>
+        <div class="branch"><strong></strong><button class="new-tree" aria-expanded="false">New worktree…</button></div>
+        <div class="path"></div>
+        <small class="availability"></small>
+        <div class="create-tree" hidden>
+          <label>New branch name<input type="text" maxlength="200" autocomplete="off" spellcheck="false"></label>
+          <small></small>
+          <button class="create" disabled>Create worktree</button>
+        </div>
+      </div>
+      <div class="instructions">
+        <label>Plan<input type="search" placeholder="Search plans…" autocomplete="off" disabled></label>
+        <div class="plans" role="radiogroup" aria-label="Markdown plans"></div>
+        <small class="hint"></small>
+        <label>Additional instructions <span class="muted">(optional)</span>
+          <textarea maxlength="8192" placeholder="Add constraints or acceptance criteria."></textarea>
+        </label>
+      </div>
     </div>
-    <div class="progress" hidden><strong></strong><div class="path"></div></div>
+    <div class="progress" hidden><strong></strong><div class="path directory"></div><div class="path plan"></div></div>
     <p role="status"></p>
     <div class="toolbar">
       <button class="close">Cancel</button>
@@ -48,11 +60,13 @@ export function openLauncher(onStarted) {
       <button class="primary" disabled>Start swarm</button>
     </div>`;
   const get = selector => dialog.querySelector(selector);
-  const project = get("select"), search = get("input"), list = get(".plans");
+  const project = get("select"), search = get('[type="search"]'), list = get(".plans");
+  const trees = get(".checkout select"), newTree = get(".new-tree"), form = get(".create-tree");
+  const branch = get(".create-tree input"), create = get(".create");
   const start = get(".primary"), refresh = get(".refresh"), permission = get(".permission");
   const status = get('[role="status"]'), selection = get(".selection"), close = get(".close");
   const progress = get(".progress");
-  let projects = [], selected, timer;
+  let selected, timer;
   signal.addEventListener("abort", () => clearTimeout(timer));
   close.onclick = closeLauncher;
 
@@ -67,7 +81,8 @@ export function openLauncher(onStarted) {
       radio.type = "radio";
       radio.name = "plan";
       radio.value = plan.key;
-      radio.onchange = () => { start.disabled = false; };
+      radio.disabled = Boolean(selected.blocked);
+      radio.onchange = () => { start.disabled = Boolean(selected.blocked); };
       label.append(radio, document.createTextNode(plan.path));
       list.append(label);
     }
@@ -77,24 +92,87 @@ export function openLauncher(onStarted) {
         selected && !selected.issue ? "No Markdown files found under plans/." : ""].filter(Boolean).join(" ");
   }
 
+  function creating(open) {
+    form.hidden = !open;
+    start.hidden = get(".instructions").hidden = open;
+    newTree.setAttribute("aria-expanded", String(open));
+    newTree.textContent = open ? "Back to plans" : "New worktree…";
+    branch.value = "";
+    create.disabled = true;
+    if (open) branch.focus();
+  }
+
   function select() {
-    selected = projects.find(p => p.id === project.value);
-    get(".path").textContent = selected?.directory ?? "";
+    creating(false);
+    get(".checkout").hidden = false;
+    trees.replaceChildren(...selected.trees.map((t, i) =>
+      new Option(`${i ? "" : "Main checkout · "}${t.branch || t.directory}`, t.key)));
+    trees.value = selected.tree;
+    trees.parentElement.hidden = selected.trees.length < 2;
+    get(".branch strong").textContent = selected.branch;
+    get(".path").textContent = selected.directory;
+    const availability = get(".availability");
+    availability.textContent = selected.launch ? "Enrollment in progress." : selected.blocked ||
+      (selected.recheck ? "Clean · Start swarm will verify the previous stop." : "Clean · Available");
+    availability.classList.toggle("warning", Boolean(selected.blocked || selected.recheck));
+    newTree.disabled = selected.head === "(initial)";
+    get(".create-tree small").textContent =
+      `Start from ${selected.branch} at ${selected.head.slice(0, 10)}. Only committed files and plans carry over. The worktree stays after the run.`;
     search.value = "";
-    search.disabled = !selected?.plans.length || Boolean(selected?.launch);
-    get("textarea").disabled = Boolean(selected?.launch);
-    start.textContent = selected?.launch ? "Check launch" : "Start swarm";
+    search.disabled = !selected.plans.length || Boolean(selected.launch);
+    get("textarea").disabled = Boolean(selected.launch);
+    start.textContent = selected.launch ? "Check launch" : "Start swarm";
     filter();
   }
-  project.onchange = () => {
-    get("textarea").value = "";
-    status.textContent = "";
-    select();
-  };
+  project.onchange = () => loadCheckout();
+  trees.onchange = () => loadCheckout(trees.value);
   search.oninput = filter;
+  newTree.onclick = () => creating(form.hidden);
+  branch.oninput = () => { create.disabled = !branch.value.trim(); };
+  create.onclick = async () => {
+    if (!selected || !branch.value.trim()) return;
+    selection.inert = refresh.disabled = true;
+    status.textContent = "Creating worktree…";
+    try {
+      const response = await authFetch("/action", { method: "POST", signal,
+        headers: { "Content-Type": "application/json", "X-Swarm-Action": "confirm" },
+        body: JSON.stringify({ action: "createWorktree", project: selected.id, tree: selected.tree,
+          source: selected.source, branch: branch.value.trim() }) });
+      const result = await response.json();
+      if (signal.aborted) return;
+      if (!response.ok) throw new Error(result.message || "Cannot create worktree.");
+      await loadCheckout(result.tree);
+    } catch (error) {
+      if (!signal.aborted) status.textContent = `${error.message} Refresh before retrying.`;
+    } finally { selection.inert = refresh.disabled = false; }
+  };
+
+  async function loadCheckout(tree) {
+    selected = null;
+    selection.inert = refresh.disabled = start.disabled = true;
+    get(".checkout").hidden = true;
+    if (!tree) get("textarea").value = "";
+    creating(false);
+    filter();
+    status.textContent = "Checking branch and plans…";
+    try {
+      const query = new URLSearchParams({ project: project.value, ...(tree && { tree }) });
+      const response = await authFetch(`/checkout?${query}`, { signal });
+      if (response.status === 404) throw new Error("Restart oc2-swarms web to load worktree support.");
+      const result = await response.json();
+      if (signal.aborted) return;
+      if (!response.ok) throw new Error(result.message || "Cannot inspect this checkout.");
+      selected = result;
+      select();
+      status.textContent = "";
+    } catch (error) {
+      if (!signal.aborted) status.textContent = error.message;
+    } finally { selection.inert = refresh.disabled = false; }
+  }
 
   async function load() {
-    const previous = selected?.id;
+    const previous = project.value;
+    const tree = selected?.tree;
     project.disabled = refresh.disabled = start.disabled = true;
     selection.inert = true;
     status.textContent = "Looking for project plans…";
@@ -103,18 +181,19 @@ export function openLauncher(onStarted) {
       if (!response.ok) throw new Error();
       const rows = await response.json();
       if (signal.aborted) return;
-      projects = rows;
       project.replaceChildren();
-      for (const p of projects) {
+      for (const p of rows) {
         const count = p.plans.length;
         project.add(new Option(`${p.name} · ${p.launch ? "Starting" : `${count} plan${count === 1 ? "" : "s"}`}`, p.id));
       }
-      if (projects.some(p => p.id === previous)) project.value = previous;
-      else get("textarea").value = "";
-      select();
-      project.disabled = !projects.length;
+      if (rows.some(p => p.id === previous)) project.value = previous;
+      project.disabled = !rows.length;
+      if (rows.length) return await loadCheckout(project.value === previous ? tree : undefined);
+      selected = null;
+      get(".checkout").hidden = true;
+      filter();
       selection.inert = false;
-      status.textContent = projects.length ? "" : "No projects found. Open a Git checkout in OpenCode first.";
+      status.textContent = "No projects found. Open a Git checkout in OpenCode first.";
     } catch {
       if (!signal.aborted) status.textContent = "Cannot load OpenCode projects. Check the service and refresh.";
     } finally { refresh.disabled = false; }
@@ -130,6 +209,7 @@ export function openLauncher(onStarted) {
     close.textContent = "Cancel";
     status.textContent = message;
     selected.launch = null;
+    selected.launchBranch = null;
     select();
   }
 
@@ -148,10 +228,11 @@ export function openLauncher(onStarted) {
         return;
       }
       const { root, request } = result;
-      if (result.path) get(".progress .path").textContent = result.path;
+      if (result.path) get(".progress .plan").textContent = result.path;
       permission.hidden = !request;
       if (request) permission.onclick = () => {
-        openOperator({ root, launch, title: selected.name }, "permission", request, () => {});
+        openOperator({ root, launch, title: selected.name, branch: selected.launchBranch ?? selected.branch,
+          directory: selected.directory }, "permission", request, () => {});
       };
       status.textContent = request ? request.label :
         result.message ? `${result.message} ${root}` : "Waiting for OpenCode to enroll the plan…";
@@ -164,11 +245,12 @@ export function openLauncher(onStarted) {
 
   start.onclick = async () => {
     const plan = list.querySelector(":checked")?.value;
-    if (!selected || (!selected.launch && !plan)) return;
+    if (!selected || (!selected.launch && (!plan || selected.blocked))) return;
     selection.hidden = true;
     progress.hidden = false;
-    get(".progress strong").textContent = selected.name;
-    get(".progress .path").textContent = selected.plans.find(p => p.key === plan)?.path ?? selected.directory;
+    get(".progress strong").textContent = `${selected.name} · ${selected.launchBranch ?? selected.branch}`;
+    get(".progress .directory").textContent = selected.directory;
+    get(".progress .plan").textContent = selected.plans.find(p => p.key === plan)?.path ?? "";
     start.hidden = refresh.disabled = true;
     close.textContent = "Close";
     close.focus();
@@ -178,7 +260,8 @@ export function openLauncher(onStarted) {
     try {
       const response = await authFetch("/action", { method: "POST", signal,
         headers: { "Content-Type": "application/json", "X-Swarm-Action": "confirm" },
-        body: JSON.stringify({ action: "launch", project: selected.id, plan, task: get("textarea").value, submission }) });
+        body: JSON.stringify({ action: "launch", project: selected.id, tree: selected.tree, plan,
+          task: get("textarea").value, submission }) });
       if (!response.ok) {
         const reply = await response.json();
         if (!signal.aborted) failed(reply.message || "Launch failed.");

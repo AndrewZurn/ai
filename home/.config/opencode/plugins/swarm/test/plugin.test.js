@@ -12,6 +12,7 @@ import { SwarmController } from "../lib/controller.js";
 import { ControllerRuntime } from "../lib/runtime.js";
 import { planRevision } from "../lib/plan.js";
 import { checkoutIdentity } from "../lib/file-stat.js";
+import { branchState } from "../lib/web-checkout.js";
 
 const root = "ses_root";
 
@@ -154,15 +155,24 @@ async function pluginHost(t, options = {}) {
   };
 }
 
+async function webCommand(directory, file) {
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "core.hooksPath=/dev/null", ...args], { cwd: directory });
+  git("add", ".");
+  git("commit", "--allow-empty", "--no-gpg-sign", "-qm", "Commit plan");
+  const checkout = await checkoutIdentity(directory);
+  const revision = planRevision(file, await fs.stat(file));
+  const branch = await branchState(directory);
+  return `--web ${checkout}:${revision}:${branch.revision} --plan ${JSON.stringify(path.relative(directory, file))}`;
+}
+
 test("web launches guard the selected file across permission waits and enter normal plan review", async t => {
   const host = await pluginHost(t);
   const file = path.join(host.directory, "plans", "new plan.md");
   await fs.mkdir(path.dirname(file));
   await fs.writeFile(file, "# Original plan");
-  const checkout = await checkoutIdentity(host.directory);
-  const command = async () => `--web ${checkout}:${planRevision(file, await fs.stat(file))} --plan "plans/new plan.md"`;
   await host.load();
-  const initial = await command();
+  const initial = await webCommand(host.directory, file);
   const authorize = host.ctx.permission.assert;
   host.ctx.permission.assert = async input => {
     await authorize(input);
@@ -172,14 +182,14 @@ test("web launches guard the selected file across permission waits and enter nor
   assert.equal(host.active(), undefined);
   assert.equal(host.sessions.get(root).agent, "build");
   host.ctx.permission.assert = authorize;
-  const next = await command();
+  const next = await webCommand(host.directory, file);
   await fs.rename(file, `${file}.bak`);
   await fs.symlink(path.join(host.directory, "PLAN.md"), file);
-  await assert.rejects(host.command("swarm", next), /selected plan changed/);
+  await assert.rejects(host.command("swarm", next), /Uncommitted changes/);
   assert.equal(host.prompts.length, 0);
   await fs.unlink(file);
   await fs.rename(`${file}.bak`, file);
-  await host.command("swarm", await command());
+  await host.command("swarm", await webCommand(host.directory, file));
   assert.equal(host.active().phase, "PLAN_REVIEW");
   assert.equal(host.active().plan.content, "# Replacement plan");
   assert.equal(host.active().requirements, "Implement the referenced plan.");
@@ -195,7 +205,7 @@ for (const action of ["read", "subagent"]) {
     const file = path.join(directory, "plans", "plan.md");
     await fs.mkdir(path.dirname(file));
     await fs.writeFile(file, "# Same plan");
-    const checkout = await checkoutIdentity(directory);
+    const command = await webCommand(directory, file);
     const revision = planRevision(file, await fs.stat(file));
     await host.load();
     const authorize = host.ctx.permission.assert;
@@ -209,8 +219,41 @@ for (const action of ["read", "subagent"]) {
       await fs.rename(path.join(old, "plans"), path.join(directory, "plans"));
       assert.equal(planRevision(file, await fs.stat(file)), revision);
     };
-    await assert.rejects(host.command("swarm", `--web ${checkout}:${revision} --plan "plans/plan.md"`),
+    await assert.rejects(host.command("swarm", command),
       /selected checkout changed/);
+    assert.equal(host.active(), undefined);
+    assert.equal(host.prompts.length, 0);
+  });
+}
+
+for (const change of ["branch", "untracked", "shared branch", "hidden index"]) {
+  test(`web enrollment rejects ${change} changes while awaiting dispatch permission`, async t => {
+    const host = await pluginHost(t);
+    const file = path.join(host.directory, "plans/plan.md");
+    await fs.mkdir(path.dirname(file));
+    await fs.writeFile(file, "Plan");
+    const command = await webCommand(host.directory, file);
+    await host.load();
+    const authorize = host.ctx.permission.assert;
+    host.ctx.permission.assert = async input => {
+      await authorize(input);
+      if (input.action !== "subagent") return;
+      host.ctx.permission.assert = authorize;
+      const git = (...args) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args],
+        { cwd: host.directory, encoding: "utf8" }).trim();
+      if (change === "branch") git("switch", "-qc", "different");
+      else if (change === "shared branch") {
+        const linked = `${host.directory}-same-branch`;
+        t.after(() => fs.rm(linked, { recursive: true, force: true }));
+        git("worktree", "add", "-q", "--force", linked, git("branch", "--show-current"));
+      } else if (change === "hidden index") {
+        git("update-index", "--assume-unchanged", "PLAN.md");
+        await fs.writeFile(path.join(host.directory, "PLAN.md"), "Hidden edit");
+      } else await fs.writeFile(path.join(host.directory, "new.txt"), "new work");
+    };
+    const error = { branch: /branch or commit changed/, untracked: /Uncommitted changes/,
+      "shared branch": /checked out more than once/, "hidden index": /assume-unchanged/ };
+    await assert.rejects(host.command("swarm", command), error[change]);
     assert.equal(host.active(), undefined);
     assert.equal(host.prompts.length, 0);
   });

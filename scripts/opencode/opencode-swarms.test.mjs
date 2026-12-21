@@ -189,6 +189,22 @@ test("recheck confirms an approved run only after reading the entire idle sessio
   assert(f.calls.every(call => call.method === "get" || /\/(inspect|recheck)$/.test(call.endpoint)));
 });
 
+test("recheck keeps a cancelled run cancelled and preserves queued descendant input", async () => {
+  const f = fixture();
+  Object.assign(f.saved, { phase: "CANCELLED", stopFailures: [{ sessionID: "ses_child" }] });
+  for (const session of f.sessions.values()) session.time.idle = 3;
+  f.inboxes.clear();
+  f.inboxes.set("ses_nested", [{ id: "msg_keep" }]);
+  const args = ["recheck", "run_test", "--directory", "/repo"];
+  assert.equal(await f.invoke(args), 2);
+  assert.deepEqual(f.inboxes.get("ses_nested"), [{ id: "msg_keep" }]);
+  f.inboxes.clear();
+  assert.equal(await f.invoke(args), 0);
+  assert.equal(f.saved.phase, "CANCELLED");
+  assert.deepEqual(f.saved.stopFailures, []);
+  assert(f.calls.every(call => call.method === "get" || /\/(inspect|recheck)$/.test(call.endpoint)));
+});
+
 test("recheck distinguishes unavailable inspection from an invalid target in both lookup modes", async () => {
   for (const lookup of [[], ["--directory", "/repo"]]) {
     const f = fixture();

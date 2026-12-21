@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -18,13 +19,22 @@ async function fixture(t) {
   const file = path.join(directory, filename);
   await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.writeFile(file, "# Private instructions");
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Swarm test", "-c", "user.email=test@example.invalid",
+    "-c", "core.hooksPath=/dev/null", ...args], { cwd: directory, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  git("add", ".");
+  git("commit", "--no-gpg-sign", "-qm", "Baseline");
   const project = { id: "p1", canonical: directory, name: "Team", vcs: "git" };
-  const state = { projects: [project], snapshot: null, permissions: [], calls: [], directory, file, tmp,
+  const state = { projects: [project], snapshot: null, permissions: [], calls: [], directory, file, tmp, git,
     owner: { directory, project: { directory, canonical: directory, id: project.id } }, sessionProject: project.id };
   const api = async (method, route, options = {}) => {
     const { data } = options;
     state.calls.push({ method, route, ...options });
     if (route === "/api/project") return state.projects;
+    if (state.handle) {
+      const result = await state.handle(method, route, options);
+      if (result !== undefined) return result;
+    }
     assert.equal(options.directory, directory);
     if (route.endsWith("/inspect")) return { output: state.snapshot };
     if (route === "/api/location") {
@@ -47,10 +57,11 @@ async function fixture(t) {
       state.snapshot = { root, directory, runID: "run_1", phase: "PLAN_REVIEW" };
     } else assert.fail(`Unexpected ${method} ${route}`);
   };
-  state.data = monitorData(api, async () => true);
+  state.data = monitorData(api, async () => true, { worktreeBase: path.join(tmp, "worktrees") });
   state.launch = async () => {
-    const [row] = await state.data.projects();
-    return { action: "launch", project: row.id, plan: row.plans[0].key,
+    const [project] = await state.data.projects();
+    const row = await state.data.checkout(project.id);
+    return { action: "launch", project: row.id, tree: row.tree, plan: row.plans[0].key,
       task: "Keep the API.\nAdd tests.", submission: crypto.randomUUID() };
   };
   return state;
@@ -108,7 +119,7 @@ test("duplicate registrations resolve to the checkout's current OpenCode project
   const { launch } = await f.data.act(input);
   assert.deepEqual(await f.data.launchStatus(launch), { root, id: "run_1" });
   assert.deepEqual(f.calls.map(c => c.route).filter(route => route === "/api/location" || route.startsWith("/api/session")),
-    ["/api/location", "/api/session", `/api/session/${root}/command`]);
+    ["/api/location", "/api/location", "/api/session", `/api/session/${root}/command`]);
 });
 
 test("changed registrations, archived owners and mismatched locations cannot create a session", async t => {
@@ -150,8 +161,9 @@ test("web enrollment uses a fresh project session and opens only its confirmed r
   await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
-  const [project] = await (await fetch(`${base}/projects`)).json();
-  const body = { action: "launch", project: project.id, plan: project.plans[0].key,
+  const [row] = await (await fetch(`${base}/projects`)).json();
+  const project = await (await fetch(`${base}/checkout?project=${row.id}`)).json();
+  const body = { action: "launch", project: project.id, tree: project.tree, plan: project.plans[0].key,
     submission: crypto.randomUUID(), task: "Make it work.\nTest it." };
   const post = origin => fetch(`${base}/action`, { method: "POST", body: JSON.stringify(body),
     headers: { Origin: origin, "X-Swarm-Action": "confirm", "Content-Type": "application/json" } });
@@ -174,7 +186,7 @@ test("launch rechecks project membership, plan identity, links and checkout iden
   const f = await fixture(t);
   const input = await f.launch();
   const reject = overrides => assert.rejects(f.data.act({ ...input, submission: crypto.randomUUID(), ...overrides }),
-    /unavailable|changed/);
+    /unavailable|changed|not a git repository/i);
   await reject({ project: f.directory });
   await reject({ plan: "../other.md" });
   f.projects[0].time = { archived: 123 };
@@ -192,7 +204,7 @@ test("launch rechecks project membership, plan identity, links and checkout iden
   await fs.mkdir(f.directory);
   await fs.rename(path.join(old, "plans"), path.join(f.directory, "plans"));
   await reject({ plan: selected.plan });
-  assert(f.calls.every(c => c.route === "/api/project"));
+  assert(f.calls.every(c => ["/api/project", "/api/location"].includes(c.route) || c.route.endsWith("/inspect")));
 });
 
 test("active runs and incomplete stops prevent session creation; wrong session locations never receive a command", async t => {
@@ -200,13 +212,138 @@ test("active runs and incomplete stops prevent session creation; wrong session l
   for (const state of [{ phase: "BUILDING" }, { phase: "BLOCKED" }, { phase: "APPROVED", stopFailures: [{}] },
     { phase: "CANCELLED", operatorStop: {} }]) {
     f.snapshot = { directory: f.directory, ...state };
-    await assert.rejects(f.data.act(await f.launch()), /unfinished/);
+    await assert.rejects(f.data.act(await f.launch()), /unfinished|pending|Unsupported recovery protocol/);
   }
   assert(!f.calls.some(c => c.route === "/api/session"));
   f.snapshot = { directory: f.directory, phase: "CANCELLED" };
   f.location = "/wrong";
   await assert.rejects(f.data.act(await f.launch()), /root session/);
   assert(!f.calls.some(c => c.route.endsWith("/command")));
+});
+
+test("launch rechecks an idle cancelled tree without interruption, and refuses live or queued work", async t => {
+  const f = await fixture(t);
+  const previous = { directory: f.directory, root: "old", runID: "run_previous", phase: "CANCELLED",
+    protocolVersion: 3, stopRevision: 1, stopFailures: [{ sessionID: "builder" }],
+    sessions: [{ sessionID: "old" }, { sessionID: "builder" }] };
+  f.snapshot = previous;
+  let busy = true, queued = true, confirmations = 0;
+  f.handle = async (method, route, { data }) => {
+    if (route.startsWith("/api/session?")) return { data: route.includes("parentID=old") ?
+      [{ id: "builder", parentID: "old" }] : [] };
+    if (route.endsWith("/inbox")) return { data: queued ? [{ id: "keep" }] : [] };
+    if (["/api/session/old", "/api/session/builder"].includes(route)) return { data: { time: { busy: Number(busy) } } };
+    if (route.endsWith("/recheck")) {
+      assert.deepEqual(data.input, { runID: previous.runID, expectedStopRevision: 1, inboxesChecked: true });
+      confirmations++;
+      return { output: { ...previous, stopRevision: 2, stopFailures: [] } };
+    }
+  };
+  const row = await f.data.checkout("p1");
+  assert.equal(row.recheck, true);
+  assert.equal(row.blocked, undefined);
+  await assert.rejects(f.data.act(await f.launch()), /busy/);
+  busy = false;
+  await assert.rejects(f.data.act(await f.launch()), /queued input/);
+  assert.equal(confirmations, 0);
+  assert(!f.calls.some(c => c.route === "/api/session"));
+  queued = false;
+  const { launch } = await f.data.act(await f.launch());
+  assert.deepEqual(await f.data.launchStatus(launch), { root, id: "run_1" });
+  assert.equal(confirmations, 1);
+  assert(!f.calls.some(c => c.method === "delete" || c.route.includes("/interrupt")));
+});
+
+test("the selected branch must remain clean and on the displayed commit through launch", async t => {
+  const f = await fixture(t);
+  const input = await f.launch();
+  const retry = () => f.data.act({ ...input, submission: crypto.randomUUID() });
+  const other = path.join(f.directory, "other");
+  await fs.writeFile(other, "new");
+  assert.match((await f.data.checkout("p1")).blocked, /Uncommitted/);
+  await assert.rejects(retry(), /Uncommitted/);
+  f.git("add", "other");
+  await assert.rejects(retry(), /Uncommitted/);
+  f.git("commit", "--no-gpg-sign", "-qm", "Change HEAD");
+  await assert.rejects(retry(), /changed/);
+  const next = await f.launch();
+  await fs.writeFile(other, "edited");
+  await assert.rejects(f.data.act(next), /Uncommitted/);
+  f.git("restore", "other");
+  f.git("switch", "-qc", "new-branch");
+  await assert.rejects(f.data.act({ ...next, submission: crypto.randomUUID() }), /changed/);
+  assert(!f.calls.some(c => c.route === "/api/session"));
+});
+
+for (const flag of ["assume-unchanged", "skip-worktree"]) {
+  test(`web launch refuses files hidden by ${flag} before creating a session`, async t => {
+    const f = await fixture(t);
+    const input = await f.launch();
+    f.git("update-index", `--${flag}`, filename);
+    assert.match((await f.data.checkout("p1")).blocked, /assume-unchanged or skip-worktree/);
+    await assert.rejects(f.data.act(input), /assume-unchanged or skip-worktree/);
+    await fs.writeFile(f.file, "Hidden edit");
+    assert.equal(f.git("status", "--porcelain"), "");
+    await assert.rejects(f.data.act(await f.launch()), /assume-unchanged or skip-worktree/);
+    assert(!f.calls.some(c => c.route === "/api/session"));
+  });
+}
+
+test("an explicit worktree uses committed plans and launches independently of an occupied main checkout", async t => {
+  const f = await fixture(t);
+  const input = await f.launch();
+  f.snapshot = { directory: f.directory, phase: "BUILDING", runID: "run_main", root: "ses_main" };
+  await assert.rejects(f.data.act(input), /unfinished/);
+  await fs.writeFile(f.file, "Uncommitted changes");
+  const main = await f.data.checkout("p1");
+  assert.match(main.blocked, /BUILDING/);
+  const request = { action: "createWorktree", project: main.id, tree: main.tree,
+    source: main.source, branch: "feature/parallel" };
+  for (const branch of ["--force", "bad name", "../escape", "main"])
+    await assert.rejects(f.data.act({ ...request, branch }), /branch/);
+  await assert.rejects(f.data.act({ ...request, source: "stale" }), /changed/);
+  await assert.rejects(f.data.checkout("p1", f.tmp), /changed/);
+  assert.equal((await f.data.checkout("p1")).trees.length, 1);
+  const { tree } = await f.data.act(request);
+  assert(!f.calls.some(c => c.route === "/api/session"));
+  const directory = (await f.data.checkout("p1")).trees.find(t => t.key === tree).directory;
+  const identity = await checkoutIdentity(directory);
+  let linked = null, ready = false;
+  f.handle = async (method, route, options) => {
+    if (options.directory !== directory) return;
+    if (route === "/api/plugin") {
+      ready = true;
+      return {};
+    }
+    if (route.endsWith("/inspect") && !ready)
+      throw Object.assign(new Error("RPC is unavailable"), { type: "rpc.unavailable" });
+    if (route.endsWith("/inspect")) return { output: linked };
+    if (route === "/api/location") return { directory, project: { directory, id: "p1", canonical: f.directory } };
+    if (route === "/api/session") {
+      assert.equal(options.data.location.directory, directory);
+      return { data: { id: root, projectID: "p1", location: { directory } } };
+    }
+    if (route.endsWith("/command")) {
+      const command = planCommand(options.data.text);
+      assert.equal(command.web.checkout, identity);
+      linked = { root, directory, phase: "PLAN_REVIEW", runID: "run_linked" };
+      return {};
+    }
+  };
+  const row = await f.data.checkout("p1", tree);
+  assert.deepEqual(f.calls.filter(c => c.directory === directory).map(c => c.route),
+    ["/api/location", "/api/rpc/swarm-operator/inspect", "/api/plugin", "/api/rpc/swarm-operator/inspect"]);
+  assert.equal(row.blocked, undefined);
+  assert.equal(row.branch, request.branch);
+  assert.equal(row.head, main.head);
+  assert.equal(await fs.readFile(path.join(directory, filename), "utf8"), "# Private instructions");
+  assert.equal(await fs.readFile(f.file, "utf8"), "Uncommitted changes");
+  await assert.rejects(f.data.act({ ...input, tree, submission: crypto.randomUUID() }), /changed/);
+  const { launch } = await f.data.act({ ...input, tree, plan: row.plans[0].key, submission: crypto.randomUUID() });
+  assert.deepEqual(await f.data.launchStatus(launch), { root, id: "run_linked" });
+  assert.match((await f.data.checkout("p1", tree)).blocked, /PLAN_REVIEW/);
+  assert.equal(f.snapshot.phase, "BUILDING");
+  assert.equal(f.git("branch", "--show-current"), "main");
 });
 
 test("pending enrollment exposes only its permission, survives reopening and refuses duplicate or stale actions", async t => {
@@ -219,6 +356,7 @@ test("pending enrollment exposes only its permission, survives reopening and ref
   const input = await f.launch();
   const { launch } = await f.data.act(input);
   assert.equal((await f.data.projects())[0].launch, launch);
+  assert.equal((await f.data.checkout("p1")).launchBranch, "main");
   assert.deepEqual(await f.data.act(input), { launch });
   await assert.rejects(f.data.act({ ...input, task: "Changed" }), /different selection/);
   await assert.rejects(f.data.act(await f.launch()), /already starting/);

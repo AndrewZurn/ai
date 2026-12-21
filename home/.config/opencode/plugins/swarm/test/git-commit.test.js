@@ -93,6 +93,35 @@ test("an already staged HTML report remains staged and outside the commit", asyn
   assert(!f.git("ls-tree", "-r", "--name-only", "HEAD").includes(".swarms/"));
 });
 
+test("committing a linked worktree keeps the main branch, index and working files intact", async t => {
+  const f = await fixture(t);
+  const before = () => [f.git("rev-parse", "HEAD"), f.git("ls-files", "--stage"),
+    f.git("status", "--porcelain"), f.git("diff", "--no-ext-diff", "--no-textconv")];
+  const initial = before();
+  const directory = `${f.directory}-parallel`;
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  f.git("worktree", "add", "-qb", "parallel", directory, "HEAD");
+  await fs.writeFile(path.join(directory, "tracked"), "parallel work");
+  const candidate = { id: "other", ...await snapshot(directory) };
+  const run = { id: "linked", root: "linked-root", directory, location: directory, phase: "APPROVED",
+    candidate, htmlReport: { path: path.join(directory, f.file), candidate: candidate.id }, jobs: [] };
+  let handlers;
+  const ctx = {
+    storage: { get: async key => key.endsWith("/artifacts") ? [] : run },
+    rpc: { register: async (_, methods) => { handlers = methods; } },
+  };
+  const gate = new SwarmController(ctx, directory);
+  t.after(() => gate.close());
+  await registerOperator(ctx, gate, operatorDefinition);
+  const target = { root: run.root, runID: run.id, candidate: candidate.id, checkout: await checkoutIdentity(directory) };
+  const context = { error: (_, message) => { throw new Error(message); } };
+  const preview = await handlers.commitPreview(target, context);
+  assert.equal(preview.branch, "parallel");
+  await handlers.commit({ ...target, revision: preview.revision, message: "Parallel edit" }, context);
+  assert.equal(f.git("show", "parallel:tracked"), "parallel work");
+  assert.deepEqual(before(), initial);
+});
+
 test("an initial commit can start with no real Git index", async t => {
   const f = await fixture(t, true);
   const preview = await f.preview();

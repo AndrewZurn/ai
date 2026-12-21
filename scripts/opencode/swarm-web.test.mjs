@@ -314,6 +314,34 @@ test("web lifecycle guards stale confirmations and resumes through the fenced op
   assert.equal(control.inboxesChecked, true);
 });
 
+test("a finished run can recheck before commit without stopping sessions or modifying files", async () => {
+  const current = { root: "s", runID: "r", directory: "/repo", phase: "APPROVED", sessions: [{ sessionID: "s" }],
+    protocolVersion: 3, stopRevision: 3, stopFailures: [{ sessionID: "s" }], webCommits: true };
+  const api = async (method, route, options) => {
+    if (route === "/api/debug/location") return [{ directory: "/repo" }];
+    if (route === "/api/session/active") return { data: {} };
+    if (route.endsWith("/inspect")) return { output: structuredClone(current) };
+    if (route.endsWith("/snapshot")) return { output: { id: "r", root: "s", phase: current.phase,
+      report: "approved.html", rows: [], signals: [] } };
+    if (route.startsWith("/api/session?") || route.endsWith("/inbox")) return { data: [] };
+    if (route === "/api/session/s") return { data: { time: {} } };
+    assert.equal(route, "/api/rpc/swarm-operator/recheck");
+    assert.deepEqual(options.data.input, { runID: "r", expectedStopRevision: 3, inboxesChecked: true });
+    current.stopFailures = [];
+    current.stopRevision++;
+    return { output: current };
+  };
+  const data = monitorData(api, async () => true);
+  assert.equal((await data.fleet())[0].pendingStop, true);
+  const expected = (await data.detail("s", "r")).controls;
+  assert.equal(expected.canRecheck, true);
+  assert.equal(controlState({ ...current, operatorStop: {} }).canRecheck, false);
+  const action = { id: "r", root: "s", action: "recheck", expected };
+  assert.match((await data.act(action)).message, /Confirmed idle/);
+  assert.equal((await data.detail("s", "r")).controls.pendingStop, false);
+  await assert.rejects(data.act(action), /changed/);
+});
+
 test("web prompts bind to the live orchestrator and preserve question versus requirement semantics", async () => {
   const snapshot = { root: "root", runID: "run", directory: "/repo", phase: "BUILDING", blockID: null, stopRevision: 1, webPrompts: true };
   const input = { action: "prompt", expected: controlState(snapshot), mode: "question", text: "What changed?",
@@ -566,7 +594,7 @@ test("authenticated monitorServer requires both cookie and origin-scoped proof, 
   assert.deepEqual(await (await req("/auth/status")).json(), { required: true, authenticated: false });
 
   // Every protected endpoint rejects unauthenticated requests without touching data or observe.
-  const protectedGets = ["/fleet", "/projects", "/launch?submission=1", "/run?root=r&id=1", "/plan?root=r&id=1",
+  const protectedGets = ["/fleet", "/projects", "/checkout?project=p", "/launch?submission=1", "/run?root=r&id=1", "/plan?root=r&id=1",
     "/activity?root=r&id=1&role=builder&session=s", "/output?root=r&id=1&role=builder&session=s", "/events"];
   for (const route of protectedGets) {
     assert.equal((await req(route)).status, 401, `${route} must require sign-in`);

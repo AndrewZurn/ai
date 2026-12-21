@@ -10,6 +10,7 @@ import { recoverReportTemps, writeReport } from "./html-report.js";
 import { openReport } from "./browser.js";
 import { readPlan } from "./plan.js";
 import { checkoutIdentity } from "./file-stat.js";
+import { branchState, requireCleanBranch } from "./web-checkout.js";
 import { readWorkflow, reviewerDependencies, validateWorkflow } from "./workflow.js";
 import { ControllerRuntime } from "./runtime.js";
 import { contextPage, contextReference, packet, participantRole } from "./views.js";
@@ -1064,8 +1065,13 @@ export class SwarmController {
   }
 
   async start(sessionID, task, attachments = {}, plan, signal, web) {
-    const verifyCheckout = async () => requireThat(await checkoutIdentity(this.directory) === web.checkout,
-      "The selected checkout changed. Refresh the project list and select the plan again.");
+    const verifyCheckout = async () => {
+      requireThat(await checkoutIdentity(this.directory) === web.checkout,
+        "The selected checkout changed. Refresh the project list and select the plan again.");
+      const state = await branchState(this.directory);
+      requireCleanBranch(state, web.branch);
+      return state.branch;
+    };
     return this.locked(async () => {
       validate(inputs.start, { task, plan });
       const root = await this.ctx.session.get({ sessionID });
@@ -1083,7 +1089,7 @@ export class SwarmController {
         "An operator stop is awaiting confirmation. Retry oc2-swarms interrupt/cancel first.");
       if (this.workflowError) throw this.workflowError;
       if (this.candidateIgnoreError) throw this.candidateIgnoreError;
-      if (web) await verifyCheckout();
+      const branch = web ? await verifyCheckout() : null;
       const document = await this.loadPlan(plan, sessionID, web?.revision);
       if (web) await verifyCheckout();
       const workflow = structuredClone(this.workflow);
@@ -1111,13 +1117,13 @@ export class SwarmController {
         const message = approved
           ? `Cannot confirm the previous approved run's sessions and inboxes. Run oc2-swarms recheck ${this.run.id} when idle, then retry.`
           : `Cannot start a new run: prior child turns could not be confirmed stopped. Run oc2-swarms inspect ${this.run.id}.`;
-        await this.confirmParticipantStops(message, { idleOnly: approved });
+        await this.confirmParticipantStops(message, { idleOnly: approved || Boolean(web) });
         await this.ctx.storage.set(`${this.key}/${this.run.id}`, this.run);
       }
       this.run = {
         version: 2, id: id("run"), root: sessionID, directory: this.directory, startedAt: this.now(),
         title: runTitle(task, document), titleError: null,
-        location: root.location.directory,
+        location: root.location.directory, branch,
         requirements: task, context, plan: document,
         files: uniqueFiles([...users.flatMap(user => files(user.files)), ...files(attachments.files)]),
         skills: uniqueSkills([...users.flatMap(user => skills(user.skills)), ...skills(attachments.skills)]),

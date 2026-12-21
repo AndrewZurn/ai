@@ -411,25 +411,40 @@ Leave the command running while you watch; Ctrl+C stops the monitor. Filter the
 fleet by **Needs attention**, **In progress**, or **Finished**. Select **Tracked
 runs** to show the full fleet. Open a run to see its agent orbit.
 
-To start a run, choose **New swarm** on the fleet overview. Select an OpenCode
-project, search its plans by relative path, and select a file. Add optional
-instructions, then choose **Start swarm**. The picker scans `plans/` and its
-subfolders for `.md` and `.markdown` files in each non-archived project's main
-Git checkout, including projects with no loaded sessions. It skips symlinks and
-additional worktrees. Multiple records for the same checkout appear once.
+Choose **New swarm** on the fleet overview and select an OpenCode project.
+The dialog defaults to the current branch of its main checkout. On a clean,
+available branch, select a plan, add optional instructions, and choose **Start
+swarm**. The picker searches `plans/` and its subfolders for `.md` and
+`.markdown` files, skips symlinks, and groups duplicate project records.
 **Refresh** rescans the projects and files.
+
+Run concurrent swarms in separate Git worktrees. Select an existing worktree
+or choose **New worktree…** in the same dialog, enter a new branch name, check
+the source branch and commit, and choose **Create worktree**. The new checkout
+starts at the displayed commit. Uncommitted files (including plans) stay in
+the source checkout. Select a plan in the new checkout to launch. Worktrees
+remain under `~/.local/share/oc2-swarms/worktrees/` for review and merging.
+Creation, merging and removal are never automatic.
+
+Each checkout can have one swarm at a time. Active or blocked runs, pending
+stops and uncommitted changes prevent a direct web launch there. Git-ignored
+files and untracked generated swarm reports are excluded. If a finished run
+has a saved stop failure, **Start swarm** first verifies idle sessions and empty
+inboxes. A failed check leaves the run intact. The fleet shows unconfirmed
+stops under **Needs attention**. To verify a finished run before committing
+its changes, open the run and choose **Recheck stop…**.
 
 Each launch checks which project OpenCode assigns to the selected checkout.
 The dashboard verifies the new session's project ID and directory before it
 starts plan review. If prompted, select **Review permission**. Closing
 the dialog leaves the launch in progress; reopen **New swarm**, select the
 project, and choose **Check launch** to return to a pending request. After
-enrollment the dashboard opens the new run. Resolve or cancel an unfinished run
-before starting another in that checkout. If the plugin predates web launches,
-update it and use `/reload` in OpenCode.
+enrollment the dashboard opens the new run. When upgrading, restart the
+`oc2-swarms web` command with your usual options and refresh the browser.
+Use `/reload` in OpenCode if the plugin has not picked up the new launch format.
 
-On an **Approved** run with a completed report, choose **Commit…** before
-starting another swarm. Check the branch and file list, edit the suggested
+On an **Approved** run with a completed report, choose **Commit…** to commit
+its changes. Check the branch and file list, edit the suggested
 message, then select **Commit all changes**. This creates a local Git commit
 of the current working files, including staged and unstaged edits, deletions,
 new files, and changes that predate the swarm. Untracked files ignored by Git
@@ -471,11 +486,11 @@ the browser needs no service credentials or additional packages.
 
 `--help`, `help <command>` and `<command> --help` explain each subcommand,
 examples, options and exit codes without connecting to OpenCode.
-Listing/inspection do not start model turns. If an `APPROVED` run blocks new
+Listing/inspection do not start model turns. If an `APPROVED` or `CANCELLED` run blocks new
 enrollment, `list --all` shows the `recheck` command even when `ACTIVE` is zero.
 Leave the sessions idle and run `oc2-swarms recheck <run-id>`. It confirms
-empty inboxes and clears the saved stop failures while keeping the approval
-and report. It never interrupts sessions or discards input. After confirmation,
+empty inboxes and clears the saved stop failures while keeping the outcome
+and any report. It never interrupts sessions or discards input. After confirmation,
 retry `/swarm --plan <path>`.
 
 Interrupt blocks the run, cancels queued input, and stops its root and

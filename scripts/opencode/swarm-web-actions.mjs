@@ -1,9 +1,11 @@
-import { operatorControl, recoveryAPI } from "../../home/.config/opencode/plugins/swarm/lib/operator-client.js";
+import { operatorControl, recheckFinished, recoveryAPI } from "../../home/.config/opencode/plugins/swarm/lib/operator-client.js";
 import { createHash } from "node:crypto";
 
 export function controlState(snapshot) {
   return { block: snapshot.blockID, revision: snapshot.stopRevision, phase: snapshot.phase,
     webPrompts: snapshot.webPrompts === true, webCommits: snapshot.webCommits === true,
+    canRecheck: Boolean(["APPROVED", "CANCELLED"].includes(snapshot.phase) && snapshot.stopFailures?.length &&
+      !snapshot.operatorStop && !snapshot.stopsPending && !snapshot.sessions?.some(s => s.pendingAdmissions?.length)),
     pendingStop: Boolean(snapshot.operatorStop || snapshot.stopsPending || snapshot.stopFailures?.length) };
 }
 
@@ -48,6 +50,11 @@ export async function manageRun(api, snapshot, input) {
   const current = controlState(snapshot);
   if (!expected || expected.phase !== current.phase || expected.block !== current.block ||
       expected.revision !== current.revision) throw new Error("The run changed. Review its current state before confirming.");
+  if (action === "recheck") {
+    if (!current.canRecheck) throw new Error("This run cannot be rechecked. Refresh and check its stop status.");
+    await recheckFinished(recoveryAPI(api, snapshot.rootDirectory ?? snapshot.directory), snapshot);
+    return { message: "Confirmed idle sessions and empty inboxes." };
+  }
   if (!["cancel", "interrupt", "resume", "prompt"].includes(action)) throw new Error("Unknown run action.");
   if (["CANCELLED", "APPROVED"].includes(current.phase) &&
       !(action === "cancel" && current.phase === "CANCELLED" && current.pendingStop))

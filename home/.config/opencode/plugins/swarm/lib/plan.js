@@ -7,9 +7,9 @@ import { PlanReadError } from "./plan-diagnostics.js";
 export function planCommand(text) {
   // The dashboard serializes the filename as one JSON string. A filename can
   // contain both kinds of quote and must never become task instructions.
-  const web = text.match(/^--web ([0-9a-f]{64}):([0-9a-f]{64}) --plan ("(?:[^"\\]|\\.)*")(?:\s+([\s\S]*))?$/);
-  if (web) return { web: { checkout: web[1], revision: web[2] }, plan: JSON.parse(web[3]),
-    task: web[4]?.trim() || "Implement the referenced plan." };
+  const web = text.match(/^--web ([0-9a-f]{64}):([0-9a-f]{64}):([0-9a-f]{64}) --plan ("(?:[^"\\]|\\.)*")(?:\s+([\s\S]*))?$/);
+  if (web) return { web: { checkout: web[1], revision: web[2], branch: web[3] }, plan: JSON.parse(web[4]),
+    task: web[5]?.trim() || "Implement the referenced plan." };
   const match = text.trim().match(/^--plan(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"']+))(?:\s+([\s\S]*))?$/);
   requireThat(match, 'Usage: /swarm --plan <path> [task and acceptance criteria]. Quote paths with spaces.');
   return { plan: match[1] ?? match[2] ?? match[3], task: match[4]?.trim() || "Implement the referenced plan." };

@@ -4,7 +4,7 @@ import { isIPv4 } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { operatorControl, recheckApproved, recoveryAPI } from "../../home/.config/opencode/plugins/swarm/lib/operator-client.js";
+import { operatorControl, recheckFinished, recoveryAPI } from "../../home/.config/opencode/plugins/swarm/lib/operator-client.js";
 
 const execute = promisify(execFile);
 const terminal = new Set(["APPROVED", "CANCELLED"]);
@@ -52,8 +52,8 @@ const commands = {
   },
   recheck: {
     usage: "recheck <run-or-session-id> [--directory <checkout>] [--json]",
-    description: "Confirm idle sessions and empty inboxes after an approved run blocks new enrollment.",
-    details: "Keeps the approval and report. Never interrupts a session or discards queued input.\n" +
+    description: "Confirm idle sessions and empty inboxes after an approved or cancelled run blocks enrollment.",
+    details: "Keeps the outcome and report. Never interrupts a session or discards queued input.\n" +
       "Leave the session tree idle until the check completes. Then retry /swarm --plan <path>.",
     examples: ["oc2-swarms recheck run_...", "oc2-swarms recheck run_... --directory /path/to/repo"],
   },
@@ -97,7 +97,7 @@ Commands:
   list                       List active/blocked runs (default); --all includes completed
   inspect <id>               Read recovery state without starting an agent
   verify <id>                 Check the current checkout against an approved candidate
-  recheck <id>                Confirm idle sessions and empty inboxes while keeping approval
+  recheck <id>                Confirm idle sessions and empty inboxes on a finished run
   resume <id>                 Continue a blocked run (alias: start)
   interrupt <id>              Pause, cancel queued input, and stop the selected session tree
   cancel <id>                 End a run without deleting history/code (alias: kill)
@@ -200,12 +200,14 @@ export function transport(timeout) {
       const { stdout } = await execute(binary, args, { timeout: requestTimeout, signal, maxBuffer: 8 * 1024 * 1024 });
       return stdout.trim() ? JSON.parse(stdout) : undefined;
     } catch (error) {
-      let detail;
+      let detail, type;
       try {
         const body = JSON.parse(error.stdout);
+        type = body.type;
         detail = `${body.type ?? body._tag ?? "API error"}: ${body.message ?? "Request failed"}`;
       } catch {}
       throw Object.assign(new Error(clean(detail || error.stderr?.trim() || error.message).slice(0, 2000)), {
+        type,
         // Without a server response, a terminated/failed client cannot certify
         // that the native request has stopped producing effects.
         uncertainNativeRequest: !detail && error.code !== "ENOENT",
@@ -369,7 +371,7 @@ export async function run(argv, {
           .map(clean).join("\t"));
       for (const row of rows.filter(row => row.error))
         output(`Cannot inspect ${clean(row.directory)}: ${clean(row.error)}`);
-      for (const row of rows.filter(row => row.phase === "APPROVED" && row.stopFailures?.length))
+      for (const row of rows.filter(row => terminal.has(row.phase) && row.stopFailures?.length))
         output(`Unconfirmed session stops: run oc2-swarms recheck ${clean(row.runID)} when idle.`);
       if (!rows.length) output("No active or blocked swarms in the running service's loaded checkouts.");
     }
@@ -402,10 +404,10 @@ export async function run(argv, {
     let snapshot;
     try {
       snapshot = await targetRun(options, api, isRepository);
-      if (snapshot.phase !== "APPROVED") throw new InvalidTarget("Only an approved run can be rechecked.");
-      const result = await recheckApproved(recoveryAPI(api, snapshot.directory), snapshot);
+      if (!terminal.has(snapshot.phase)) throw new InvalidTarget("Only an approved run or cancelled run can be rechecked.");
+      const result = await recheckFinished(recoveryAPI(api, snapshot.directory), snapshot);
       output(options.json ? JSON.stringify(result, null, 2)
-        : `Confirmed idle sessions and empty inboxes for ${clean(result.runID)}. Approval preserved.`);
+        : `Confirmed idle sessions and empty inboxes for ${clean(result.runID)}. ${result.phase} preserved.`);
       return 0;
     } catch (error) {
       if (error instanceof InvalidTarget) throw error;

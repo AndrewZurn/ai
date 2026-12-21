@@ -26,8 +26,9 @@ const chip = state => `<span class="chip ${tone(state)}">${esc(state)}</span>`;
 const route = () => new URLSearchParams(location.hash.slice(1));
 const href = (run, role = "") => "#" + new URLSearchParams({ root: run.root, id: run.id, ...(role && { role }) });
 const button = (action, text, extra = "") => `<button data-action="${action}" data-key="${action}" ${extra}>${esc(text)}</button>`;
-const attention = row => ["BLOCKED", "INPUT NEEDED"].includes(row.state);
-const finished = row => ["APPROVED", "CANCELLED"].includes(row.state);
+const attention = row => row.pendingStop || ["BLOCKED", "INPUT NEEDED"].includes(row.state);
+const finished = row => !row.pendingStop && ["APPROVED", "CANCELLED"].includes(row.state);
+const checkoutLabel = row => esc(row.branch ? `${row.branch} · ${row.directory}` : row.directory);
 let fleet = [], run = null, missing = false, loaded = false;
 let online = false, fresh = false, generation = 0, busy = false, queued = false, needFleet = true;
 let connectionEpoch = 0;
@@ -41,11 +42,11 @@ let streamController = null, pollTimer = null, refreshTimer = null, signOutButto
 function fleetRow(row) {
   const latest = row.latest;
   const request = row.requests?.[0];
-  const cue = row.state === "BLOCKED" ? row.reason : request ? `${request.role} · ${request.label}` :
+  const cue = row.pendingStop ? "Stop unconfirmed" : row.state === "BLOCKED" ? row.reason : request ? `${request.role} · ${request.label}` :
     ["REVIEWING", "REVIEW_HANDOFF"].includes(row.phase) ? `${row.submitted} of ${row.total} reports received` : "";
   return `<article class="run-row">
     <div>${row.id ? `<a class="run-title" data-key="run:${esc(row.root)}" href="${esc(href(row))}">${esc(row.title || row.id)}</a>` :
-      "<b>Checkout unavailable</b>"}<div class="path">${esc(row.directory)}</div></div>
+      "<b>Checkout unavailable</b>"}<div class="path">${checkoutLabel(row)}</div></div>
     <div>${chip(row.state ?? "UNAVAILABLE")} ${row.unavailable ? `<small>Stale · ${clock(row.confirmed)}</small>` : ""}
     <div>${esc(cue)}</div>${request ? `<a class="text-button" data-key="request:${esc(row.root)}" href="${esc(href(row, request.role))}">Inspect request ↗</a>` : ""}</div>
     <div class="latest">${latest ? `<time>${clock(latest.at)}</time><div>${esc(latest.label)}</div>` : '<span class="muted">No signal yet</span>'}</div>
@@ -136,10 +137,11 @@ function detailView() {
   const progress = run.report ? 100 : measured && run.total ? Math.min(100, 100 * run.submitted / run.total) : 0;
   const work = !measured && !tone(run.state);
   return `<div class="deck ${tone(run.state)}">${back}<div class="hero"><div class="kicker">Run telemetry / Round ${esc(run.round)}</div>
-    <h1>${esc(run.title)}</h1><div class="path">${esc(run.directory)}${run.plan ? ` · ${button("plan", run.plan, 'class="text-button" aria-haspopup="dialog" title="Read initial plan"')}` : ""}</div>
+    <h1>${esc(run.title)}</h1><div class="path">${checkoutLabel(run)}${run.plan ? ` · ${button("plan", run.plan, 'class="text-button" aria-haspopup="dialog" title="Read initial plan"')}` : ""}</div>
     <div class="meta">${chip(run.state)}${measured ? `${run.submitted} of ${run.total} reports received` : ""}</div>
     <div class="meter ${tone(run.state)} ${work ? "working" : ""}"><i style="width:${progress}%"></i></div>
     ${run.report ? `<div class="path">Approved report · ${esc(run.report)}</div>` : ""}
+    ${run.pendingStop ? '<div class="alert">Stop unconfirmed. Check the sessions before reusing this checkout.</div>' : ""}
     ${run.state === "BLOCKED" || run.requests.length ? `<div class="alert ${tone(run.state)}">
       ${run.state === "BLOCKED" ? `<b>${esc(run.reason || "Run blocked")}</b><p>${esc(run.recovery)}</p>` : "<b>Input needed in OpenCode</b>"}
       ${run.requests.map((r, index) => `<div class="requests"><button data-request="${index}" data-key="request:${esc(r.id)}">${esc(r.role)} · ${esc(r.label)} ↗</button>
@@ -152,6 +154,7 @@ function detailView() {
       ${!["APPROVED", "CANCELLED"].includes(run.phase) && !run.controls?.pendingStop ?
         button("prompt", "Send prompt…", run.controls?.webPrompts === false ? 'disabled title="Update the swarm plugin to enable guarded prompts"' : "") : ""}
       ${run.phase === "BLOCKED" ? button("resume", "Resume…") : ""}
+      ${run.controls?.canRecheck ? button("recheck", "Recheck stop…", 'aria-haspopup="dialog"') : ""}
       ${!["APPROVED", "CANCELLED"].includes(run.phase) ? button("interrupt", "Interrupt…") + button("cancel", "Cancel run…") : ""}
       ${run.phase === "CANCELLED" && run.controls?.pendingStop ? button("cancel", "Retry cancel…") : ""}
       ${receipt ? `<span role="status">${esc(receipt)}</span>` : ""}</div>
@@ -198,7 +201,7 @@ display.addEventListener("click", event => {
   if (el.dataset.action === "plan") { openPlan(run); return; }
   if (el.dataset.action === "outputs") { openOutputs(run, selected); return; }
   const request = el.dataset.request !== undefined && run?.requests[Number(el.dataset.request)];
-  if (request || ["interrupt", "cancel", "resume", "prompt", "commit"].includes(el.dataset.action)) {
+  if (request || ["interrupt", "cancel", "resume", "prompt", "commit", "recheck"].includes(el.dataset.action)) {
     const root = run.root, id = run.id;
     openOperator(run, request?.kind || el.dataset.action, request, message => {
       if (run?.root === root && run.id === id) {

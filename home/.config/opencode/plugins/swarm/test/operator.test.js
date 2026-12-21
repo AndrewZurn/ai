@@ -37,6 +37,7 @@ test("operator inspection bypasses a wedged workflow queue and does not expose p
   await entered.promise;
   const snapshot = await f.handlers.inspect({}, f.context);
   assert.equal(snapshot.runID, "run_test");
+  assert.equal(snapshot.branch, null, "older runs must return a JSON value for the branch");
   assert.deepEqual(snapshot.sessions.map(s => s.sessionID), ["ses_root", "ses_child"]);
   assert(!JSON.stringify(snapshot).includes("PRIVATE"));
   assert.equal(f.calls.length, 0);

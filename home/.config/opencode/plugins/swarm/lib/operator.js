@@ -18,7 +18,7 @@ export async function registerOperator(ctx, gate, definition) {
   const view = run => {
     if (!run) return null;
     return {
-      runID: run.id, root: run.root, directory: run.directory, rootDirectory: run.location,
+      runID: run.id, root: run.root, directory: run.directory, rootDirectory: run.location, branch: run.branch ?? null,
       protocolVersion: operatorProtocolVersion, webPrompts: true, guardedStop: true, webCommits: true,
       phase: run.phase, reason: run.reason ?? null, round: run.round,
       maxRounds: run.maxRounds, rootStopRequired: run.rootStopRequired ?? false,
@@ -59,13 +59,13 @@ export async function registerOperator(ctx, gate, definition) {
       const run = gate.run;
       requireThat(run?.id === input.runID && (run.stopRevision ?? 0) === input.expectedStopRevision,
         "The run changed; inspect it and retry.");
-      requireThat(run.phase === "APPROVED" && run.stopFailures?.length,
-        "Only an approved run with unconfirmed stops can be rechecked.");
+      requireThat(["APPROVED", "CANCELLED"].includes(run.phase) && run.stopFailures?.length,
+        "Only an approved run or cancelled run with unconfirmed stops can be rechecked.");
       requireThat(!run.operatorStop && !run.stopsPending, "A stop is already in progress.");
       requireThat(input.inboxesChecked === true, "Check all native inboxes before rechecking.");
       const revision = input.expectedStopRevision + 1;
       requireThat(Number.isSafeInteger(revision), "Stop revision exceeds the safe integer range.");
-      // Approved runs cannot dispatch new work. The client has only read native
+      // Finished runs cannot dispatch new work. The client has only read native
       // state, so no interrupt can outlive its acknowledgement. Save atomically
       // after the server has also checked every participant under the lock.
       const root = await gate.authorize(run.root, ["orchestrator"], true);

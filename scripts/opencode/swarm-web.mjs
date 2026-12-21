@@ -141,8 +141,8 @@ async function latestOutput(pages, deck, row) {
   return progress ?? { kind: "empty" };
 }
 
-export function monitorData(api, isRepository) {
-  const launcher = swarmLauncher(api, isRepository);
+export function monitorData(api, isRepository, { worktreeBase } = {}) {
+  const launcher = swarmLauncher(api, isRepository, worktreeBase);
   let targets = new Map();
   let loading;
   const nativePlans = new Map();
@@ -193,7 +193,8 @@ export function monitorData(api, isRepository) {
       }, directory, nativePlans.get(root));
       if (detailRequests) requests = requests.map(item => requestDetails(item, forms, permissions, run));
     }
-    const common = { id: runID, root, directory, title: run.title, phase: run.phase,
+    const common = { id: runID, root, directory, branch: target.branch, title: run.title, phase: run.phase,
+      pendingStop: controlState(target).pendingStop,
       state: run.phase === "APPROVED" && !run.report ? "AWAITING REPORT" : stateLabel(run, requests),
       round: run.round, submitted: run.submitted, total: run.total, candidate: run.candidate,
       reason: run.reason, requests, confirmed: Date.now(), latest: run.signals.at(-1) ?? null };
@@ -240,10 +241,12 @@ export function monitorData(api, isRepository) {
   return {
     resetHistory,
     projects: launcher.list,
+    checkout: launcher.checkout,
     launchStatus: launcher.status,
     fleet: () => loading ??= fleet().finally(() => { loading = null; }),
     async act(input) {
       const { root, id, action } = input;
+      if (action === "createWorktree") return launcher.create(input);
       if (action === "launch") return launcher.start(input);
       if (input.launch) return launcher.reply(input);
       const target = targets.get(root);
@@ -260,7 +263,7 @@ export function monitorData(api, isRepository) {
             throw new Error("The checkout changed. Refresh the fleet.");
           return await commitAction(api, snapshot, target.checkoutIdentity, input);
         }
-        if (["resume", "cancel", "interrupt", "prompt"].includes(action)) return await manageRun(api, snapshot, input);
+        if (["resume", "cancel", "interrupt", "prompt", "recheck"].includes(action)) return await manageRun(api, snapshot, input);
         const run = await view(snapshot, true, true);
         const request = run?.requests.find(r => r.id === input.request && r.session === input.session);
         const planKey = JSON.stringify([id, request?.planRequest, request?.questions]);
@@ -491,6 +494,14 @@ export function monitorServer(data, observe = observeService, options = {}) {
       }
       if (url.pathname === "/fleet") return end(200, "application/json", JSON.stringify(await data.fleet()));
       if (url.pathname === "/projects") return end(200, "application/json", JSON.stringify(await data.projects()));
+      if (url.pathname === "/checkout") {
+        try {
+          const row = await data.checkout(url.searchParams.get("project"), url.searchParams.get("tree"));
+          return end(200, "application/json", JSON.stringify(row));
+        } catch (error) {
+          return end(409, "application/json", JSON.stringify({ message: error.message.slice(0, 600) }));
+        }
+      }
       if (url.pathname === "/launch") {
         const status = await data.launchStatus(url.searchParams.get("submission"));
         return end(status ? 200 : 404, "application/json", JSON.stringify(status));

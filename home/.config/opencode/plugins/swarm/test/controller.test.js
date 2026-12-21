@@ -2687,6 +2687,30 @@ test("an edit blocks pending approval", async () => {
   await assert.rejects(f.tool("report", reportInput(f), reviewers[1]), /Stale dispatch/);
 });
 
+test("a cancelled builder that settled late can be rechecked without another interrupt", async () => {
+  const f = fixture();
+  await f.start();
+  const session = f.sessions.get(f.state().sessions.builder);
+  session.time = { busy: 1 };
+  let interrupts = 0;
+  f.ctx.session.interrupt = async () => { interrupts++; };
+  await f.gate.control("ses_root", "cancel");
+  const previous = f.state();
+  assert.match(previous.stopFailures[0].reason, /still running/);
+  f.sessions.get("ses_root").time = {};
+  const operator = testOperator(f);
+  await assert.rejects(operator.recheck(), /still running/);
+  assert.deepEqual(f.state(), previous);
+  session.time.idle = 2;
+  f.sessions.get("ses_root").agent = "build";
+  const result = await operator.recheck();
+  assert.equal(result.phase, "CANCELLED");
+  assert.deepEqual(result.stopFailures, []);
+  assert.equal(result.stopRevision, previous.stopRevision + 1);
+  assert.deepEqual(f.state().history, previous.history);
+  assert.equal(interrupts, 1);
+});
+
 test("an approved run with compacted prompts can be rechecked without cancelling its approval", async () => {
   const f = fixture();
   await reviewReady(f);
@@ -4001,6 +4025,26 @@ test("only one active run can own a checkout; moved sessions cannot submit", asy
   f.sessions.get("ses_root").agent = "build";
   await f.gate.reconcile();
   assert.equal(f.state().phase, "BLOCKED");
+});
+
+test("cancelling a second checkout leaves the first checkout's builder and ledger untouched", async () => {
+  const f = fixture();
+  await f.start();
+  const first = f.state();
+  const directory = "/linked";
+  const root = "ses_linked";
+  f.sessions.set(root, { id: root, agent: "orchestrator", time: {}, location: { directory } });
+  const gate = new SwarmController(f.ctx, directory, {
+    readPlan: f.gate.readPlan, snapshot: f.gate.snapshot,
+  });
+  try {
+    const other = await gate.start(root, "Parallel", {}, "PLAN.md");
+    assert.notEqual(first.id, other.id);
+    await gate.control(root, "cancel");
+    assert.equal(f.data.get(gate.key).phase, "CANCELLED");
+    assert.deepEqual(f.state(), first);
+    assert.equal(f.sessions.get(first.sessions.builder).outcome, undefined);
+  } finally { gate.close(); }
 });
 
 test("an orchestrator child owns its own builder and reviewers, not the outer parent", async () => {

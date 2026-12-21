@@ -158,12 +158,12 @@ export function openOperator(run, action, request, onChange) {
   const form = node("form"), result = node("p"), buttons = node("div");
   buttons.className = "toolbar";
   result.setAttribute("role", "status");
-  const titles = { permission: "Review permission", form: "Answer question", plan: "Answer plan questions",
+  const titles = { permission: "Review permission", form: "Answer question", plan: "Answer plan questions", recheck: "Recheck stop",
     resume: "Resume run", interrupt: "Interrupt run", cancel: "Cancel run", prompt: "Send prompt", commit: "Commit changes" };
   const title = node("h2", titles[action]);
   title.id = "operator-title";
   dialog.setAttribute("aria-labelledby", title.id);
-  dialog.replaceChildren(title, node("p", `${run.title} · ${request?.role ?? run.directory}`), form);
+  dialog.replaceChildren(title, node("p", [run.title, request?.role, run.branch, run.directory].filter(Boolean).join(" · ")), form);
   const base = { action, root: run.root, id: run.id, launch: run.launch };
   let values = () => ({});
   const choices = [];
@@ -202,6 +202,9 @@ export function openOperator(run, action, request, onChange) {
         "Ignored new files and generated swarm reports are excluded. Nothing will be pushed."));
       values = fieldsEditor(form, [{ key: "message", type: "string", title: "Commit message",
         required: true, default: run.title, maxLength: 4096 }]);
+    } else if (action === "recheck") {
+      form.append(node("p", "Verify that all sessions are idle and their inboxes are empty. " +
+        "This clears a stale stop failure without interrupting sessions, discarding input or changing the run outcome."));
     } else if (action === "prompt") {
       base.submission = submissionID();
       form.append(node("p", "The orchestrator receives this message. Side questions leave requirements unchanged. " +

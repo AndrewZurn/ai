@@ -3,8 +3,11 @@ import path from "node:path";
 import { planRevision } from "../../home/.config/opencode/plugins/swarm/lib/plan.js";
 import { checkoutIdentity } from "../../home/.config/opencode/plugins/swarm/lib/file-stat.js";
 import { sha256 } from "../../home/.config/opencode/plugins/swarm/lib/protocol.js";
+import { recheckFinished, recoveryAPI } from "../../home/.config/opencode/plugins/swarm/lib/operator-client.js";
+import { branchState, requireCleanBranch } from "../../home/.config/opencode/plugins/swarm/lib/web-checkout.js";
 import { parallel } from "./opencode-swarms.mjs";
-import { controlState, replyToRequest, requestDetails } from "./swarm-web-actions.mjs";
+import { replyToRequest, requestDetails } from "./swarm-web-actions.mjs";
+import { createTree, resolveTree } from "./swarm-worktrees.mjs";
 
 async function scan(project, isRepository) {
   const { id, canonical: directory } = project;
@@ -41,12 +44,22 @@ async function scan(project, isRepository) {
 
 // The CLI command waits for permission before a run exists. Keep the new
 // session separate from fleet targets until the operator confirms its run ID.
-export function swarmLauncher(api, isRepository) {
+export function swarmLauncher(api, isRepository, worktreeBase) {
   const launches = new Map();
   const pending = new Map();
   const denied = "Permission denied. The swarm did not start.";
-  const inspect = async directory => (await api("post", "/api/rpc/swarm-operator/inspect",
-    { directory, data: { input: {} } })).output;
+  async function inspect(directory) {
+    const read = async () => (await api("post", "/api/rpc/swarm-operator/inspect",
+      { directory, data: { input: {} } })).output;
+    try { return await read(); }
+    catch (error) {
+      // A new location can become available before its plugin RPCs register.
+      // Load its plugin list and retry only the read, once.
+      if (error.type !== "rpc.unavailable") throw error;
+      await api("get", "/api/plugin", { directory });
+      return read();
+    }
+  }
 
   async function projects() {
     const records = await api("get", "/api/project");
@@ -70,9 +83,73 @@ export function swarmLauncher(api, isRepository) {
       const { id, name, canonical: directory } = project;
       const { plans, issue } = await scan(project, isRepository);
       return { id, name, directory, issue,
-        launch: pending.get(directory), plans: plans.map(({ path, key }) => ({ path, key })) };
+        launch: pending.get(directory), plans: plans.map(({ path }) => ({ path })) };
     });
     return rows.sort((a, b) => Number(!a.plans.length) - Number(!b.plans.length) || a.name.localeCompare(b.name));
+  }
+
+  async function projectRecord(id) {
+    const record = (await projects()).find(p => p.id === id);
+    if (!record) throw new Error("Project unavailable. Refresh the project list.");
+    return record;
+  }
+
+  async function ownerFor(record, directory) {
+    // Resolve the location before the first operator RPC. A newly linked
+    // checkout may not have loaded its plugins yet.
+    const location = await api("get", "/api/location", { directory });
+    const owner = location?.project;
+    if (location?.directory !== directory || owner?.canonical !== record.canonical ||
+        owner.directory !== directory || !record.ids.includes(owner.id))
+      throw new Error("OpenCode could not confirm the project for this checkout. Refresh the project list.");
+    return owner;
+  }
+
+  function blocker(selected, current) {
+    if (current !== null) {
+      if (current?.directory !== selected.directory || (current.rootDirectory ?? current.directory) !== selected.directory)
+        return "Cannot confirm the swarm for this checkout. Refresh the project list.";
+      if (!["CANCELLED", "APPROVED"].includes(current.phase))
+        return `This checkout has an unfinished swarm (${current.phase}). Choose New worktree to run another.`;
+      if (current.operatorStop || current.stopsPending || current.sessions?.some(s => s.pendingAdmissions?.length))
+        return "A stop or dispatch is still pending. Check the existing run or choose New worktree.";
+    }
+    if (selected.state.branch === "(detached)") return "Detached HEAD. Choose New worktree to start on a local branch.";
+    if (selected.state.head === "(initial)") return "Commit the initial files before starting a swarm.";
+    try { requireCleanBranch(selected.state, selected.state.revision); }
+    catch (error) { return error.message; }
+  }
+
+  // Listing projects must not load every location's plugins. Inspect only the
+  // selected checkout, and defer any durable stop confirmation to Start.
+  async function checkout(project, tree) {
+    const record = await projectRecord(project);
+    const selected = await resolveTree(record, tree);
+    const { directory, state, source, trees } = selected;
+    const { plans, issue } = await scan({ id: source, canonical: directory }, isRepository);
+    let blocked, recheck;
+    try {
+      await ownerFor(record, directory);
+      const current = await inspect(directory);
+      blocked = blocker(selected, current);
+      recheck = Boolean(current?.stopFailures?.length);
+    } catch {
+      blocked = "Cannot inspect this checkout. Check that the swarm plugin is available.";
+    }
+    return { id: record.id, name: record.name, directory, branch: state.branch, head: state.head,
+      tree: selected.tree, trees, source, blocked, recheck, issue, launch: pending.get(directory),
+      launchBranch: launches.get(pending.get(directory))?.branchName,
+      plans: plans.map(({ path, key }) => ({ path, key })) };
+  }
+
+  async function create({ project, tree, source, branch }) {
+    const record = await projectRecord(project);
+    const selected = await resolveTree(record, tree);
+    if (selected.source !== source) throw new Error("The source branch changed. Refresh before creating a worktree.");
+    await ownerFor(record, selected.directory);
+    const current = await resolveTree(record, tree);
+    if (current.source !== source) throw new Error("The source branch changed. Refresh before creating a worktree.");
+    return createTree(record, current, branch, worktreeBase);
   }
 
   function finish(item, result) {
@@ -98,7 +175,7 @@ export function swarmLauncher(api, isRepository) {
       await api("post", `/api/session/${encodeURIComponent(root)}/command`, {
         directory, timeout: 600_000,
         data: { name: "swarm",
-          text: `--web ${plan.checkout}:${plan.revision} --plan ${JSON.stringify(plan.path)}${task ? ` ${task}` : ""}` },
+          text: `--web ${plan.checkout}:${plan.revision}:${item.branch} --plan ${JSON.stringify(plan.path)}${task ? ` ${task}` : ""}` },
       });
     } catch (error) {
       item.uncertain = error.uncertainNativeRequest;
@@ -113,14 +190,14 @@ export function swarmLauncher(api, isRepository) {
     await confirm(item).catch(() => {}); // A later status request retries inspection only.
   }
 
-  async function start({ project, plan, task = "", submission }) {
+  async function start({ project, tree, plan, task = "", submission }) {
     if (typeof project !== "string" || typeof plan !== "string" ||
         typeof submission !== "string" || !/^[0-9a-f-]{36}$/i.test(submission) ||
         typeof task !== "string" || task.length > 8192 || task.includes("\0"))
       throw new Error("Invalid launch request or instructions longer than 8,192 characters.");
-    const record = (await projects()).find(p => p.id === project);
-    if (!record) throw new Error("Project unavailable. Refresh the project list.");
-    const directory = record.canonical;
+    const record = await projectRecord(project);
+    const target = await resolveTree(record, tree);
+    const { directory } = target;
     const previous = launches.get(submission);
     if (previous) {
       if (previous.plan !== plan || previous.directory !== directory || previous.taskHash !== sha256(task))
@@ -128,30 +205,27 @@ export function swarmLauncher(api, isRepository) {
       return { launch: submission };
     }
     if (pending.has(directory)) throw new Error("A swarm is already starting in this checkout. Refresh to check it.");
-    const item = { launch: submission, directory, plan, taskHash: sha256(task) };
+    const item = { launch: submission, directory, plan, branch: target.state.revision,
+      branchName: target.state.branch, taskHash: sha256(task) };
     pending.set(directory, submission);
     launches.set(submission, item);
     try {
       // Resolve an opaque selection against the current registry and filesystem.
       // Browser input is never interpreted as a directory, filename or command.
-      const selected = (await scan(record, isRepository)).plans.find(p => p.key === plan);
+      const selected = (await scan({ id: target.source, canonical: directory }, isRepository)).plans.find(p => p.key === plan);
       if (!selected) throw new Error("Project or plan changed. Refresh the list and select a plan again.");
       item.path = selected.path;
+      const owner = await ownerFor(record, directory);
       const current = await inspect(directory).catch(() => {
         throw new Error("Cannot inspect this checkout. Check that the swarm plugin is available.");
       });
-      if (current !== null && (current?.directory !== directory ||
-          !["CANCELLED", "APPROVED"].includes(current.phase) || controlState(current).pendingStop))
-        throw new Error("This checkout has an unfinished swarm or an unconfirmed stop. Check the existing run first.");
-      // V2 creates sessions by location. Only OpenCode can resolve the
-      // current project ID; do not infer it from a name, timestamp or VCS.
-      const location = await api("get", "/api/location", { directory });
-      const owner = location?.project;
-      if (location?.directory !== directory || owner?.canonical !== directory ||
-          owner.directory !== directory || !record.ids.includes(owner.id))
-        throw new Error("OpenCode could not confirm the project for this checkout. Refresh the project list.");
+      const blocked = blocker(target, current);
+      if (blocked) throw new Error(blocked);
+      if (current?.stopFailures?.length)
+        await recheckFinished(recoveryAPI(api, directory), current);
       if (await checkoutIdentity(directory) !== selected.checkout)
         throw new Error("The checkout changed. Refresh the project list.");
+      requireCleanBranch(await branchState(directory), item.branch);
       // A newly created session can have no selected agent. Give /swarm an
       // explicit agent so a permission denial never tries to restore undefined.
       const { data: session } = await api("post", "/api/session", {
@@ -219,5 +293,5 @@ export function swarmLauncher(api, isRepository) {
     } finally { item.replying = false; }
   }
 
-  return { list, start, status, reply };
+  return { list, checkout, create, start, status, reply };
 }

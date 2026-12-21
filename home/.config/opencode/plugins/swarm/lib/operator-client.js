@@ -89,11 +89,11 @@ async function treeNeedsStop(api, root, required = []) {
   return after.length !== tree.length || after.some(id => !tree.includes(id));
 }
 
-export async function recheckApproved(api, snapshot) {
+export async function recheckFinished(api, snapshot) {
   if (snapshot.protocolVersion !== operatorProtocolVersion || !Number.isSafeInteger(snapshot.stopRevision))
     throw new Error("Unsupported recovery protocol; reload the swarm plugin and use the updated recovery client.");
-  if (snapshot.phase !== "APPROVED" || !snapshot.stopFailures?.length)
-    throw new Error("Only an approved run with unconfirmed stops can be rechecked.");
+  if (!["APPROVED", "CANCELLED"].includes(snapshot.phase) || !snapshot.stopFailures?.length)
+    throw new Error("Only an approved run or cancelled run with unconfirmed stops can be rechecked.");
   if (snapshot.operatorStop || snapshot.stopsPending || snapshot.sessions.some(s => s.pendingAdmissions?.length))
     throw new Error("A stop or admission is pending. Inspect the run before retrying.");
   if (await treeNeedsStop(api, snapshot.root, snapshot.sessions))
@@ -101,10 +101,10 @@ export async function recheckApproved(api, snapshot) {
   const receipt = await api.recheck({
     runID: snapshot.runID, expectedStopRevision: snapshot.stopRevision, inboxesChecked: true,
   });
-  if (receipt?.runID !== snapshot.runID || receipt.phase !== "APPROVED" ||
+  if (receipt?.runID !== snapshot.runID || receipt.root !== snapshot.root || receipt.phase !== snapshot.phase ||
       receipt.stopRevision !== snapshot.stopRevision + 1 || receipt.rootStopRequired ||
       receipt.operatorStop || receipt.stopsPending || receipt.stopFailures?.length !== 0)
-    throw new Error("The approved run's inboxes could not be confirmed. Inspect the run before retrying.");
+    throw new Error("The run's inboxes could not be confirmed. Inspect the run before retrying.");
   return receipt;
 }
 

@@ -163,8 +163,13 @@ dialog .dialog-close { margin-inline-start:auto }
 .launcher header { display:flex; align-items:center; justify-content:space-between; gap:12px }
 .launcher h2 { font-size:24px }
 .launcher .refresh { font-size:13px }
-.launcher .selection > label { white-space:normal }
-.launcher .selection .path { margin-top:-8px }
+.launcher label { white-space:normal }
+.launcher .branch { display:flex; align-items:center; justify-content:space-between; gap:10px }
+.launcher .branch strong { color:var(--ink); font:14px var(--mono) }
+.launcher .branch button,.launcher .create { flex:none; font-size:13px }
+.launcher .availability { color:var(--cyan); margin-top:4px }
+.launcher .availability.warning { color:var(--amber) }
+.launcher .create { margin-top:12px }
 .launcher .progress { margin-top:16px }
 .launcher .plans { max-height:24vh; overflow:auto; border:1px solid var(--line); border-radius:8px }
 .launcher .plans label { display:flex; align-items:center; gap:10px; margin:0; padding:11px; cursor:pointer; font:13px/1.5 var(--mono) }
