@@ -20,19 +20,19 @@
         "model": "openai/gpt-6.3-astra#high"
       },
       "builder": {
-        "model": "github-copilot/gemini-4-neon#xhigh"
+        "model": "openai/gpt-6.3-astra#high"
       },
       "test-engineer": {
-        "model": "openai/gpt-6.3-astra#medium"
+        "model": "github-copilot/claude-opus-5.5#medium"
       },
       "ui-design-reviewer": {
         "model": "openai/gpt-6.3-astra#medium"
       },
       "specification-reviewer": {
-        "model": "openai/gpt-6.3-astra#medium"
+        "model": "openai/gpt-6.3-astra#high"
       },
       "adversarial-reviewer": {
-        "model": "openai/gpt-6.3-astra#medium"
+        "model": "openai/gpt-6.3-astra#high"
       }
     },
     "policies": [
