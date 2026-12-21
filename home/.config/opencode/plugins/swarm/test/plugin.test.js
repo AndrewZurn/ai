@@ -10,6 +10,8 @@ import { statusView } from "../lib/views.js";
 import { orchestratorInstructions, reportOnlyInstructions } from "../lib/instructions.js";
 import { SwarmController } from "../lib/controller.js";
 import { ControllerRuntime } from "../lib/runtime.js";
+import { planRevision } from "../lib/plan.js";
+import { checkoutIdentity } from "../lib/file-stat.js";
 
 const root = "ses_root";
 
@@ -150,6 +152,68 @@ async function pluginHost(t, options = {}) {
       return event.effect;
     },
   };
+}
+
+test("web launches guard the selected file across permission waits and enter normal plan review", async t => {
+  const host = await pluginHost(t);
+  const file = path.join(host.directory, "plans", "new plan.md");
+  await fs.mkdir(path.dirname(file));
+  await fs.writeFile(file, "# Original plan");
+  const checkout = await checkoutIdentity(host.directory);
+  const command = async () => `--web ${checkout}:${planRevision(file, await fs.stat(file))} --plan "plans/new plan.md"`;
+  await host.load();
+  const initial = await command();
+  const authorize = host.ctx.permission.assert;
+  host.ctx.permission.assert = async input => {
+    await authorize(input);
+    if (input.action === "read") await fs.writeFile(file, "# Replacement plan");
+  };
+  await assert.rejects(host.command("swarm", initial), /selected plan changed/);
+  assert.equal(host.active(), undefined);
+  assert.equal(host.sessions.get(root).agent, "build");
+  host.ctx.permission.assert = authorize;
+  const next = await command();
+  await fs.rename(file, `${file}.bak`);
+  await fs.symlink(path.join(host.directory, "PLAN.md"), file);
+  await assert.rejects(host.command("swarm", next), /selected plan changed/);
+  assert.equal(host.prompts.length, 0);
+  await fs.unlink(file);
+  await fs.rename(`${file}.bak`, file);
+  await host.command("swarm", await command());
+  assert.equal(host.active().phase, "PLAN_REVIEW");
+  assert.equal(host.active().plan.content, "# Replacement plan");
+  assert.equal(host.active().requirements, "Implement the referenced plan.");
+  assert.equal(host.sessions.get(root).agent, "orchestrator");
+  assert.deepEqual(host.prompts.map(p => p.sessionID), [root]);
+});
+
+for (const action of ["read", "subagent"]) {
+  test(`replacing the checkout while ${action} permission is pending cannot move a web launch`, async t => {
+    const host = await pluginHost(t);
+    const { directory } = host;
+    const old = `${directory}-old`;
+    const file = path.join(directory, "plans", "plan.md");
+    await fs.mkdir(path.dirname(file));
+    await fs.writeFile(file, "# Same plan");
+    const checkout = await checkoutIdentity(directory);
+    const revision = planRevision(file, await fs.stat(file));
+    await host.load();
+    const authorize = host.ctx.permission.assert;
+    host.ctx.permission.assert = async input => {
+      await authorize(input);
+      if (input.action !== action) return;
+      host.ctx.permission.assert = authorize;
+      await fs.rename(directory, old);
+      t.after(() => fs.rm(old, { recursive: true, force: true }));
+      execFileSync("git", ["init", "-q", directory]);
+      await fs.rename(path.join(old, "plans"), path.join(directory, "plans"));
+      assert.equal(planRevision(file, await fs.stat(file)), revision);
+    };
+    await assert.rejects(host.command("swarm", `--web ${checkout}:${revision} --plan "plans/plan.md"`),
+      /selected checkout changed/);
+    assert.equal(host.active(), undefined);
+    assert.equal(host.prompts.length, 0);
+  });
 }
 
 test("a stalled attention write does not hold later events on the workflow stream", { timeout: 5000 }, async t => {

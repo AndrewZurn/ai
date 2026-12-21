@@ -3,6 +3,7 @@ import { isBusy } from "./controller.js";
 import { statusView } from "./views.js";
 import { randomUUID } from "node:crypto";
 import { operatorProtocolVersion } from "./operator-protocol.js";
+import { approvedCommit } from "./git-commit.js";
 export { operatorDefinition } from "./operator-protocol.js";
 
 // This is an authenticated operator surface, not an agent tool. Inspection does
@@ -18,7 +19,7 @@ export async function registerOperator(ctx, gate, definition) {
     if (!run) return null;
     return {
       runID: run.id, root: run.root, directory: run.directory, rootDirectory: run.location,
-      protocolVersion: operatorProtocolVersion, webPrompts: true, guardedStop: true,
+      protocolVersion: operatorProtocolVersion, webPrompts: true, guardedStop: true, webCommits: true,
       phase: run.phase, reason: run.reason ?? null, round: run.round,
       maxRounds: run.maxRounds, rootStopRequired: run.rootStopRequired ?? false,
       stopsPending: run.stopsPending ?? false,
@@ -48,8 +49,12 @@ export async function registerOperator(ctx, gate, definition) {
       return context.error("conflict", error.message, { reason: error.message });
     }
   };
+  const commitAction = write => handle((input, context) => gate.locked(
+    () => approvedCommit(gate, input, context.signal, write), context.signal));
   const registration = await ctx.rpc.register(definition, {
     inspect,
+    commitPreview: commitAction(false),
+    commit: commitAction(true),
     recheck: handle((input, context) => gate.locked(async () => {
       const run = gate.run;
       requireThat(run?.id === input.runID && (run.stopRevision ?? 0) === input.expectedStopRevision,

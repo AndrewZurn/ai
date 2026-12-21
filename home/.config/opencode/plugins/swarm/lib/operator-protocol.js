@@ -7,6 +7,7 @@ const snapshotSchema = {
   anyOf: [{ type: "null" }, { type: "object", additionalProperties: true }],
 };
 const errors = { conflict: object({ reason: string }) };
+const commitTarget = { runID: string, root: string, candidate: string, checkout: string };
 export const operatorProtocolVersion = 3;
 
 export const operatorDefinition = {
@@ -18,6 +19,17 @@ export const operatorDefinition = {
     }) },
   },
   methods: {
+    commitPreview: {
+      input: object(commitTarget),
+      output: object({ branch: string, revision: string,
+        files: { type: "array", items: object({ code: string, path: string }) } }),
+      errors,
+    },
+    commit: {
+      input: object({ ...commitTarget, revision: string, message: string }),
+      output: object({ hash: string, branch: string }),
+      errors,
+    },
     prompt: {
       input: { ...object({ runID: string, root: string, messageID: string, text: string, expectedPhase: string,
         planRequest: string, expectedBlockID: { type: ["string", "null"] }, expectedStopRevision: { type: "integer" } }),

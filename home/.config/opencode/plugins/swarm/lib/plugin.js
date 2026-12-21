@@ -122,7 +122,7 @@ export async function setup(ctx, dependencies = {}) {
           const priorFailure = gate.lastPlanFailure?.id
           try {
             await ctx.session.switchAgent({ sessionID, agent: "orchestrator" })
-            await gate.start(sessionID, input.task, prompt, input.plan)
+            await gate.start(sessionID, input.task, prompt, input.plan, undefined, input.web)
           } catch (error) {
             // Do not strand a rejected enrollment on the read-only agent, but
             // keep orchestration if a new run was durably created before I/O failed.

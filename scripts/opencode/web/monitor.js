@@ -2,6 +2,7 @@ import { PROOF_KEY, authFetch, checkAuth, requireSignIn, signOut } from "/auth.j
 import { signalWindow, signature } from "/deck-display.js";
 import { mountAgentFeed } from "/agent-feed.js";
 import { closeOperator, openOperator } from "/operator.js";
+import { closeLauncher, openLauncher } from "/launcher.js";
 import { closePlan, openPlan } from "/plan-viewer.js";
 import { closeOutputs, openOutputs, syncOutputs } from "/agent-outputs.js";
 
@@ -71,7 +72,7 @@ function fleetView() {
       <span>${title}</span><strong>${loaded ? rows.length : "—"}</strong>${icon(key)}</button>`).join("")}</div>`;
   if (!loaded) return header + `<p class="empty">${online ? "Reading fleet telemetry…" : "Fleet data unavailable · waiting for OpenCode."}</p>`;
   if (!fleet.length && filter === "all") return header + `<section class="panel standby">${icon("all")}<h2>No runs yet</h2>
-    <p class="muted">Start a swarm in OpenCode to see its agents and signals here.</p></section>`;
+    <p class="muted">Select New swarm to start from a project plan.</p></section>`;
   return header + groups.filter(g => filter === "all" || filter === g.key).map(group).join("");
 }
 
@@ -145,6 +146,9 @@ function detailView() {
         <span class="path">${esc(r.session)}</span></div>`).join("")}</div>` : ""}</div>
     <div class="toolbar"><span class="micro">RUN CONTROLS</span>
       ${button("outputs", "Agent outputs…", 'aria-haspopup="dialog"')}
+      ${run.report && run.phase === "APPROVED" && !run.controls?.pendingStop ?
+        button("commit", "Commit…", run.controls?.webCommits ? 'aria-haspopup="dialog"' :
+          'disabled title="Update or reload the swarm plugin to enable commits"') : ""}
       ${!["APPROVED", "CANCELLED"].includes(run.phase) && !run.controls?.pendingStop ?
         button("prompt", "Send prompt…", run.controls?.webPrompts === false ? 'disabled title="Update the swarm plugin to enable guarded prompts"' : "") : ""}
       ${run.phase === "BLOCKED" ? button("resume", "Resume…") : ""}
@@ -190,10 +194,11 @@ function clearSelection() { selected = ""; only = false; follow(); }
 display.addEventListener("click", event => {
   const el = event.target.closest("button");
   if (!el) return;
+  if (el.dataset.action === "launch") { openLauncher(target => { location.hash = href(target); }); return; }
   if (el.dataset.action === "plan") { openPlan(run); return; }
   if (el.dataset.action === "outputs") { openOutputs(run, selected); return; }
   const request = el.dataset.request !== undefined && run?.requests[Number(el.dataset.request)];
-  if (request || ["interrupt", "cancel", "resume", "prompt"].includes(el.dataset.action)) {
+  if (request || ["interrupt", "cancel", "resume", "prompt", "commit"].includes(el.dataset.action)) {
     const root = run.root, id = run.id;
     openOperator(run, request?.kind || el.dataset.action, request, message => {
       if (run?.root === root && run.id === id) {
@@ -299,6 +304,7 @@ function stopLive() {
   mountAgentFeed(null);
   closePlan();
   closeOutputs();
+  closeLauncher();
   closeOperator();
 }
 function lockDisplay(message = "Sign in to open Swarm Command.") {

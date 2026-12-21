@@ -3,8 +3,34 @@ import { createHash } from "node:crypto";
 
 export function controlState(snapshot) {
   return { block: snapshot.blockID, revision: snapshot.stopRevision, phase: snapshot.phase,
-    webPrompts: snapshot.webPrompts === true,
+    webPrompts: snapshot.webPrompts === true, webCommits: snapshot.webCommits === true,
     pendingStop: Boolean(snapshot.operatorStop || snapshot.stopsPending || snapshot.stopFailures?.length) };
+}
+
+export async function commitAction(api, snapshot, checkout, input) {
+  const { action, candidate, revision, message } = input;
+  if (!snapshot.webCommits) throw new Error("Update or reload the swarm plugin to enable commits.");
+  if (!checkout || snapshot.phase !== "APPROVED" || controlState(snapshot).pendingStop ||
+      !candidate || typeof candidate !== "string" || !["commitPreview", "commit"].includes(action))
+    throw new Error("Select the current approved run before committing.");
+  const target = { runID: snapshot.runID, root: snapshot.root, candidate, checkout };
+  if (action === "commit") {
+    if (typeof message !== "string" || !message.trim() || message.length > 4096 || typeof revision !== "string")
+      throw new Error("Review the changed files and enter a commit message.");
+    Object.assign(target, { revision, message });
+  }
+  let result;
+  try {
+    result = (await api("post", `/api/rpc/swarm-operator/${action}`, {
+      directory: snapshot.directory, timeout: 300_000, data: { input: target },
+    })).output;
+  } catch (error) {
+    if (action === "commit" && error.uncertainNativeRequest)
+      throw new Error("Commit status unknown. Check Git history before retrying.");
+    throw error;
+  }
+  if (action === "commitPreview") return result;
+  return { message: `Committed ${result.hash.slice(0, 12)} on ${result.branch}.` };
 }
 
 export function requestDetails(item, forms, permissions, run) {

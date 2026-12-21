@@ -1045,9 +1045,41 @@ oc2-swarms cancel <run-or-session-id>     # End the run; preserve history/code
 oc2-swarms help interrupt                # Detailed, offline subcommand help
 ```
 
-`start` is an alias for resume, not plan enrollment; `kill` is an alias for
-cancel, not session deletion or process termination. New work still requires
-`/swarm --plan <path>`. No bulk mutation is supported. Inspection is read-only
+`start` aliases resume and `kill` aliases cancel. For new work, use
+`/swarm --plan <path>` or **New swarm** in `oc2-swarms web`. The dashboard
+lists Markdown files under `plans/` once per registered main checkout. When
+multiple project IDs share a directory, the dashboard uses `/api/location`
+at launch to resolve the current owner. It checks that the owner is registered
+and that the fresh root session has the same project ID and directory.
+It sends the selected checkout and file identities to `/swarm` in that
+session. The plugin checks the opened file after permission approval and
+rechecks the checkout before saving the run. Web launches use the usual
+plan snapshot and review process. A launch can wait for permissions
+before it appears in the fleet. The web command allows ten minutes for this
+API call; the plugin's per-operation limits still apply. If confirmation is
+lost, check the project and session before trying again.
+
+**Commit…** in the web run controls is available on an approved run with a
+matching HTML report and no pending stop. It previews all current changes,
+including work from before the swarm, and suggests the run title as the commit
+message. Confirmation creates a local commit on the displayed branch using
+the checkout's Git identity, commit hooks, and signing settings. Mixed staged
+and unstaged edits use the current working copy. Generated reports and
+untracked files excluded by Git or `candidateIgnore` stay out. Staged reports
+and staged edits with no net change in the working copy remain staged.
+The operator does not push or change approvals. For a partial commit, use Git
+outside the dashboard.
+
+The plugin checks the approved contents, checkout, branch, HEAD, index, and
+file list before committing. It builds the preview with a temporary index and
+object directory. Confirmation stops if a commit hook changes the staged tree.
+The original index stays intact on failure. Hooks can still edit working files.
+Use Git 2.36 or later for `git hook run`. Resolve conflicts and finish any merge
+or rebase first. Checkouts with `assume-unchanged` or `skip-worktree` entries
+must use Git outside the dashboard. If the connection drops during a commit,
+check Git history before trying again.
+
+No bulk mutation is supported. Inspection is read-only
 and does not acquire the workflow queue or add synthetic messages/model turns.
 It shows run state, stop errors, participants and outstanding admissions, not
 task prompts, requirements or source contents.
@@ -1085,7 +1117,7 @@ inspect the errors, then explicitly retry interrupt/cancel. This includes
 undelivered user input, not only plugin messages; history and code are not deleted.
 
 The plugin registers authenticated `swarm-operator` RPC methods (`inspect`,
-`verify`, `recheck`, `control`, `confirm`) during setup without storage reads. Operator controls do not
+`verify`, `commitPreview`, `commit`, `recheck`, `control`, `confirm`) during setup without storage reads. Operator controls do not
 depend on an agent turn. Cancel/interrupt preemption is bound to the exact saved
 run ID; a stale caller cannot abort another run's enrollment. Inspection remains
 available while the workflow queue is busy, unless the service or storage itself
@@ -1151,7 +1183,8 @@ metered by this plugin; the round/deadline limits bound workflow turns, not cost
 - `APPROVED` is a **plugin-owned workflow outcome**, not OpenCode's session
   `succeeded` outcome. V2 does not document a final-reply veto hook. A model may
   still write premature completion text; it cannot turn that text into approval.
-  There is no CI, commit, merge, or deployment gate in this first version.
+  The optional dashboard commit requires approval. The plugin does not prevent
+  commits through other Git clients or enforce CI, merge, or deployment gates.
 - Candidate identity hashes HEAD, index entries, and the contents/modes of
   tracked and non-ignored untracked files throughout the checkout, except
   untracked artifacts matching the run's enrolled `candidateIgnore`. Staged and

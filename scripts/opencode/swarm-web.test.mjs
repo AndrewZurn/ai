@@ -139,6 +139,49 @@ test("legacy plan previews require an unambiguous label and the originally disco
   assert.equal(await data.plan("root", "run"), null);
 });
 
+test("dashboard commits use only the selected run's pinned checkout and reject stale or unsupported actions", async t => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "swarm-web-commit-")));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const directory = path.join(temp, "project");
+  await fs.mkdir(directory);
+  const current = { root: "ses_test", runID: "run", directory, phase: "APPROVED", sessions: [], webCommits: true };
+  const requests = [];
+  const api = async (_, route, options) => {
+    if (route === "/api/debug/location") return [{ directory }];
+    if (route === "/api/session/active") return { data: {} };
+    if (route.endsWith("/inspect")) return { output: current };
+    if (route.endsWith("/snapshot")) return { output: {
+      id: current.runID, root: current.root, phase: current.phase, report: "/report.html", rows: [], signals: [],
+    } };
+    assert.equal(options.directory, directory);
+    requests.push(options.data.input);
+    if (route.endsWith("/commitPreview")) return { output: { branch: "main", revision: "r", files: [] } };
+    if (route.endsWith("/commit")) return { output: { branch: "main", hash: "a".repeat(40) } };
+    assert.fail(route);
+  };
+  const data = monitorData(api, async () => true);
+  const input = { root: current.root, id: current.runID, candidate: "candidate", action: "commitPreview",
+    checkout: "forged", directory: "/other", files: ["outside"] };
+  await assert.rejects(data.act(input), /no longer selected/);
+  await data.fleet();
+  assert.equal((await data.act(input)).revision, "r");
+  const commit = { ...input, action: "commit", revision: "r", message: "Work" };
+  assert.match((await data.act(commit)).message, /Committed a{12} on main/);
+  assert.match(requests[0].checkout, /^[a-f0-9]{64}$/);
+  assert.deepEqual(requests[1], { runID: current.runID, root: current.root, candidate: "candidate",
+    checkout: requests[0].checkout, message: "Work", revision: "r" });
+  current.webCommits = false;
+  await assert.rejects(data.act(commit), /reload/);
+  current.webCommits = true;
+  current.phase = "BUILDING";
+  await assert.rejects(data.act(commit), /approved/);
+  current.phase = "APPROVED";
+  await fs.rename(directory, path.join(temp, "old"));
+  await fs.mkdir(directory);
+  await assert.rejects(data.act(commit), /checkout changed/);
+  assert.equal(requests.length, 2);
+});
+
 test("tool synopses show targets and actions without copying patches, partial arguments or results", () => {
   const call = (name, input) => toolSynopsis({ name, state: { status: "completed", input } });
   assert.equal(call("read", { path: "lib/app.js", offset: 12, limit: 4 }), "read · lib/app.js · lines 12–15");
@@ -307,7 +350,7 @@ test("loopback server scopes writes to explicit local dashboard actions and shar
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const get = (route, init) => fetch(base + route, init);
-  for (const file of ["/", "/mark.svg", "/monitor.css", "/monitor.js", "/auth.js", "/deck-display.js", "/agent-feed.js", "/operator.js"])
+  for (const file of ["/", "/mark.svg", "/monitor.css", "/monitor.js", "/auth.js", "/deck-display.js", "/agent-feed.js", "/operator.js", "/launcher.js"])
     assert.equal((await get(file)).status, 200);
   assert.deepEqual(await (await get("/auth/status")).json(), { required: false, authenticated: true });
   assert.equal((await get("/auth/login", { method: "POST" })).status, 404);
@@ -523,7 +566,8 @@ test("authenticated monitorServer requires both cookie and origin-scoped proof, 
   assert.deepEqual(await (await req("/auth/status")).json(), { required: true, authenticated: false });
 
   // Every protected endpoint rejects unauthenticated requests without touching data or observe.
-  const protectedGets = ["/fleet", "/run?root=r&id=1", "/plan?root=r&id=1", "/activity?root=r&id=1&role=builder&session=s", "/output?root=r&id=1&role=builder&session=s", "/events"];
+  const protectedGets = ["/fleet", "/projects", "/launch?submission=1", "/run?root=r&id=1", "/plan?root=r&id=1",
+    "/activity?root=r&id=1&role=builder&session=s", "/output?root=r&id=1&role=builder&session=s", "/events"];
   for (const route of protectedGets) {
     assert.equal((await req(route)).status, 401, `${route} must require sign-in`);
   }

@@ -410,6 +410,35 @@ it on the server. LAN mode uses plain HTTP on the local network; use it only on 
 Leave the command running while you watch; Ctrl+C stops the monitor. Filter the
 fleet by **Needs attention**, **In progress**, or **Finished**. Select **Tracked
 runs** to show the full fleet. Open a run to see its agent orbit.
+
+To start a run, choose **New swarm** on the fleet overview. Select an OpenCode
+project, search its plans by relative path, and select a file. Add optional
+instructions, then choose **Start swarm**. The picker scans `plans/` and its
+subfolders for `.md` and `.markdown` files in each non-archived project's main
+Git checkout, including projects with no loaded sessions. It skips symlinks and
+additional worktrees. Multiple records for the same checkout appear once.
+**Refresh** rescans the projects and files.
+
+Each launch checks which project OpenCode assigns to the selected checkout.
+The dashboard verifies the new session's project ID and directory before it
+starts plan review. If prompted, select **Review permission**. Closing
+the dialog leaves the launch in progress; reopen **New swarm**, select the
+project, and choose **Check launch** to return to a pending request. After
+enrollment the dashboard opens the new run. Resolve or cancel an unfinished run
+before starting another in that checkout. If the plugin predates web launches,
+update it and use `/reload` in OpenCode.
+
+On an **Approved** run with a completed report, choose **Commit…** before
+starting another swarm. Check the branch and file list, edit the suggested
+message, then select **Commit all changes**. This creates a local Git commit
+of the current working files, including staged and unstaged edits, deletions,
+new files, and changes that predate the swarm. Untracked files ignored by Git
+or the run and generated swarm reports stay out. The dashboard
+does not push. It checks the approved candidate again before committing and
+shows the short commit ID on success. If the checkout or branch changes while
+the dialog is open, reopen it to review the current state. This action requires
+Git 2.36 or later and stops if a commit hook changes the staged contents.
+
 Select the plan filename beneath the run title to read the original Markdown in a
 dialog. For older plugins, the viewer labels the local checkout copy instead.
 Select an agent to see its recent messages and tool calls below the orbit.
@@ -468,7 +497,7 @@ server termination. Incomplete stops keep a durable operator fence; retry
 interrupt/cancel before resuming or starting another run.
 `--json`, `--directory <checkout>` and `--timeout-seconds <n>` support scripts.
 Exit codes: 0 confirmed, 1 failed/invalid, 2 incomplete or unavailable.
-Discovery covers the current service's loaded checkouts and active swarm
+Run discovery covers the current service's loaded checkouts and active swarm
 sessions, not archived/unloaded history or other independent servers.
 If the plugin is unavailable, `interrupt <root-session-id>` can use native
 session controls and reports exit 2 because ledger state is unconfirmed.

@@ -10,7 +10,7 @@ export function closeOperator() {
   if (dialog.open) dialog.close();
   dialog.replaceChildren();
 }
-function submissionID() {
+export function submissionID() {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -23,6 +23,46 @@ const node = (tag, text) => {
   if (text !== undefined) el.textContent = text;
   return el;
 };
+
+async function postAction(input) {
+  const response = await authFetch("/action", { method: "POST",
+    headers: { "Content-Type": "application/json", "X-Swarm-Action": "confirm" },
+    body: JSON.stringify(input) });
+  const reply = await response.json();
+  if (!response.ok) throw new Error(reply.message ?? "Action failed.");
+  return reply;
+}
+
+async function previewCommit(form, result, confirm, base) {
+  confirm.disabled = true;
+  result.textContent = "Verifying the approved checkout…";
+  try {
+    const preview = await postAction({ ...base, action: "commitPreview" });
+    if (!form.isConnected) return;
+    const count = preview.files.length;
+    if (!count) {
+      result.textContent = `Nothing to commit on ${preview.branch}.`;
+      return;
+    }
+    const list = node("ul");
+    list.className = "commit-files";
+    list.tabIndex = 0;
+    list.setAttribute("aria-label", "Files to commit");
+    const labels = { A: "New", D: "Deleted", M: "Modified", T: "Type change" };
+    for (const file of preview.files) {
+      const row = node("li");
+      row.append(node("code", labels[file.code] ?? file.code), node("span", file.path));
+      list.append(row);
+    }
+    form.insertBefore(node("strong", `${preview.branch} · ${count} changed ${count === 1 ? "file" : "files"}`), form.firstChild);
+    form.insertBefore(list, form.querySelector("label"));
+    base.revision = preview.revision;
+    result.textContent = "";
+    confirm.disabled = false;
+  } catch (error) {
+    if (form.isConnected) result.textContent = error.message || "Could not verify this checkout.";
+  }
+}
 
 function fieldsEditor(form, fields) {
   const editors = new Map();
@@ -119,12 +159,12 @@ export function openOperator(run, action, request, onChange) {
   buttons.className = "toolbar";
   result.setAttribute("role", "status");
   const titles = { permission: "Review permission", form: "Answer question", plan: "Answer plan questions",
-    resume: "Resume run", interrupt: "Interrupt run", cancel: "Cancel run", prompt: "Send prompt" };
+    resume: "Resume run", interrupt: "Interrupt run", cancel: "Cancel run", prompt: "Send prompt", commit: "Commit changes" };
   const title = node("h2", titles[action]);
   title.id = "operator-title";
   dialog.setAttribute("aria-labelledby", title.id);
   dialog.replaceChildren(title, node("p", `${run.title} · ${request?.role ?? run.directory}`), form);
-  const base = { action, root: run.root, id: run.id };
+  const base = { action, root: run.root, id: run.id, launch: run.launch };
   let values = () => ({});
   const choices = [];
   if (request) {
@@ -156,7 +196,13 @@ export function openOperator(run, action, request, onChange) {
     }
   } else {
     base.expected = run.controls;
-    if (action === "prompt") {
+    if (action === "commit") {
+      base.candidate = run.candidate;
+      form.append(node("p", "Commit the current files locally, including unstaged edits and changes from before this run. " +
+        "Ignored new files and generated swarm reports are excluded. Nothing will be pushed."));
+      values = fieldsEditor(form, [{ key: "message", type: "string", title: "Commit message",
+        required: true, default: run.title, maxLength: 4096 }]);
+    } else if (action === "prompt") {
       base.submission = submissionID();
       form.append(node("p", "The orchestrator receives this message. Side questions leave requirements unchanged. " +
         "Updating requirements after implementation starts invalidates the candidate and blocks the run until you resume."));
@@ -172,7 +218,7 @@ export function openOperator(run, action, request, onChange) {
     } else form.append(node("p", action === "interrupt" ?
       "Stop the root and its descendants, cancel queued input, and block the run until resumed?" :
       "End this run and cancel queued input for its sessions? Code and history are kept. A cancelled run cannot resume."));
-    choices.push([titles[action]]);
+    choices.push([action === "commit" ? "Commit all changes" : titles[action]]);
   }
   // Dismiss has initial focus; pressing Enter on opening a stop dialog must not confirm it.
   const close = node("button", "Close");
@@ -191,24 +237,26 @@ export function openOperator(run, action, request, onChange) {
   close.className = "dialog-close";
   buttons.append(close);
   form.append(result, buttons);
+  if (action === "commit") void previewCommit(form, result, buttons.firstElementChild, base);
   form.onsubmit = async event => {
     event.preventDefault();
-    if (sending || !choices.length) return;
+    if (sending || !choices.length || (action === "commit" && !base.revision)) return;
     sending = true;
     form.inert = true;
-    result.textContent = "Sending…";
+    result.textContent = action === "commit" ? "Committing…" : "Sending…";
     try {
-      const response = await authFetch("/action", { method: "POST",
-        headers: { "Content-Type": "application/json", "X-Swarm-Action": "confirm" },
-        body: JSON.stringify({ ...base, ...values(event.submitter?.value) }) });
+      const reply = await postAction({ ...base, ...values(event.submitter?.value) });
       if (!dialog.open) return;
-      const reply = await response.json();
-      if (!response.ok) throw new Error(reply.message ?? "Action failed.");
       dialog.close();
       onChange(reply.message);
     } catch (error) {
       if (!dialog.open) return;
       result.textContent = error.message || "Could not confirm the action. Check the run before retrying.";
+      if (action === "commit") {
+        delete base.revision;
+        buttons.firstElementChild.disabled = true;
+        result.textContent += " Check Git history and reopen Commit before retrying.";
+      }
       if (action === "prompt") {
         try {
           const fleet = await authFetch("/fleet");

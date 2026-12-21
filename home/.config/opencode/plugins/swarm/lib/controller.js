@@ -9,6 +9,7 @@ import { files, skills, uniqueFiles, uniqueSkills } from "./attachments.js";
 import { recoverReportTemps, writeReport } from "./html-report.js";
 import { openReport } from "./browser.js";
 import { readPlan } from "./plan.js";
+import { checkoutIdentity } from "./file-stat.js";
 import { readWorkflow, reviewerDependencies, validateWorkflow } from "./workflow.js";
 import { ControllerRuntime } from "./runtime.js";
 import { contextPage, contextReference, packet, participantRole } from "./views.js";
@@ -437,7 +438,7 @@ export class SwarmController {
 
   // Enrollment is the only disk read of the plan. Every later operation uses
   // run.plan's durable text/hash, even if the source disappears or access changes.
-  async loadPlan(reference, sessionID) {
+  async loadPlan(reference, sessionID, revision) {
     const diagnostic = {
       id: id("plan_read"), at: this.now(), trigger: "enrollment",
       run: null, phase: "ENROLLMENT",
@@ -457,7 +458,7 @@ export class SwarmController {
             run: diagnostic.run, phase: diagnostic.phase },
         });
         stage = "read";
-      });
+      }, revision);
     } catch (error) {
       // Do not commit from a cancelled/unloaded transaction, even if the SDK
       // reports a generic error or ignores its cancellation signal.
@@ -1062,7 +1063,9 @@ export class SwarmController {
     } else await this.save();
   }
 
-  async start(sessionID, task, attachments = {}, plan, signal) {
+  async start(sessionID, task, attachments = {}, plan, signal, web) {
+    const verifyCheckout = async () => requireThat(await checkoutIdentity(this.directory) === web.checkout,
+      "The selected checkout changed. Refresh the project list and select the plan again.");
     return this.locked(async () => {
       validate(inputs.start, { task, plan });
       const root = await this.ctx.session.get({ sessionID });
@@ -1072,17 +1075,24 @@ export class SwarmController {
         "Start the swarm from the canonical repository root, not a nested directory.");
       requireThat(!this.run || terminal(this.run.phase),
         "This checkout already has an active run. Cancel it before starting another.");
+      if (web && this.run) {
+        requireThat(this.run.phase !== "BLOCKED" && !this.run.stopsPending && !this.run.stopFailures?.length,
+          "Resolve the previous swarm or its pending stop before starting from the dashboard.");
+      }
       requireThat(!this.run?.operatorStop,
         "An operator stop is awaiting confirmation. Retry oc2-swarms interrupt/cancel first.");
       if (this.workflowError) throw this.workflowError;
       if (this.candidateIgnoreError) throw this.candidateIgnoreError;
-      const document = await this.loadPlan(plan, sessionID);
+      if (web) await verifyCheckout();
+      const document = await this.loadPlan(plan, sessionID, web?.revision);
+      if (web) await verifyCheckout();
       const workflow = structuredClone(this.workflow);
       for (const role of Object.keys(workflow.reviewers))
         await this.ctx.agent.get({ agentID: role });
       const mandatory = workflowRoles(workflow, true);
       // Fail before dispatch if one of the required agents is unavailable or denied.
       await this.authorizeDispatch(["builder", ...mandatory], sessionID);
+      if (web) await verifyCheckout();
       // Preflight uses the new policy, not the policy of an archived run.
       await this.fingerprint(this.directory, { candidateIgnore: this.candidateIgnore });
       const users = (await this.messages(sessionID, "user")).reverse()
@@ -1125,6 +1135,7 @@ export class SwarmController {
       };
       this.runtime.bind(this.run.id);
       await this.requestPlan();
+      if (web) await verifyCheckout();
       await this.save();
       // Cosmetic, once per enrollment. Recovery/resume must not overwrite a
       // later manual rename or retry an uncertain title update after reload.

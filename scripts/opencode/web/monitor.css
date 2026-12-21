@@ -41,6 +41,8 @@ h2 { font-size:18px; letter-spacing:-.025em; font-weight:630 }
 .fleet-hero .kicker::before { content:""; display:inline-block; width:20px; height:10px; transform:skew(-26deg); margin:0 10px 0 3px;
   background:repeating-linear-gradient(90deg,currentColor 0 4px,transparent 4px 8px) }
 .fleet-hero .muted { font-size:16px }
+.fleet-hero .primary { margin-top:18px; display:inline-flex; align-items:center; gap:7px }
+.fleet-hero .primary span { font-size:20px; line-height:1 }
 .planet,.fleet-hero::before { position:absolute; pointer-events:none; z-index:-1; top:50%; transform:translateY(-50%); right:0; width:min(58%,600px) }
 .planet { mask-image:linear-gradient(transparent,black 12% 88%,transparent) }
 .fleet-hero::before { content:""; height:100%; background:radial-gradient(#a696ff52 .8px,transparent 1px) center/17px 17px;
@@ -120,8 +122,8 @@ button[aria-pressed=true] { border-color:var(--violet); background:#2a2147 }
 .toolbar button,.requests button { font-size:13px }
 .deck > .toolbar { padding:0; border:0 }
 .deck > .toolbar .micro { margin-right:6px }
-.toolbar :is([data-action=prompt],[data-action=resume]) { background:#a98bff; border-color:transparent; color:#110c25; font-weight:650 }
-.toolbar :is([data-action=prompt],[data-action=resume]):enabled:hover { background:#c3adff; color:#110c25 }
+button.primary,.toolbar :is([data-action=prompt],[data-action=resume],[data-action=commit]) { background:#a98bff; border-color:transparent; color:#110c25; font-weight:650 }
+button.primary:enabled:hover,.toolbar :is([data-action=prompt],[data-action=resume],[data-action=commit]):enabled:hover { background:#c3adff; color:#110c25 }
 .toolbar [data-action=cancel] { color:var(--red) }
 .toolbar [data-action=cancel]:hover { border-color:var(--red) }
 .signal { display:grid; grid-template-columns:66px 1fr; width:100%; text-align:left; gap:14px; border:0; border-left:2px solid transparent; border-radius:0;
@@ -153,6 +155,27 @@ dialog input,dialog select,dialog textarea { display:block; width:100%; backgrou
 dialog textarea { min-height:74px }
 dialog .toolbar { padding:12px 0 0; border:0 }
 dialog .dialog-close { margin-inline-start:auto }
+.commit-files { max-height:28vh; overflow:auto; margin:12px 0; padding:0; border:1px solid var(--line); border-radius:8px }
+.commit-files li { display:flex; gap:12px; padding:9px 12px; white-space:pre-wrap; font:13px/1.5 var(--mono) }
+.commit-files li + li { border-top:1px solid var(--line) }
+.commit-files code { color:var(--cyan); flex:none; min-width:9ch; white-space:pre }
+.launcher { width:min(580px,94vw) }
+.launcher header { display:flex; align-items:center; justify-content:space-between; gap:12px }
+.launcher h2 { font-size:24px }
+.launcher .refresh { font-size:13px }
+.launcher .selection > label { white-space:normal }
+.launcher .selection .path { margin-top:-8px }
+.launcher .progress { margin-top:16px }
+.launcher .plans { max-height:24vh; overflow:auto; border:1px solid var(--line); border-radius:8px }
+.launcher .plans label { display:flex; align-items:center; gap:10px; margin:0; padding:11px; cursor:pointer; font:13px/1.5 var(--mono) }
+.launcher .plans label + label { border-top:1px solid var(--line) }
+.launcher .plans label:hover { background:#ffffff08 }
+.launcher .plans label:has(:checked) { color:var(--ink); background:#30274c }
+.launcher input[type=radio] { flex:none; width:16px; height:16px; margin:0; accent-color:var(--violet) }
+.launcher .toolbar { justify-content:flex-end; border-top:1px solid var(--line) }
+.launcher .hint,.launcher [role=status] { color:var(--amber); font-size:13px }
+.launcher .selection[inert] { opacity:.62 }
+.launcher textarea { resize:vertical }
 .auth-dialog { width:min(400px,94vw) }
 .auth-dialog h2 { margin:6px 0 4px; font-size:20px }
 .auth-dialog [type=submit] { background:#a98bff; border-color:transparent; color:#110c25; font-weight:650; width:100% }

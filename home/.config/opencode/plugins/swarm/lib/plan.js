@@ -5,17 +5,31 @@ import { requireThat, sha256 } from "./protocol.js";
 import { PlanReadError } from "./plan-diagnostics.js";
 
 export function planCommand(text) {
+  // The dashboard serializes the filename as one JSON string. A filename can
+  // contain both kinds of quote and must never become task instructions.
+  const web = text.match(/^--web ([0-9a-f]{64}):([0-9a-f]{64}) --plan ("(?:[^"\\]|\\.)*")(?:\s+([\s\S]*))?$/);
+  if (web) return { web: { checkout: web[1], revision: web[2] }, plan: JSON.parse(web[3]),
+    task: web[4]?.trim() || "Implement the referenced plan." };
   const match = text.trim().match(/^--plan(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"']+))(?:\s+([\s\S]*))?$/);
   requireThat(match, 'Usage: /swarm --plan <path> [task and acceptance criteria]. Quote paths with spaces.');
   return { plan: match[1] ?? match[2] ?? match[3], task: match[4]?.trim() || "Implement the referenced plan." };
 }
 
-export async function readPlan(directory, reference, authorize) {
+// Discovery only reads metadata. Compare it with the opened descriptor after
+// authorization, which can block while the user reviews a permission request.
+export function planRevision(file, stat) {
+  return sha256(JSON.stringify([file, stat.dev, stat.ino, stat.size, Math.trunc(stat.mtimeMs), Math.trunc(stat.ctimeMs)]));
+}
+
+export async function readPlan(directory, reference, authorize, revision) {
   const source = path.resolve(directory, reference);
+  const changed = "The selected plan changed. Refresh the plan list and select it again.";
   let stage = "resolve";
   let handle;
   try {
     const file = await fs.realpath(source);
+    if (revision) requireThat(file === source && file.startsWith(path.join(directory, "plans") + path.sep) &&
+      /\.(md|markdown)$/i.test(file), changed);
     stage = "authorize";
     await authorize(file);
     stage = "open";
@@ -24,10 +38,12 @@ export async function readPlan(directory, reference, authorize) {
     const stat = await handle.stat();
     stage = "validate";
     requireThat(stat.isFile() && stat.size <= 1024 * 1024, "Plan must be a text file no larger than 1 MiB.");
+    if (revision) requireThat(planRevision(file, stat) === revision && await fs.realpath(source) === source, changed);
     stage = "read";
     const bytes = await handle.readFile();
     stage = "validate";
     requireThat(bytes.length <= 1024 * 1024, "Plan must be no larger than 1 MiB.");
+    if (revision) requireThat(planRevision(file, await handle.stat()) === revision, changed);
     let content;
     try {
       content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);

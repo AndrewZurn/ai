@@ -1,15 +1,17 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import path from "node:path";
 import { readPlan } from "../../home/.config/opencode/plugins/swarm/lib/plan.js";
+import { checkoutIdentity } from "../../home/.config/opencode/plugins/swarm/lib/file-stat.js";
 import { discover, parallel } from "./opencode-swarms.mjs";
 import { isPlanForm, pendingRequests, readDeckPageSet } from "../../home/.config/opencode/plugins/swarm/lib/deck-client.js";
 import { stateLabel } from "../../home/.config/opencode/plugins/swarm/lib/deck-display.js";
-import { controlState, manageRun, replyToRequest, requestDetails } from "./swarm-web-actions.mjs";
+import { commitAction, controlState, manageRun, replyToRequest, requestDetails } from "./swarm-web-actions.mjs";
+import { swarmLauncher } from "./swarm-launch.mjs";
 import { createAuth, resolveLanCredentials, selectLanHost } from "./swarm-web-auth.mjs";
 import { toolSynopsis } from "./tool-synopsis.mjs";
 
@@ -23,6 +25,7 @@ const assets = new Map([
   ["/agent-feed.js", ["./web/agent-feed.js", "text/javascript"]],
   ["/agent-outputs.js", ["./web/agent-outputs.js", "text/javascript"]],
   ["/operator.js", ["./web/operator.js", "text/javascript"]],
+  ["/launcher.js", ["./web/launcher.js", "text/javascript"]],
   ["/plan-viewer.js", ["./web/plan-viewer.js", "text/javascript"]],
   ["/markdown-it.min.js", ["./web/vendor/markdown-it/markdown-it.min.js", "text/javascript"]],
   ["/deck-display.js", ["../../home/.config/opencode/plugins/swarm/lib/deck-display.js", "text/javascript"]],
@@ -138,15 +141,8 @@ async function latestOutput(pages, deck, row) {
   return progress ?? { kind: "empty" };
 }
 
-async function checkoutIdentity(directory) {
-  try {
-    if (await realpath(directory) !== directory) return null;
-    const stat = await lstat(directory, { bigint: true });
-    return stat.isDirectory() ? `${directory}:${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : null;
-  } catch { return null; }
-}
-
 export function monitorData(api, isRepository) {
+  const launcher = swarmLauncher(api, isRepository);
   let targets = new Map();
   let loading;
   const nativePlans = new Map();
@@ -243,9 +239,13 @@ export function monitorData(api, isRepository) {
 
   return {
     resetHistory,
+    projects: launcher.list,
+    launchStatus: launcher.status,
     fleet: () => loading ??= fleet().finally(() => { loading = null; }),
     async act(input) {
       const { root, id, action } = input;
+      if (action === "launch") return launcher.start(input);
+      if (input.launch) return launcher.reply(input);
       const target = targets.get(root);
       if (!target || target.runID !== id) throw new Error("This run is no longer selected. Refresh the fleet.");
       if (operating.has(root)) throw new Error("Another action is in progress for this run.");
@@ -254,6 +254,12 @@ export function monitorData(api, isRepository) {
         const directory = target.rootDirectory ?? target.directory;
         const { output: snapshot } = await api("post", "/api/rpc/swarm-operator/inspect", { directory, data: { input: {} } });
         if (snapshot?.root !== root || snapshot.runID !== id) throw new Error("The run was replaced.");
+        if (action === "commitPreview" || action === "commit") {
+          if (snapshot.directory !== target.directory || directory !== target.directory ||
+              await checkoutIdentity(directory) !== target.checkoutIdentity)
+            throw new Error("The checkout changed. Refresh the fleet.");
+          return await commitAction(api, snapshot, target.checkoutIdentity, input);
+        }
         if (["resume", "cancel", "interrupt", "prompt"].includes(action)) return await manageRun(api, snapshot, input);
         const run = await view(snapshot, true, true);
         const request = run?.requests.find(r => r.id === input.request && r.session === input.session);
@@ -484,6 +490,11 @@ export function monitorServer(data, observe = observeService, options = {}) {
         return;
       }
       if (url.pathname === "/fleet") return end(200, "application/json", JSON.stringify(await data.fleet()));
+      if (url.pathname === "/projects") return end(200, "application/json", JSON.stringify(await data.projects()));
+      if (url.pathname === "/launch") {
+        const status = await data.launchStatus(url.searchParams.get("submission"));
+        return end(status ? 200 : 404, "application/json", JSON.stringify(status));
+      }
       if (url.pathname === "/run") {
         if (!connected) data.resetHistory?.();
         const run = await data.detail(url.searchParams.get("root"), url.searchParams.get("id"));

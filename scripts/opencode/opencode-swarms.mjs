@@ -17,6 +17,8 @@ const commands = {
     usage: "web [--lan [--lan-ip <IPv4>] [--username <name>]]",
     description: "Open the swarm fleet monitor and operator controls in a browser.",
     details: "Serves http://127.0.0.1:43117 by default while this command runs. Press Ctrl+C to stop.\n" +
+      "Choose New swarm to launch a Markdown plan from a project's main checkout under plans/.\n" +
+      "The launch command has a separate ten-minute timeout for permission requests.\n" +
       "Use --lan to bind to one local private IPv4 address instead of loopback.\n" +
       "LAN mode always requires username/password sign-in through an in-app popup.\n" +
       "Supply credentials with --username (or OPENCODE_SWARMS_WEB_USER) and an interactive\n" +
@@ -184,7 +186,7 @@ export function argumentsFor(argv) {
 export function transport(timeout) {
   const binary = process.env.OPENCODE_SWARMS_BIN || "opencode2";
   let service;
-  return async (method, endpoint, { data, directory, signal } = {}) => {
+  return async (method, endpoint, { data, directory, signal, timeout: requestTimeout = timeout } = {}) => {
     service ??= execute(binary, ["service", "status"], { timeout, maxBuffer: 1024 * 1024 })
       .then(({ stdout }) => {
         if (!/^https?:\/\//.test(stdout.trim()))
@@ -195,7 +197,7 @@ export function transport(timeout) {
     if (directory) args.push("--header", `x-opencode-directory:${directory}`);
     if (data !== undefined) args.push("--data", JSON.stringify(data));
     try {
-      const { stdout } = await execute(binary, args, { timeout, signal, maxBuffer: 8 * 1024 * 1024 });
+      const { stdout } = await execute(binary, args, { timeout: requestTimeout, signal, maxBuffer: 8 * 1024 * 1024 });
       return stdout.trim() ? JSON.parse(stdout) : undefined;
     } catch (error) {
       let detail;
