@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import {
+  dismissalReviewInstructions, orchestratorInstructions, triagePolicyInstructions,
+} from "../lib/instructions.js";
 import { inputs, requirementsDigest, reviewers, validate } from "../lib/protocol.js";
 import {
   acknowledgment, contextDocument, contextPage, contextPageLimit, contextReference,
@@ -236,6 +239,15 @@ test("graph reviewers can read dependency ancestors but not unrelated or skipped
   run.workflow.reviewers[final].after = [middle];
   assert.deepEqual(Object.keys(readAll(run, "reports", final).document), [middle, final],
     "a skipped reviewer is omitted rather than bridged to its own dependencies");
+});
+
+test("triage and dismissal review handoffs share the prioritization policy", () => {
+  const run = largeRun();
+  assert(orchestratorInstructions.includes(triagePolicyInstructions));
+  assert(packet({ ...run, phase: "TRIAGING" }, "orchestrator").includes(triagePolicyInstructions));
+  for (const reviewer of reviewers)
+    assert(packet({ ...run, phase: "REVIEWING" }, reviewer).includes(dismissalReviewInstructions));
+  assert(!packet({ ...run, phase: "BUILDING" }, "builder").includes(triagePolicyInstructions));
 });
 
 test("handoffs do not confuse a previous completed dispatch with the new assignment", () => {

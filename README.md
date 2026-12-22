@@ -118,6 +118,7 @@ entitlements, live model availability, or the complete OpenCode schema.
 | --- | --- | --- |
 | `personal` | Current Go build/plan models; Go reviewer | `opencode-go`, `mlx`, `local-llama`, `ollama`, `lmstudio`, `vllm` |
 | `work` | GPT-6.2 Astra/Sol; GPT-6 Luna build/test | `openai`, `github-copilot` |
+| `work-copilot-only` | Copilot GPT-6.3 Astra; Gemini 4 Neon build; Claude Opus 5.6 test | `github-copilot` |
 
 Work uses GPT-6.2 Astra for `plan`, `orchestrator`, and `adversarial-reviewer`.
 GPT-6.2 Sol is the default and serves `ui-design-reviewer` and
@@ -139,6 +140,8 @@ filename stay outside the project checkout.
 Use `/mcps` to check their connections.
 
 Work keeps the Snyk (`synk`), Lucid, and Datadog MCP servers disabled and blocks the Go usage plugin.
+`work-copilot-only` restricts provider use to `github-copilot` only, mirrors the
+work MCP and CA settings, and blocks both the Go and OpenAI usage plugins.
 Copilot is allowed, but no Copilot model ID is assumed: connect the account, check
 `/models`, then update the work profile if it should be the default.
 Personal retains the local provider settings. Existing sessions can retain their
@@ -265,7 +268,8 @@ evidence without taking ownership of peer findings. Defaults keep
 After each builder handoff, the orchestrator reads every specialist description,
 assesses the full task and actual changes, and records an invoke/skip decision
 with a reason. Once selected, a specialist remains required through repair
-rounds. Every mandatory and selected reviewer must approve the same candidate.
+rounds. Every mandatory and selected reviewer must approve the same candidate,
+except when triage dismisses its remaining minor or nit findings (see below).
 Both browser reviewers use independent Playwright MCP servers for web UI work;
 non-web UI uses platform-appropriate checks.
 The test engineer can run allowlisted local checks, all `sed`/`printf` calls,
@@ -275,10 +279,14 @@ installs/downloads, every `npx` command, destructive actions, production access,
 and real credentials still need permission. Permanent source/test edits remain
 denied, and test commands must not change candidate files.
 The builder records UI scope and evidence; reviewers check that classification.
-Only a finding's owner can verify its fix or accept dismissal.
 Findings first return to the orchestrator for mandatory fix/dismiss triage.
-The builder must follow those decisions; proposed dismissals still need the
-owning reviewer's agreement.
+It dismisses nitpicks and edge cases with no realistic trigger. Dismissal closes a
+minor or nit finding immediately. If none remain open, the run goes to reporting
+without another round, provided that the reviews are complete and still current and
+no reviewer requested other changes. If one report contains both findings and other
+requests in prose, the orchestrator must identify those requests; the controller
+cannot detect them. Only a finding's owner can verify its fix or accept
+dismissal of a blocker or major finding. The builder must follow triage decisions.
 
 The controller can retry failed builder/reviewer executions before submission.
 `maxSubagentRetries` in the swarm plugin options defaults to `3`, shared across
@@ -300,7 +308,7 @@ assignment in each profile, and a workflow entry with a nonempty `description`.
 No controller-code or orchestrator-allowlist edit is needed.
 Use `/reload` after workflow edits; active/resumed runs retain their saved
 configuration and workflow descriptions.
-After all required reviewers approve, the orchestrator generates a self-contained HTML
+After all required reviews pass, the orchestrator generates a self-contained HTML
 summary in `<repository-root>/.swarms/`. The plugin automatically opens it in
 the browser and records its path in `htmlReport`.
 An orchestrator-written executive summary provides a 2–3 minute brief: outcome,

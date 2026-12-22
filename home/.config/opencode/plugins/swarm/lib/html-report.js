@@ -118,7 +118,10 @@ export function renderReport(run, narrative, { legacyApprovalText = false, legac
     : "This report is a point-in-time record of approval for the candidate above. Use <code>oc2-swarms verify &lt;run-id&gt;</code> to check whether the current checkout still matches.";
   const executiveSummary = legacyLayout ? legacyExecutiveSummary(run, narrative) : renderExecutiveSummary(run, narrative);
   const triages = historyByPhase(run, "TRIAGED");
-  const approval = required.length === 1 ? "Required reviewer approved" : `All ${required.length} required reviewers approved`;
+  const cleared = role => run.reports[role].verdict !== "approve";
+  const approval = required.some(cleared)
+    ? "Required reviews complete; the orchestrator dismissed the remaining minor or nit findings"
+    : required.length === 1 ? "Required reviewer approved" : `All ${required.length} required reviewers approved`;
   const metrics = [
     ["Review rounds", run.round, "layers"],
     ["Findings", run.findings.length, "flag"],
@@ -130,7 +133,7 @@ export function renderReport(run, narrative, { legacyApprovalText = false, legac
   const verdicts = required.map(role => {
     const report = run.reports[role];
     return `<article><h3>${escape(role)}${verdict(report.verdict)}</h3>
-      ${pre(report.summary)}${details("Verification evidence", pre(report.evidence))}</article>`;
+      ${cleared(role) ? "<p>The orchestrator dismissed this reviewer's remaining minor or nit findings.</p>" : ""}${pre(report.summary)}${details("Verification evidence", pre(report.evidence))}</article>`;
   }).join("");
   // Older reports placed the last values below each field list without labels.
   const record = (entries, notes) => legacyLayout
@@ -145,7 +148,10 @@ export function renderReport(run, narrative, { legacyApprovalText = false, legac
     details("Expected / actual / reproduction", record([
       ["Expected", finding.expected], ["Actual", finding.actual],
     ], [["Reproduction", finding.reproduction], ["Recommendation", finding.recommendation]])) +
-    (finding.decisions ?? []).map(decision => `<article><h4>Round ${escape(decision.round)} — ${escape(decision.outcome)}</h4>
+    (finding.decisions ?? []).map(decision => decision.by === "orchestrator"
+      ? `<article><h4>Round ${escape(decision.round)} — ${escape(decision.outcome)} by the orchestrator</h4>
+      ${record([], [["Orchestrator reason", decision.reason]])}</article>`
+      : `<article><h4>Round ${escape(decision.round)} — ${escape(decision.outcome)}</h4>
       ${record([
         ["Orchestrator action", decision.triage?.action ?? "Legacy record"],
         ["Orchestrator reason", decision.triage?.reason ?? "Not recorded"],

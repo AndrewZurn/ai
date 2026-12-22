@@ -72,7 +72,8 @@ Restore missing context this way after compaction/reload.
 Call swarm_report with candidate, verdict, summary, evidence, findings, and
 decisions, then stop. Use unique kebab-case IDs for new findings and full IDs
 for decisions on prior findings. Independently verify fixes and accept or
-reject proposed dismissals. Only you may close your findings. Do not approve
+reject proposed dismissals. Only you may close your blocker and major findings; the
+orchestrator may also dismiss minor and nit findings. Do not approve
 with open findings or missing essential evidence. Use `changes_requested` if
 the builder can address the gap within scope. Use `blocked` if review requires
 a prerequisite another builder round cannot supply.

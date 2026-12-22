@@ -91,7 +91,7 @@ function responseForRound(tracked, round, mode, candidate = null) {
   const matchingProposal = () => proposals.findLast(item =>
     (candidate && item.candidate === candidate) || item.round === round);
   if (mode === "decision") {
-    const snap = decisions.findLast(item => item.round === round);
+    const snap = decisions.findLast(item => item.round === round && item.by !== "orchestrator");
     if (hasSnapshot(snap)) return { triage: snap.triage ?? null, proposal: snap.proposal ?? null };
     const proposed = matchingProposal();
     if (hasSnapshot(proposed)) return { triage: proposed.triage ?? null, proposal: proposed.proposal ?? null };

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
-  approvedReviews, candidate, coversExactly, inputs, openFindings, report, requireThat, requiredReviewers,
+  approvedReviews, candidate, coversExactly, dismissible, inputs, openFindings, report, requireThat, requiredReviewers,
   requirementsDigest, sha256, terminal, triage, uiReviewer, validate, validateExecutiveSummary, workflowRoles,
 } from "./protocol.js";
 import { snapshot, trackedFiles } from "./snapshot.js";
@@ -575,7 +575,21 @@ export class SwarmController {
     this.run = next;
     finishJob(this.job("orchestrator"));
     this.run.history.push({ at: this.now(), phase: "TRIAGED", ...input });
-    await this.enqueue("builder");
+    // Resume can re-request triage after content or requirements changed, or after
+    // a reviewer turn failed. Such reviews cannot complete the run.
+    const reviewsCurrent = this.run.triageRequest.digest === this.run.candidate.digest &&
+      requiredReviewers(this.run).every(role => {
+        const job = this.job(role);
+        return job?.finished && job.requirements === this.requirementsDigest();
+      });
+    if (reviewsCurrent && approvedReviews(this.run)) await this.requestReport();
+    else if (this.run.round >= this.run.maxRounds) await this.blockExhaustedRounds();
+    else await this.enqueue("builder");
+  }
+
+  async blockExhaustedRounds() {
+    await this.block("Review round allowance exhausted with outstanding changes. " +
+      "Use /swarm-resume [clarification] to grant another full allowance.");
   }
 
   async requestReport() {
@@ -1543,10 +1557,11 @@ export class SwarmController {
           if (this.run.phase === "REVIEW_HANDOFF") {
             await this.requestReport();
           }
-        } else if (this.run.round >= this.run.maxRounds) {
-          await this.block("Review round allowance exhausted with outstanding changes. " +
-            "Use /swarm-resume [clarification] to grant another full allowance.");
+        } else if (this.run.round >= this.run.maxRounds &&
+          !(openFindings(this.run).length && openFindings(this.run).every(dismissible))) {
+          await this.blockExhaustedRounds();
         } else {
+          // At the limit, triage can still finish the run by dismissal alone.
           await this.requestTriage();
         }
       }

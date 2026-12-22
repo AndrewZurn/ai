@@ -263,8 +263,9 @@ candidate evidence and your owned prior findings/reports. Start each section
 with an empty cursor; follow nextCursor until null, including after compaction/reload.
 Verify builder fixes
 and independently assess proposed dismissals. Confirm that regression tests
-would detect the original defect. Only you may resolve or accept dismissal of
-your findings. Keep a finding open when the response is insufficient.
+would detect the original defect. Only you may verify fixes or accept proposed
+dismissal of your findings; the orchestrator may dismiss minor and nit findings
+itself. Keep a finding open when the response is insufficient.
 
 Call swarm_report with candidate, verdict, summary, evidence, findings, and
 decisions, then stop. Use unique kebab-case IDs for new findings; use full

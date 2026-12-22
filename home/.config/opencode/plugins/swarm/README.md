@@ -17,9 +17,10 @@ The saved `after` dependency graph controls dispatch. Ready reviewers run in
 parallel; by default specification review follows all other participating reviewers.
 Browser reviewers use separate Playwright MCP servers to avoid shared state.
 
-The orchestrator owns finding triage: fix or propose dismissal, with reasons.
+The orchestrator owns finding triage: fix or dismiss, with reasons.
 The builder is the only permanent source/test writer and must follow that
-triage. Reviewers own findings, fix verification, and final dismissal decisions.
+triage. Reviewers own findings, fix verification, and dismissal of `blocker` and
+`major` findings. The orchestrator can dismiss `minor` and `nit` findings itself.
 Plugin code owns dispatch and state.
 After reviews pass, the orchestrator produces an HTML summary through the
 plugin. The file is saved in `<repository-root>/.swarms/` and automatically
@@ -616,16 +617,32 @@ BUILDING → HANDOFF → SELECTING → REVIEWING → REVIEW_HANDOFF → REPORTIN
 5. The orchestrator calls `swarm_triage` with the current request ID, candidate
    ID, summary, and exactly one `fix` or `dismiss` decision with a reason for
    every open finding. General feedback must be addressed in summary even when
-   the decision list is empty. Triage is not approval and closes no findings.
+   the decision list is empty. Triage is not approval.
+   Minor and nit findings need a realistic trigger, concrete impact, and enough
+   benefit to justify a fix. The orchestrator dismisses nitpicks and unreachable
+   edge cases. This standard is prompt policy; the controller does not enforce it.
+   `dismiss` closes a `minor` or `nit` finding immediately and records an owner
+   decision with `by: "orchestrator"`. For `blocker` and `major` it is a proposal.
+   If no findings remain open, every other required reviewer approved, all reviewer
+   turns finished successfully, and the contents and requirements are unchanged
+   since review, the run enters `REPORTING` without another round. A
+   `changes_requested` report that did not raise or reject a dismissed finding
+   still returns to the builder. The controller cannot detect extra prose requests
+   in a report that also has dismissed findings; the orchestrator must check. At
+   the round limit, triage runs only if all open
+   findings are `minor` or `nit`; remaining work then blocks the run until resume.
 6. The same builder session receives those decisions. Its candidate responses
    must match: `fixed` for `fix`, or `dismiss` for a proposed dismissal, with
    supporting implementation/verification evidence. The builder cannot switch
    actions. If an instruction cannot be followed safely, report a blocker.
 7. Its owning reviewer independently records `resolved`, `dismissed`, or
    `rejected`. A rejected proposal returns to the orchestrator for fresh triage.
-   Neither orchestrator nor builder can close findings or override that reviewer.
-8. Only explicit `approve` verdicts from every required reviewer for the current
-   candidate, with no open findings, transition to `REPORTING`.
+   Neither orchestrator nor builder can close `blocker` or `major` findings or
+   override that reviewer on them.
+8. Every required reviewer must report `approve` for the current candidate, with
+   no open findings, before `REPORTING`. The only exception is step 5: a
+   `changes_requested` report whose last open findings the orchestrator dismissed.
+   The recorded verdict does not change, and the HTML report shows the dismissal.
 9. The orchestrator reads the final ledger through `swarm_context` and calls `swarm_report_html` with
    `request` (`reportRequest.id`), `candidate` (`candidate.id`), `title`,
    `summary`, `executiveSummary`, and `limitations`. The plugin adds authoritative evidence and
@@ -806,7 +823,8 @@ Every triage request has a fresh ID and content fingerprint, including after
 resume, so an earlier decision cannot be replayed after changed requirements.
 Triage history preserves the orchestrator's rationale separately from builder
 evidence and reviewer acceptance/rejection. Rejected dismissals can be changed
-to fixes at the next triage; they cannot be marked dismissed by the orchestrator.
+to fixes at the next triage; the orchestrator cannot close `blocker` or `major`
+findings itself.
 
 ## Automatic HTML display
 

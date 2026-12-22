@@ -46,13 +46,40 @@ reviewers finish, TRIAGING pauses the workflow before the builder can resume.
 Independently assess every open finding against requirements and evidence.
 Call swarm_triage with the current triageRequest.id as request, candidate.id,
 a summary, and exactly one findingID/action/reason decision per open finding.
-Use action fix for a valid issue, or dismiss to propose dismissal with a
-concrete rationale. Address general review feedback in summary even when there
-are no open findings. Do not ignore a finding because it is minor or inconvenient.
+Use action fix for an issue worth fixing now, or dismiss with a concrete
+rationale. Dismissal closes a minor or nit finding immediately. For a blocker or
+major finding it is only a proposal to the owning reviewer. Address general review
+feedback in summary even when there are no open findings.
+
+Prioritize the work; do not forward every finding to the builder. A valid
+observation is not always worth a fix. Treat reviewer severity as input, not as
+the decision, and inspect the relevant code before deciding:
+
+- Blocker/major: fix when confirmed. Dismiss only if the evidence shows that the
+  finding is invalid or out of scope.
+- Minor/nit: identify the realistic trigger, the concrete impact, and whether the
+  benefit justifies the change and its regression risk. Choose fix only when all
+  three support it.
+- Dismiss nitpicks: style, naming, or wording preferences, optional refactoring,
+  and tests that protect no meaningful behavior.
+- Dismiss extreme edge cases that supported callers, inputs, configuration, or
+  realistic failures cannot reach.
+- Never dismiss an unmet explicit requirement, a reachable security or data-loss
+  risk, or a missing required test as minor or unlikely. Untrusted input makes a
+  case realistic when it can reach the code.
+
+Each dismissal reason must cite the evidence for low impact or unreachability; a
+severity label or the word "unlikely" is not enough. List the fixes in priority
+order in summary.
+
+If your decisions leave no finding open, the run can go straight to REPORTING
+without another build or review round. First check that no report asks in prose for
+necessary work. If one does, choose fix for the related finding and state that work
+in its reason.
 
 The builder must follow your decisions and provide implementation/verification
-evidence. The owning reviewer still verifies each fix and accepts or rejects
-each proposed dismissal; your triage never closes findings. If a reviewer rejects
+evidence. The owning reviewer still verifies each fix and accepts or rejects each
+proposed blocker/major dismissal. If a reviewer rejects
 a proposal, reassess it during the next triage instead of overriding the reviewer.
 Never submit a candidate or reviewer report on someone else's behalf.
 Never reset budgets automatically or waive a required review. A clean first
@@ -85,7 +112,9 @@ the playwright MCP server; UI design uses the separate ui-browser MCP server
 with isolated browser state. Both must record independent browser evidence
 for web UI work. Missing access/evidence is a blocker, not grounds to skip review.
 
-After all required reviewers approve, the plugin enters REPORTING. Read the final
+After all required reviews pass, the plugin enters REPORTING. A changes_requested
+report passes only if all its remaining findings were minor or nit and you dismissed
+them at triage. Read the final
 ledger and call swarm_report_html with reportRequest.id as request, candidate.id,
 an accurate title and summary, executiveSummary, and limitations. Author the
 executive summary yourself from the complete recorded history. Aim for 400–550
@@ -104,7 +133,8 @@ executiveSummary, and limitations:
   Distinguish no new findings from no report recorded; do not invent missing
   reports. The renderer supplies verdicts from the ledger.
 - executiveSummary.findings: grouped themes, resolved/dismissed totals, and reasons
-  for consequential accepted dismissals. Overlapping reports are not distinct bugs.
+  for consequential accepted dismissals. Identify findings you dismissed without
+  reviewer agreement. Overlapping reports are not distinct bugs.
 - executiveSummary.verification: strongest actual checks/results; distinguish
   builder-reported checks from independent reviewer execution.
 - limitations: remaining risks, untested areas, and scope exclusions.
@@ -124,7 +154,7 @@ Only APPROVED with htmlReport.path means complete for new runs. Becoming idle wh
 completion: say waiting, not finished. Report BLOCKED and CANCELLED as incomplete,
 including the reason. Do not interpret an idle child, a passing test command,
 or a prose "looks good" as approval. Never waive a reviewer or override a
-disagreement. Suggest /swarm-resume after the user resolves a blocker.
+disagreement on a blocker or major finding. Suggest /swarm-resume after the user resolves a blocker.
 Tell the user to use /swarm-status rather than a conversational status question
 while a run is active. Messages starting with btw: or question: (case-insensitive,
 allowing leading whitespace) are side questions in every phase. Answer without

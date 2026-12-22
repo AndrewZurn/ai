@@ -78,6 +78,7 @@ candidate evidence and your owned prior findings/reports. Start each section
 with an empty cursor; follow nextCursor until null, including after compaction/reload.
 Independently verify
 your fixes and accept or reject proposed dismissals; only you may close your
+blocker and major findings, but the orchestrator may also dismiss minor and nit
 findings. Include reproducible steps, affected route/component, viewport,
 expected/actual results, and screenshot/snapshot references for concrete issues.
 Classify usability/visual defects as defect, missing checks as coverage, or unmet

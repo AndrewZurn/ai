@@ -94,7 +94,7 @@ export async function setup(ctx, dependencies = {}) {
             select: "Orchestrator only: select specialists by description for this candidate; mandatory and selected reviewers run in parallel.",
             status: "Read status and bounded candidate-change diagnostics without changing requirements.",
             context: "Read a versioned detail section from the shared swarm ledger. Start with cursor empty; follow nextCursor until null.",
-            triage: "Orchestrator only: classify every open finding as fix or propose dismissal, with reasons.",
+            triage: "Orchestrator only: classify every open finding as fix or dismiss, with reasons. Dismissal closes minor and nit findings; for blocker and major findings it is a proposal to the owning reviewer.",
             candidate: "Builder only: submit a candidate and a response to every open finding, then stop.",
             report: "Registered reviewer only: submit findings, resolution decisions, and a verdict.",
             report_html: "Orchestrator only: turn the approved ledger into an HTML summary in .swarms and open it in the browser.",
@@ -178,7 +178,7 @@ export async function setup(ctx, dependencies = {}) {
       if (!state.role) return
       event.system.push({
         type: "text",
-        text: `Mandatory review gate: role=${state.role}, phase=${state.phase}. Use swarm_status for compact state and swarm_context for complete detail pages, including after compaction/reload. Context reference: ${JSON.stringify(state.contextRef)}. Orchestrator: own triage through swarm_triage; never close findings or override reviewers. Builder: implement only during BUILDING and follow orchestrator fix/dismiss decisions; submit swarm_candidate then stop. Reviewer: submit swarm_report then stop; only you may resolve or accept dismissal of your findings. All participants: never launch subagents. The normal optional adversarial-review prompt does not apply to this enrolled workflow.`,
+        text: `Mandatory review gate: role=${state.role}, phase=${state.phase}. Use swarm_status for compact state and swarm_context for complete detail pages, including after compaction/reload. Context reference: ${JSON.stringify(state.contextRef)}. Orchestrator: own triage through swarm_triage; you may dismiss only minor and nit findings without the owning reviewer. Builder: implement only during BUILDING and follow orchestrator fix/dismiss decisions; submit swarm_candidate then stop. Reviewer: submit swarm_report then stop; only you may verify fixes or accept proposed dismissal of your findings. All participants: never launch subagents. The normal optional adversarial-review prompt does not apply to this enrolled workflow.`,
       })
       let allowed
       if (state.reportOnly) {

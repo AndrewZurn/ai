@@ -111,6 +111,19 @@ test("HTML summarizes authoritative verdicts, findings, triage, fixes, evidence,
   assert.match(html, /Content-Security-Policy/);
 });
 
+test("HTML identifies orchestrator dismissals and does not claim unanimous approval", () => {
+  const { run, narrative } = data();
+  run.reports["test-engineer"].verdict = "changes_requested";
+  run.findings.push({
+    ...run.findings[0], id: "test-engineer:naming", severity: "nit", status: "dismissed", round: 2,
+    decisions: [{ round: 2, outcome: "dismissed", by: "orchestrator", reason: "Naming preference only" }],
+  });
+  const html = renderReport(run, narrative);
+  assert.doesNotMatch(html, /All 3 required reviewers approved/);
+  assert.match(html, /orchestrator dismissed the remaining minor or nit findings/);
+  assert.match(html, /dismissed by the orchestrator<\/h4>[\s\S]*?Naming preference only/);
+});
+
 test("report navigation only links to rendered sections, including optional ledger entries", () => {
   const { run, narrative } = data();
   for (const includeOptional of [false, true]) {

@@ -88,9 +88,22 @@ export function coversExactly(expected, supplied) {
     expected.every(value => unique.has(value));
 }
 
+export const dismissible = finding => ["minor", "nit"].includes(finding.severity);
+
+// A changes_requested report passes only if the orchestrator closed a finding that
+// this report raised or rejected. A dismissed older finding does not explain the
+// verdict, so changes requested only in prose still need a builder.
+const clearedByTriage = (run, role) => run.reports[role].verdict === "changes_requested" &&
+  run.findings.some(finding => {
+    const current = finding.decisions?.filter(decision => decision.round === run.round) ?? [];
+    return finding.reviewer === role && current.some(decision => decision.by === "orchestrator") &&
+      (finding.round === run.round || current.some(decision => decision.outcome === "rejected"));
+  });
+
 export function approvedReviews(run) {
   return run.candidate && requiredReviewers(run).every(role =>
-    run.reports[role]?.verdict === "approve" && run.reports[role].candidate === run.candidate.id) &&
+    run.reports[role]?.candidate === run.candidate.id &&
+    (run.reports[role].verdict === "approve" || clearedByTriage(run, role))) &&
     !openFindings(run).length;
 }
 
@@ -106,6 +119,13 @@ export function triage(run, input) {
       request: input.request, candidate: input.candidate, round: run.round,
       ...input.decisions.find(decision => decision.findingID === finding.id),
     };
+    if (finding.triage.action === "dismiss" && dismissible(finding)) {
+      finding.status = "dismissed";
+      finding.decisions.push({
+        round: run.round, findingID: finding.id, outcome: "dismissed", by: "orchestrator",
+        reason: finding.triage.reason, triage: finding.triage,
+      });
+    }
   }
   run.triage = input;
   run.phase = "BUILDING";

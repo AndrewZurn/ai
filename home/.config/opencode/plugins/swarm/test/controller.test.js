@@ -4294,6 +4294,138 @@ test("mixed triage controls builder actions but cannot resolve findings or repla
   assert.deepEqual(f.state().history.find(entry => entry.phase === "TRIAGED").decisions, input.decisions);
 });
 
+test("dismissing the last minor and nit findings completes review without another round", async () => {
+  const f = fixture();
+  await reviewReady(f);
+  await f.tool("report", reportInput(f, {
+    verdict: "changes_requested",
+    findings: [{ ...finding, severity: "minor" }, { ...finding, id: "naming", severity: "nit" }],
+  }), reviewers[0]);
+  await approveReviewers(f, reviewers.slice(1));
+  assert.equal(f.state().phase, "TRIAGING");
+  const input = triageInput(f, f.state().findings.map(({ id }) => ({
+    findingID: id, action: "dismiss", reason: "No supported caller can reach this input",
+  })));
+  await f.gate.tool("triage", input, "ses_root");
+  assert.equal(f.state().phase, "REPORTING");
+  assert.equal(f.state().round, 1);
+  assert.equal(f.state().jobs.filter(job => job.role === "builder").length, 1);
+  assert(f.state().findings.every(item => item.status === "dismissed" && item.decisions[0].by === "orchestrator"));
+  assert.equal(f.state().reports[reviewers[0]].verdict, "changes_requested", "the reviewer verdict is not rewritten");
+  await f.gate.tool("report_html", htmlInput(f), "ses_root");
+  assert.equal(f.state().phase, "APPROVED");
+});
+
+test("minor dismissal cannot close major findings or skip another requested change", async () => {
+  for (const major of [true, false]) {
+    const f = fixture();
+    await reviewReady(f);
+    await f.tool("report", reportInput(f, {
+      verdict: "changes_requested", findings: [{ ...finding, severity: "minor" }],
+    }), reviewers[0]);
+    await f.tool("report", reportInput(f, {
+      verdict: "changes_requested", findings: major ? [{ ...finding, id: "major-case" }] : [],
+    }), reviewers[1]);
+    await approveReviewers(f, reviewers.slice(2));
+    await f.tool("triage", triageInput(f, f.state().findings.map(({ id }) => ({
+      findingID: id, action: "dismiss", reason: "Not reachable",
+    }))));
+    assert.equal(f.state().phase, "BUILDING");
+    assert.deepEqual(f.state().findings.map(item => item.status), major ? ["dismissed", "open"] : ["dismissed"]);
+  }
+});
+
+test("dismissal after changed requirements or contents still requires a new review", async () => {
+  for (const change of ["requirements", "contents"]) {
+    const f = fixture();
+    await reviewReady(f);
+    await f.tool("report", reportInput(f, {
+      verdict: "changes_requested", findings: [{ ...finding, severity: "minor" }],
+    }), reviewers[0]);
+    await approveReviewers(f, reviewers.slice(1));
+    if (change === "requirements") {
+      await f.gate.externalPrompt("ses_root", "msg_minor_clarification", { text: "Support another format" });
+    } else {
+      f.change();
+      await f.gate.reconcile();
+      assert.equal(f.state().phase, "BLOCKED");
+    }
+    await f.gate.control("ses_root", "resume");
+    if (change === "requirements") await f.approvePlan();
+    assert.equal(f.state().phase, "TRIAGING");
+    await f.tool("triage", triageInput(f, [{
+      findingID: f.state().findings[0].id, action: "dismiss", reason: "Not reachable",
+    }]));
+    assert.equal(f.state().phase, "BUILDING", change);
+  }
+});
+
+test("a reviewer turn that failed after its report cannot complete the run by dismissal", async () => {
+  const f = fixture({ autoFinish: false, maxSubagentRetries: 0 });
+  await reviewReady(f);
+  await f.tool("report", reportInput(f, {
+    verdict: "changes_requested", findings: [{ ...finding, severity: "minor" }],
+  }), reviewers[0]);
+  for (const role of reviewers.slice(1)) await f.tool("report", reportInput(f), role);
+  await f.finish(reviewers[0]);
+  await f.finish(reviewers[1]);
+  await failParticipant(f, reviewers[2]);
+  await f.gate.reconcile();
+  assert.equal(f.state().phase, "BLOCKED");
+  await f.gate.control("ses_root", "resume");
+  assert.equal(f.state().phase, "TRIAGING");
+  await f.tool("triage", triageInput(f, [{
+    findingID: f.state().findings[0].id, action: "dismiss", reason: "Not reachable",
+  }]));
+  assert.equal(f.state().phase, "BUILDING");
+});
+
+test("dismissing a carried finding does not hide a new change request in prose", async () => {
+  for (const rejected of [false, true]) {
+    const f = fixture();
+    await reviewReady(f);
+    await f.tool("report", reportInput(f, {
+      verdict: "changes_requested", findings: [{ ...finding, severity: "minor" }],
+    }), reviewers[0]);
+    await approveReviewers(f, reviewers.slice(1));
+    const findingID = f.state().findings[0].id;
+    await f.tool("triage", triageInput(f));
+    await f.tool("candidate", candidateInput([{ findingID, action: "fixed", reason: "Added guard" }]), "builder");
+    await f.finish("builder");
+    await f.tool("report", reportInput(f, {
+      verdict: "changes_requested",
+      summary: rejected ? "The guard is incomplete" : "Provide the integration test output",
+      decisions: rejected ? [{ findingID, outcome: "rejected", reason: "The guard is incomplete" }] : [],
+    }), reviewers[0]);
+    await approveReviewers(f, reviewers.slice(1));
+    assert.equal(f.state().phase, "TRIAGING");
+    await f.gate.tool("triage", triageInput(f, [{ findingID, action: "dismiss", reason: "Not reachable" }]), "ses_root");
+    assert.equal(f.state().phase, rejected ? "REPORTING" : "BUILDING");
+  }
+});
+
+test("the round limit permits completion by dismissal but not another build", async () => {
+  for (const action of ["dismiss", "fix"]) {
+    const f = fixture({ maxRounds: 1 });
+    await reviewReady(f);
+    await f.tool("report", reportInput(f, {
+      verdict: "changes_requested", findings: [{ ...finding, severity: "nit" }],
+    }), reviewers[0]);
+    await approveReviewers(f, reviewers.slice(1));
+    assert.equal(f.state().phase, "TRIAGING");
+    const findingID = f.state().findings[0].id;
+    await f.gate.tool("triage", triageInput(f, [{ findingID, action, reason: "Assessed" }]), "ses_root");
+    assert.equal(f.state().phase, action === "dismiss" ? "REPORTING" : "BLOCKED");
+    assert.equal(f.state().jobs.filter(job => job.role === "builder").length, 1);
+    if (action === "dismiss") continue;
+    assert.match(f.state().reason, /allowance exhausted/);
+    await f.gate.control("ses_root", "resume");
+    assert.equal(f.state().phase, "TRIAGING");
+    await f.tool("triage", triageInput(f));
+    assert.equal(f.state().phase, "BUILDING");
+  }
+});
+
 test("triage survives restart without duplicate notifications or builder dispatch", async () => {
   const f = fixture();
   await triageReady(f);
