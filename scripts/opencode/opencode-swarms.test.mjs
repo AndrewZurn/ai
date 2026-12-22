@@ -667,3 +667,93 @@ test("launcher resolves the relocated swarm script outside the repository", () =
   assert.match(help, /Usage: oc2-swarms interrupt/);
   assert.match(help, /Examples:/);
 });
+
+test("list --all and inspect include archived finished runs while keeping mutations scoped to the current run", async () => {
+  const f = fixture();
+  f.saved.supportsHistory = true;
+  const archived = [
+    {
+      runID: "run_old_approved", root: "ses_old", directory: "/repo", phase: "APPROVED", protocolVersion: 3,
+      archived: true, webPrompts: false, webCommits: false, guardedStop: false, supportsHistory: true,
+      startedAt: 100, endedAt: 200, stopFailures: [],
+      sessions: [
+        { sessionID: "ses_old", role: "orchestrator" },
+        { sessionID: "ses_deleted", role: "builder" },
+        { sessionID: "ses_moved", role: "adversarial-reviewer" },
+        { sessionID: "ses_archived_child", role: "test-engineer" },
+      ],
+    },
+    {
+      runID: "run_old_cancelled", root: "ses_root", directory: "/repo", phase: "CANCELLED", protocolVersion: 3,
+      archived: true, webPrompts: false, webCommits: false, guardedStop: false, supportsHistory: true,
+      startedAt: 50, endedAt: 80, stopFailures: [],
+      sessions: [{ sessionID: "ses_root", role: "orchestrator" }],
+    },
+  ];
+  f.sessions.set("ses_old", {
+    id: "ses_old", agent: "orchestrator", location: { directory: "/repo" }, time: {},
+    model: { providerID: "openai", id: "old-model" },
+  });
+  f.sessions.set("ses_moved", {
+    id: "ses_moved", parentID: "ses_old", agent: "adversarial-reviewer", location: { directory: "/elsewhere" }, time: {},
+  });
+  f.sessions.set("ses_archived_child", {
+    id: "ses_archived_child", parentID: "ses_old", agent: "test-engineer", location: { directory: "/repo" }, time: { archived: 999 },
+  });
+  let historyFails = false;
+  const baseApi = f.api;
+  const api = async (method, endpoint, options) => {
+    if (endpoint.endsWith("/history")) {
+      f.calls.push({ method, endpoint, ...options });
+      if (historyFails) throw new Error("history timeout");
+      const list = options.directory === "/repo" ? structuredClone(archived) : [];
+      const wanted = options.data?.input?.runID;
+      return { output: wanted ? list.filter(item => item.runID === wanted) : list };
+    }
+    return baseApi(method, endpoint, options);
+  };
+  const invoke = args => run(args, { api, output: line => f.lines.push(line), isRepository: async () => true });
+
+  // Default list (without --all) must not call /history or include archived runs.
+  assert.equal(await invoke(["list", "--json"]), 0);
+  assert.deepEqual(JSON.parse(f.lines.at(-1)).map(r => r.runID), ["run_test"]);
+  assert(!f.calls.some(c => c.endpoint.endsWith("/history")));
+
+  // list --all includes archived runs, resolves surviving session models, skips moved/archived sessions without reading messages,
+  // and tolerates deleted historical sessions (exit 0).
+  assert.equal(await invoke(["list", "--all", "--json"]), 0);
+  const all = JSON.parse(f.lines.at(-1));
+  assert.deepEqual(all.map(r => [r.runID, r.phase, Boolean(r.archived), r.active]), [
+    ["run_test", "BUILDING", false, 2],
+    ["run_old_approved", "APPROVED", true, 0],
+    ["run_old_cancelled", "CANCELLED", true, 0],
+  ]);
+  assert.equal(all[1].sessions[0].model.id, "old-model");
+  assert.equal(all[1].sessions[1].model, null);
+  assert.equal(all[1].sessions[1].modelError, undefined);
+  assert.equal(all[1].sessions[2].model, null);
+  assert.equal(all[1].sessions[2].agent, null);
+  assert.equal(all[1].sessions[3].model, null);
+  assert.equal(all[1].sessions[3].agent, null);
+  assert(!f.calls.some(c => c.endpoint.includes("/ses_moved/message") || c.endpoint.includes("/ses_archived_child/message")));
+
+  // inspect works on an archived run ID (both with and without --directory, using direct runID lookup with --directory).
+  assert.equal(await invoke(["inspect", "run_old_approved"]), 0);
+  assert.equal(JSON.parse(f.lines.at(-1)).archived, true);
+  assert.equal(await invoke(["inspect", "run_old_approved", "--directory", "/repo"]), 0);
+  assert.equal(JSON.parse(f.lines.at(-1)).runID, "run_old_approved");
+  assert.deepEqual(f.calls.findLast(c => c.endpoint.endsWith("/history")).data.input, { runID: "run_old_approved" });
+
+  // History read failures preserve the current run but report incomplete discovery (exit 2) and surface on inspect.
+  historyFails = true;
+  assert.equal(await invoke(["list", "--all"]), 2);
+  assert(f.lines.some(line => /Cannot inspect archived runs in \/repo: history timeout/.test(line)));
+  await assert.rejects(invoke(["inspect", "run_old_approved", "--directory", "/repo"]), /Cannot inspect archived swarms: history timeout/);
+  await assert.rejects(invoke(["inspect", "run_old_approved"]), /archived runs could not be inspected/);
+  historyFails = false;
+
+  // Mutations and checkout verification reject archived run IDs.
+  for (const cmd of [["cancel", "run_old_approved"], ["verify", "run_old_approved"], ["recheck", "run_old_approved"]]) {
+    await assert.rejects(invoke(cmd), /Run not found|not the current swarm/);
+  }
+});

@@ -195,6 +195,8 @@ export function candidate(run, input, fingerprint) {
   const open = openFindings(run);
   requireThat(coversExactly(open.map(finding => finding.id), input.responses.map(response => response.findingID)),
     "Respond exactly once to every open finding.");
+  const nextRound = run.round + 1;
+  const nextCandidate = `${nextRound}:${fingerprint.digest}`;
   for (const finding of open) {
     const response = input.responses.find(response => response.findingID === finding.id);
     requireThat(finding.triage && finding.triage.request === run.triage?.request &&
@@ -203,12 +205,17 @@ export function candidate(run, input, fingerprint) {
     requireThat(response.action === (finding.triage.action === "fix" ? "fixed" : "dismiss"),
       "Builder responses must follow orchestrator triage; the builder cannot change fix/dismiss decisions.");
     finding.proposal = response;
+    finding.proposals ??= [];
+    finding.proposals.push({
+      round: nextRound, candidate: nextCandidate,
+      triage: finding.triage, proposal: response,
+    });
   }
-  run.round += 1;
+  run.round = nextRound;
   // Preserve full-task UI scope for independent checks on later repair rounds.
   run.uiReviewRequired ||= input.ui.changes !== "none";
   run.candidate = {
-    id: `${run.round}:${fingerprint.digest}`, ...fingerprint,
+    id: nextCandidate, ...fingerprint,
     summary: input.summary, evidence: input.evidence, ui: input.ui,
     ...(run.workflow ? { reviewers: requiredReviewers(run) } : {}),
   };

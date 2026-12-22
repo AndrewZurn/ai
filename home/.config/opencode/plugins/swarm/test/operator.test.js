@@ -140,3 +140,67 @@ test("plain operator resume requires inbox verification and binds a non-destruct
   assert.equal(options.expectedBlockID, "block_x");
   assert.equal(options.expectedStopRevision, 7);
 });
+
+test("operator history returns only archived finished runs newest-first as read-only snapshots", async () => {
+  const f = fixture();
+  const store = new Map([
+    ["active", f.saved],
+    ["active/artifacts", [{ kind: "report", file: ".swarms/r.html" }]],
+    ["active/planFailure", { kind: "filesystem" }],
+    ["active/run_old/deck-signals/ev1", { id: "ev1", at: 999 }],
+    ["active/run_test", { ...f.saved, phase: "APPROVED" }], // duplicate of active run ID must be skipped
+    ["active/run_bogus", { id: "run_other", phase: "APPROVED", jobs: [] }], // mismatched key/id skipped
+    ["active/run_building", { id: "run_building", root: "ses_b", directory: "/repo", phase: "BUILDING", jobs: [] }],
+    ["active/run_older", {
+      id: "run_older", root: "ses_old", directory: "/repo", phase: "CANCELLED", round: 1, maxRounds: 5,
+      startedAt: 100, history: [{ phase: "CANCELLED", at: 200 }], requirements: "PRIVATE OLD",
+      jobs: [{ sessionID: "ses_old_b", role: "builder" }],
+    }],
+    ["active/run_newer", {
+      id: "run_newer", root: "ses_root", directory: "/repo", phase: "APPROVED", round: 2, maxRounds: 5,
+      startedAt: 300, history: [{ phase: "APPROVED", at: 500 }], requirements: "PRIVATE NEW",
+      jobs: [{ sessionID: "ses_new_b", role: "builder" }],
+    }],
+  ]);
+  f.gate.ctx.storage.get = async key => structuredClone(store.get(key));
+  f.gate.ctx.storage.scan = async ({ prefix, after, limit }) => {
+    const keys = [...store.keys()].filter(k => k.startsWith(prefix) && (!after || k > after)).sort();
+    const slice = keys.slice(0, limit);
+    return {
+      entries: slice.map(key => ({ key, value: structuredClone(store.get(key)) })),
+      next: keys.length > limit ? slice.at(-1) : undefined,
+    };
+  };
+
+  const inspect = await f.handlers.inspect({}, f.context);
+  assert.equal(inspect.supportsHistory, true);
+  const history = await f.handlers.history({}, f.context);
+  assert.deepEqual(history.map(item => [item.runID, item.phase, item.archived, item.endedAt]), [
+    ["run_newer", "APPROVED", true, 500],
+    ["run_older", "CANCELLED", true, 200],
+  ]);
+  assert(history.every(item => item.webPrompts === false && item.webCommits === false && item.guardedStop === false));
+  assert(!JSON.stringify(history).includes("PRIVATE"));
+
+  // Direct single-run lookup returns only the matching archived run.
+  assert.deepEqual((await f.handlers.history({ runID: "run_older" }, f.context)).map(item => item.runID), ["run_older"]);
+  assert.deepEqual(await f.handlers.history({ runID: "run_test" }, f.context), []);
+
+  // Large archives (>50 runs) are not silently truncated.
+  for (let i = 0; i < 60; i++) {
+    const id = `run_bulk_${String(i).padStart(2, "0")}`;
+    store.set(`active/${id}`, {
+      id, root: "ses_old", directory: "/repo", phase: "APPROVED", round: 1, maxRounds: 5,
+      startedAt: 1000 + i, history: [{ phase: "APPROVED", at: 2000 + i }], jobs: [],
+    });
+  }
+  const bulk = await f.handlers.history({}, f.context);
+  assert.equal(bulk.length, 62);
+  assert.equal(bulk[0].runID, "run_bulk_59");
+  assert.equal(bulk.at(-1).runID, "run_older");
+
+  // Mutations still reject archived run IDs because only the current active run can be controlled.
+  await assert.rejects(f.handlers.control({
+    runID: "run_newer", action: "cancel", protocolVersion: 3,
+  }, f.context), /The run changed/);
+});

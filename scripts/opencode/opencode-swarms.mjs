@@ -32,7 +32,7 @@ const commands = {
   list: {
     usage: "list [--all] [--json]",
     description: "List active and blocked swarms with participant models in this service's loaded checkouts.",
-    details: "--all includes approved/cancelled runs. Unavailable checkouts produce exit code 2.\n" +
+    details: "--all includes current and archived approved/cancelled runs. Unavailable checkouts produce exit code 2.\n" +
       "Unloaded history and other independently running services are not searched.",
     examples: ["oc2-swarms list", "oc2-swarms list --all --json"],
   },
@@ -237,10 +237,17 @@ async function withModels(api, snapshots) {
     ...snapshot, sessions: snapshot.sessions?.map(session => ({ ...session })),
   }));
   await parallel(rows.flatMap(row => (row.sessions ?? []).map(session => ({
-    session, directory: row.directory,
-  }))), async ({ session, directory }) => {
+    session, directory: row.rootDirectory ?? row.directory, root: row.root, archived: Boolean(row.archived),
+  }))), async ({ session, directory, root, archived }) => {
     try {
       const { data } = await api("get", `/api/session/${encodeURIComponent(session.sessionID)}`, { directory });
+      if (archived && (data.time?.archived || data.location?.directory !== directory ||
+          (session.sessionID !== root && data.parentID !== root))) {
+        session.agent = null;
+        session.model = null;
+        session.modelSource = null;
+        return;
+      }
       session.agent = data.agent ?? null;
       session.model = data.model ?? null;
       session.modelSource = session.model ? "session" : null;
@@ -254,7 +261,7 @@ async function withModels(api, snapshots) {
     } catch (error) {
       session.model = null;
       session.modelSource = null;
-      session.modelError = error.message;
+      if (!archived || !missing(error)) session.modelError = error.message;
     }
   });
   return rows;
@@ -269,7 +276,7 @@ const modelSummary = session => {
 };
 const modelUnavailable = snapshot => snapshot.sessions?.some(session => session.modelError);
 
-export async function discover(api, isRepository) {
+export async function discover(api, isRepository, { includeArchived = false } = {}) {
   const [locations, active] = await Promise.all([
     api("get", "/api/debug/location"),
     api("get", "/api/session/active"),
@@ -292,18 +299,30 @@ export async function discover(api, isRepository) {
     ...locations.map(location => location.directory), ...roots.keys(),
   ])];
   const rows = await parallel(directories, async directory => {
-    if (!roots.has(directory) && !await isRepository(directory)) return null;
+    if (!roots.has(directory) && !await isRepository(directory)) return [];
     try {
       const snapshot = await rpc(api, directory, "inspect");
-      return snapshot ? { ...snapshot, active: snapshot.sessions.filter(s => active.data[s.sessionID]).length } : null;
+      if (!snapshot) return [];
+      const current = { ...snapshot, active: snapshot.sessions.filter(s => active.data[s.sessionID]).length };
+      if (!includeArchived || !snapshot.supportsHistory) return [current];
+      let archived = [];
+      try {
+        const items = await rpc(api, directory, "history");
+        archived = (Array.isArray(items) ? items : [])
+          .filter(item => item?.runID && item.runID !== snapshot.runID && terminal.has(item.phase))
+          .map(item => ({ ...item, archived: true, active: 0 }));
+      } catch (error) {
+        current.historyError = error.message;
+      }
+      return [current, ...archived];
     } catch (error) {
-      return {
+      return [{
         runID: null, root: roots.get(directory)?.id ?? null,
         directory, phase: "UNAVAILABLE", error: error.message,
-      };
+      }];
     }
   });
-  return rows.filter(Boolean);
+  return rows.flat();
 }
 
 async function targetRun(options, api, isRepository) {
@@ -328,12 +347,25 @@ async function targetRun(options, api, isRepository) {
     }
     if (snapshot && (snapshot.runID === options.target ||
       snapshot.sessions.some(session => session.sessionID === options.target))) return snapshot;
+    if (options.action === "inspect" && snapshot?.supportsHistory) {
+      let items;
+      try { items = await rpc(api, directory, "history", sessionTarget ? {} : { runID: options.target }); }
+      catch (error) { throw new Error(`Cannot inspect archived swarms: ${error.message}`); }
+      const list = Array.isArray(items) ? items : [];
+      const byID = list.filter(item => item.runID === options.target);
+      if (byID.length === 1) return { ...byID[0], archived: true };
+      if (sessionTarget) {
+        const bySession = list.filter(item => item.sessions?.some(session => session.sessionID === options.target));
+        if (bySession.length === 1) return { ...bySession[0], archived: true };
+      }
+    }
     throw new InvalidTarget("Target is not the current swarm in that checkout. Run oc2-swarms list --all.");
   }
-  const rows = await discover(api, isRepository);
+  const rows = await discover(api, isRepository, { includeArchived: options.action === "inspect" });
   const matches = rows.filter(row => row.runID === options.target);
-  if (["verify", "recheck"].includes(options.action) && matches.length === 0 && rows.some(row => row.phase === "UNAVAILABLE"))
-    throw new Error("Some checkouts could not be inspected. Use --directory <checkout> to target the run directly.");
+  if (["verify", "recheck", "inspect"].includes(options.action) && matches.length === 0 &&
+      rows.some(row => row.phase === "UNAVAILABLE" || row.historyError))
+    throw new Error("Some checkouts or archived runs could not be inspected. Use --directory <checkout> to target the run directly.");
   if (matches.length !== 1)
     throw new InvalidTarget("Run not found or ambiguous. Use list --all or --directory <checkout>.");
   return matches[0];
@@ -361,7 +393,8 @@ export async function run(argv, {
   }
   if (options.action === "list") {
     const rows = await withModels(api,
-      (await discover(api, isRepository)).filter(row => options.all || !terminal.has(row.phase)));
+      (await discover(api, isRepository, { includeArchived: options.all }))
+        .filter(row => options.all || !terminal.has(row.phase)));
     if (options.json) output(JSON.stringify(rows, null, 2));
     else {
       output("RUN\tROOT SESSION\tSTATE\tACTIVE\tDIRECTORY\tMODELS");
@@ -371,11 +404,13 @@ export async function run(argv, {
           .map(clean).join("\t"));
       for (const row of rows.filter(row => row.error))
         output(`Cannot inspect ${clean(row.directory)}: ${clean(row.error)}`);
+      for (const row of rows.filter(row => row.historyError))
+        output(`Cannot inspect archived runs in ${clean(row.directory)}: ${clean(row.historyError)}`);
       for (const row of rows.filter(row => terminal.has(row.phase) && row.stopFailures?.length))
         output(`Unconfirmed session stops: run oc2-swarms recheck ${clean(row.runID)} when idle.`);
       if (!rows.length) output("No active or blocked swarms in the running service's loaded checkouts.");
     }
-    return rows.some(row => row.phase === "UNAVAILABLE" || modelUnavailable(row)) ? 2 : 0;
+    return rows.some(row => row.phase === "UNAVAILABLE" || row.historyError || modelUnavailable(row)) ? 2 : 0;
   }
   if (options.action === "verify") {
     let snapshot;

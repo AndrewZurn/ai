@@ -49,6 +49,11 @@ export const operatorDefinition = {
       input: { ...object({ request: string }), required: [] },
       output: snapshotSchema,
     },
+    history: {
+      errors: {},
+      input: { ...object({ runID: string }), required: [] },
+      output: { type: "array", items: { type: "object", additionalProperties: true } },
+    },
     recheck: {
       input: object({
         runID: string, expectedStopRevision: { type: "integer", minimum: 0 },

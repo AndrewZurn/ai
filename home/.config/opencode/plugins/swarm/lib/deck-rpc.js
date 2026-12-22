@@ -10,7 +10,7 @@ export const deckDefinition = {
   methods: {
     snapshot: {
       input: { ...fields({ sessionID: string }), properties: {
-        sessionID: string, offset: { type: "integer", minimum: 0 }, revision: string, compact: { type: "boolean" },
+        sessionID: string, runID: string, offset: { type: "integer", minimum: 0 }, revision: string, compact: { type: "boolean" },
         signalCount: { type: "integer", minimum: 0 }, signalDigest: string, latestSignal: { type: "boolean" },
       } },
       output: { anyOf: [{ type: "null" }, { type: "object", additionalProperties: true }] },
@@ -19,6 +19,20 @@ export const deckDefinition = {
     initialPlan: {
       input: fields({ sessionID: string, runID: string }),
       output: { anyOf: [{ type: "null" }, fields({ content: string })] },
+      errors: {},
+    },
+    reviewReport: {
+      input: fields({ sessionID: string, runID: string, signalID: string }),
+      output: { anyOf: [{ type: "null" }, { type: "object", additionalProperties: true }] },
+      errors: {},
+    },
+    htmlReport: {
+      input: fields({ sessionID: string, runID: string }),
+      output: { anyOf: [
+        { type: "null" },
+        fields({ path: string, content: string }),
+        fields({ path: string, error: string }),
+      ] },
       errors: {},
     },
     openReport: {

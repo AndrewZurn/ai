@@ -1,9 +1,10 @@
 import path from "node:path";
-import { approvedReviews, requiredReviewers, requirementsDigest, sha256 } from "./protocol.js";
+import { approvedReviews, requiredReviewers, requirementsDigest, reviewRounds, sha256 } from "./protocol.js";
 import { reviewerDependencies } from "./workflow.js";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import { matchesIdentity } from "./file-stat.js";
+import { readRunRecord } from "./archive.js";
 
 const verdicts = { approve: "Approved", changes_requested: "Changes requested", blocked: "Blocked" };
 const orchestratorStatus = {
@@ -23,11 +24,188 @@ const phaseNames = {
   REPORT_RECOVERY_REPORT: "Recovery report submitted", REPORT_RECOVERY_FINISHED: "Report recovery finished",
 };
 const clean = value => String(value ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").slice(0, 512);
+const severityOrder = ["blocker", "major", "minor", "nit"];
+const severityRank = level => {
+  const rank = severityOrder.indexOf(level);
+  return rank < 0 ? severityOrder.length : rank;
+};
+
+function shortFindingID(id, role) {
+  const prefix = `${role}:`;
+  return typeof id === "string" && id.startsWith(prefix) ? id.slice(prefix.length) : String(id ?? "");
+}
+
+function severityCounts(items) {
+  const counts = {};
+  for (const level of severityOrder) {
+    const count = items.filter(item => item?.severity === level).length;
+    if (count) counts[level] = count;
+  }
+  return counts;
+}
+
+function reportForJob(run, job, rounds = reviewRounds({ ...run, history: run.history ?? [], reports: run.reports ?? {} })) {
+  if (!job?.submission) return null;
+  const expectedCandidate = job.candidate ?? job.submission.candidate ?? null;
+  const matches = report => Boolean(report && (!job.submission.verdict || report.verdict === job.submission.verdict));
+  if (expectedCandidate) {
+    const entry = rounds.find(round => round.candidate?.id === expectedCandidate);
+    const found = entry?.reports?.[job.role];
+    if (matches(found)) return { report: found, candidate: entry.candidate.id };
+    const direct = run.reports?.[job.role];
+    if (direct?.candidate === expectedCandidate && matches(direct))
+      return { report: direct, candidate: direct.candidate };
+    return null;
+  }
+  if (Number.isSafeInteger(job.round)) {
+    const byPrefix = rounds.find(round => round.candidate?.id?.startsWith(`${job.round}:`) &&
+      matches(round.reports?.[job.role]));
+    if (byPrefix) return { report: byPrefix.reports[job.role], candidate: byPrefix.candidate.id };
+    const direct = run.reports?.[job.role];
+    if (job.round === run.round && matches(direct) &&
+        (!run.candidate?.id || !direct.candidate || direct.candidate === run.candidate.id))
+      return { report: direct, candidate: direct.candidate ?? run.candidate?.id ?? null };
+    const byIndex = rounds[job.round - 1];
+    if (byIndex && matches(byIndex.reports?.[job.role]))
+      return { report: byIndex.reports[job.role], candidate: byIndex.candidate.id };
+  }
+  return null;
+}
+
+function priorOpenFindings(run, job, decidedIDs) {
+  if (!Number.isSafeInteger(job?.round)) return [];
+  return (run.findings ?? []).filter(finding =>
+    finding.reviewer === job.role &&
+    Number.isSafeInteger(finding.round) &&
+    finding.round < job.round &&
+    !decidedIDs.has(finding.id) &&
+    !(finding.decisions ?? []).some(decision => decision.round < job.round && decision.outcome !== "rejected"),
+  );
+}
+
+function responseForRound(tracked, round, mode, candidate = null) {
+  if (!tracked || !Number.isSafeInteger(round)) return { triage: null, proposal: null };
+  const decisions = tracked.decisions ?? [];
+  const proposals = tracked.proposals ?? [];
+  const hasSnapshot = item => Boolean(item && (Object.hasOwn(item, "triage") || Object.hasOwn(item, "proposal")));
+  const matchingProposal = () => proposals.findLast(item =>
+    (candidate && item.candidate === candidate) || item.round === round);
+  if (mode === "decision") {
+    const snap = decisions.findLast(item => item.round === round);
+    if (hasSnapshot(snap)) return { triage: snap.triage ?? null, proposal: snap.proposal ?? null };
+    const proposed = matchingProposal();
+    if (hasSnapshot(proposed)) return { triage: proposed.triage ?? null, proposal: proposed.proposal ?? null };
+    if (tracked.triage?.round === round - 1)
+      return { triage: tracked.triage ?? null, proposal: tracked.proposal ?? null };
+    return { triage: null, proposal: null };
+  }
+  if (mode === "finding") {
+    const proposed = proposals.find(item => item.triage?.round === round || item.round === round + 1);
+    if (hasSnapshot(proposed)) return { triage: proposed.triage ?? null, proposal: proposed.proposal ?? null };
+    const snap = decisions.find(item => item.triage?.round === round) ??
+      decisions.find(item => item.round === round + 1 && hasSnapshot(item));
+    if (hasSnapshot(snap)) return { triage: snap.triage ?? null, proposal: snap.proposal ?? null };
+    if (tracked.triage?.round === round)
+      return { triage: tracked.triage ?? null, proposal: tracked.proposal ?? null };
+    return { triage: null, proposal: null };
+  }
+  const proposed = matchingProposal();
+  if (hasSnapshot(proposed)) return { triage: proposed.triage ?? null, proposal: proposed.proposal ?? null };
+  if (tracked.triage?.round === round - 1)
+    return { triage: tracked.triage ?? null, proposal: tracked.proposal ?? null };
+  return { triage: null, proposal: null };
+}
+
+function formatFinding(finding, role, tracked, fallbackRound = null, response = null) {
+  const fullID = typeof finding.id === "string" && finding.id.startsWith(`${role}:`)
+    ? finding.id : `${role}:${finding.id}`;
+  const status = tracked?.status ?? "open";
+  const closed = status !== "open"
+    ? (tracked?.decisions ?? []).findLast(decision => decision.outcome === status && decision.outcome !== "rejected")
+    : null;
+  const triage = response ? response.triage : tracked?.triage;
+  const proposal = response ? response.proposal : tracked?.proposal;
+  return {
+    id: fullID,
+    shortID: shortFindingID(fullID, role),
+    severity: finding.severity ?? "minor",
+    kind: finding.kind ?? "defect",
+    location: String(finding.location ?? ""),
+    description: String(finding.description ?? ""),
+    expected: String(finding.expected ?? ""),
+    actual: String(finding.actual ?? ""),
+    reproduction: String(finding.reproduction ?? ""),
+    recommendation: String(finding.recommendation ?? ""),
+    status,
+    reportedInRound: tracked?.round ?? fallbackRound,
+    resolvedInRound: closed?.round ?? null,
+    triage: triage ? {
+      action: triage.action,
+      reason: String(triage.reason ?? ""),
+      round: triage.round ?? null,
+    } : null,
+    proposal: proposal ? {
+      action: proposal.action,
+      reason: String(proposal.reason ?? ""),
+    } : null,
+  };
+}
+
+export function reviewReportData(run, signalID) {
+  if (!run || typeof signalID !== "string" || !signalID.startsWith("report:")) return null;
+  const jobID = signalID.slice("report:".length);
+  const job = (run.jobs ?? []).find(item => item.id === jobID && item.role !== "orchestrator" && item.submission);
+  if (!job) return null;
+  const found = reportForJob(run, job);
+  if (!found) return null;
+  const { report, candidate } = found;
+  const byID = new Map((run.findings ?? []).map(item => [item.id, item]));
+  const round = Number.isSafeInteger(job.round) ? job.round : null;
+  const candidateID = candidate ?? report.candidate ?? null;
+  const findings = (report.findings ?? [])
+    .map(item => {
+      const fullID = typeof item.id === "string" && item.id.startsWith(`${job.role}:`)
+        ? item.id : `${job.role}:${item.id}`;
+      const tracked = byID.get(fullID);
+      return formatFinding(item, job.role, tracked, round, responseForRound(tracked, round, "finding", candidateID));
+    })
+    .sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
+  const decisions = (report.decisions ?? []).map(decision => {
+    const tracked = byID.get(decision.findingID);
+    return {
+      findingID: decision.findingID,
+      outcome: decision.outcome,
+      reason: String(decision.reason ?? ""),
+      currentStatus: tracked?.status ?? null,
+      finding: tracked
+        ? formatFinding(tracked, job.role, tracked, tracked.round ?? null, responseForRound(tracked, round, "decision", candidateID))
+        : null,
+    };
+  });
+  const decidedIDs = new Set(decisions.map(decision => decision.findingID));
+  const priorOpen = priorOpenFindings(run, job, decidedIDs)
+    .map(item => formatFinding(item, job.role, item, item.round ?? null, responseForRound(item, round, "priorOpen", candidateID)))
+    .sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
+  return {
+    source: "ledger",
+    signalID,
+    role: job.role,
+    verdict: report.verdict ?? job.submission.verdict,
+    round,
+    candidate: candidateID,
+    at: job.submission.at,
+    summary: String(report.summary ?? ""),
+    evidence: String(report.evidence ?? ""),
+    findings,
+    decisions,
+    priorOpen,
+  };
+}
 
 function runSignals(run, reportReady) {
   const signals = [];
-  const add = (id, at, role, sessionID, label) => {
-    if (Number.isFinite(at)) signals.push({ id, at, role, sessionID: sessionID ?? null, label: clean(label) });
+  const add = (id, at, role, sessionID, label, extra) => {
+    if (Number.isFinite(at)) signals.push({ id, at, role, sessionID: sessionID ?? null, label: clean(label), ...extra });
   };
   add("enrolled", run.startedAt, "orchestrator", run.root, "Plan enrolled");
   for (const [index, entry] of (run.history ?? []).entries()) {
@@ -39,9 +217,19 @@ function runSignals(run, reportReady) {
       run.jobs.findLast(job => job.role === role && job.created <= entry.at)?.sessionID;
     const label = entry.phase === "APPROVED" && (!reportReady || entry.candidate !== run.candidate?.id)
       ? "Reviews approved" : phase;
-    add(`history:${index}`, entry.at, role, sessionID, entry.decision === "clarify" ? "Plan question pending" : label);
+    const htmlReportMeta = label === "HTML report ready" ? {
+      htmlReport: {
+        round: Number.isSafeInteger(run.round) ? run.round : null,
+        candidate: entry.candidate ?? run.candidate?.id ?? null,
+        findings: (run.findings ?? []).length,
+        resolved: (run.findings ?? []).filter(f => f.status === "resolved").length,
+      },
+    } : undefined;
+    add(`history:${index}`, entry.at, role, sessionID, entry.decision === "clarify" ? "Plan question pending" : label, htmlReportMeta);
   }
   const batches = new Map();
+  let rounds;
+  let findingsByID;
   for (const job of run.jobs) {
     if (job.role === "orchestrator") continue;
     if (job.startedAt) {
@@ -52,8 +240,32 @@ function runSignals(run, reportReady) {
     }
     if (job.submission) {
       const { at, verdict, findings } = job.submission;
-      add(`report:${job.id}`, at, job.role, job.sessionID,
-        `${verdicts[verdict] ?? verdict}${findings ? ` · ${findings} finding${findings === 1 ? "" : "s"}` : ""}`);
+      const important = verdict === "changes_requested" || verdict === "blocked";
+      let meta;
+      let label = `${verdicts[verdict] ?? verdict}${findings ? ` · ${findings} finding${findings === 1 ? "" : "s"}` : ""}`;
+      if (important) {
+        rounds ??= reviewRounds({ ...run, history: run.history ?? [], reports: run.reports ?? {} });
+        findingsByID ??= new Map((run.findings ?? []).map(item => [item.id, item]));
+        const found = reportForJob(run, job, rounds);
+        const newFindings = found?.report?.findings ?? [];
+        const decisions = found?.report?.decisions ?? [];
+        const rejectedDecisions = decisions.filter(decision => decision.outcome === "rejected");
+        const rejectedFindings = rejectedDecisions.map(decision => findingsByID.get(decision.findingID)).filter(Boolean);
+        const decidedIDs = new Set(decisions.map(decision => decision.findingID));
+        const carriedOpen = priorOpenFindings(run, job, decidedIDs);
+        const unresolved = rejectedDecisions.length + carriedOpen.length;
+        const count = found ? newFindings.length : (findings ?? 0);
+        if (!count && unresolved) label = `${verdicts[verdict] ?? verdict} · ${unresolved} unresolved`;
+        meta = {
+          verdict,
+          round: Number.isSafeInteger(job.round) ? job.round : null,
+          candidate: found?.candidate ?? job.candidate ?? job.submission.candidate ?? null,
+          findings: count,
+          unresolved,
+          severities: severityCounts([...newFindings, ...rejectedFindings, ...carriedOpen]),
+        };
+      }
+      add(`report:${job.id}`, at, job.role, job.sessionID, label, meta ? { report: meta } : undefined);
     }
   }
   for (const batch of batches.values()) {
@@ -66,7 +278,7 @@ function runSignals(run, reportReady) {
   return signals.sort((a, b) => a.at - b.at);
 }
 
-export function deckSnapshot(run, sessionID, compact = false) {
+export function deckSnapshot(run, sessionID, compact = false, archived = false) {
   if (!run) return null;
   const jobs = run.jobs;
   const spawned = new Set(jobs.filter(job => job.sessionCreated || job.sent || job.consumed)
@@ -114,8 +326,11 @@ export function deckSnapshot(run, sessionID, compact = false) {
   return {
     id: run.id, root: run.root, phase: run.phase, title: clean(run.title || run.id),
     plan: file ? clean(relative.startsWith(`..${path.sep}`) ? file : relative) : null,
-    startedAt: run.startedAt ?? null, round: run.round, maxRounds: run.maxRounds, supportsInitialPlan: true,
-    endedAt: approved || run.phase === "CANCELLED" ? run.history?.findLast(entry => entry.phase === run.phase)?.at ?? null : null,
+    startedAt: run.startedAt ?? null, round: run.round, maxRounds: run.maxRounds,
+    supportsInitialPlan: true, supportsReviewReports: true, supportsHtmlReport: true,
+    ...(archived ? { archived: true } : {}),
+    endedAt: approved || run.phase === "CANCELLED" || (archived && run.phase === "APPROVED")
+      ? run.history?.findLast(entry => entry.phase === run.phase)?.at ?? null : null,
     reason: clean(run.reason), questions: run.phase === "CLARIFYING" ? run.planReview?.questions?.length ?? 0 : 0,
     planRequest: run.phase === "CLARIFYING" ? run.planReview?.request ?? null : null,
     planQuestions: run.phase === "CLARIFYING" ? (run.planReview?.questions ?? []).map(clean) : [],
@@ -142,6 +357,8 @@ function recoveryHint(run) {
 }
 
 async function verifyReport(run, artifacts) {
+  if (!run.htmlReport?.path || !Number.isSafeInteger(run.htmlReport.bytes) || typeof run.htmlReport.sha256 !== "string")
+    throw new Error("Report provenance metadata is missing.");
   const { path: file, bytes, sha256: digest } = run.htmlReport;
   const directory = path.join(await fs.realpath(run.directory), ".swarms");
   const record = artifacts.find(item => item.kind === "report" &&
@@ -152,8 +369,12 @@ async function verifyReport(run, artifacts) {
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size !== bytes || (stat.mode & 0o777) !== 0o600 ||
-        !matchesIdentity(record.identity, stat) || sha256(await handle.readFile()) !== digest)
+        !matchesIdentity(record.identity, stat))
       throw new Error("The approved report was replaced or modified.");
+    const content = await handle.readFile();
+    if (content.length !== bytes || sha256(content) !== digest)
+      throw new Error("The approved report was replaced or modified.");
+    return content.toString("utf8");
   } finally { await handle.close(); }
 }
 
@@ -171,6 +392,7 @@ export async function registerDeck(ctx, gate, definition) {
   const cache = new Map();
   const signalPrefix = id => `${gate.key}/${id}/deck-signals/`;
   const read = context => gate.runtime.wait("deck inspect", () => gate.ctx.storage.get(gate.key), undefined, context.signal);
+  const readRecord = (runID, context) => readRunRecord(gate, runID ?? null, context.signal);
   const liveMember = async (run, sessionID, context) => {
     try {
       const session = await gate.runtime.wait("deck session", () => gate.ctx.session.get({ sessionID }), undefined, context.signal);
@@ -182,20 +404,26 @@ export async function registerDeck(ctx, gate, definition) {
     }
   };
   const scoped = async (input, context) => {
-    const run = await read(context);
-    const view = deckSnapshot(run, input.sessionID, input.compact);
-    if (!view || !await liveMember(run, run.root, context) ||
-        (input.sessionID !== run.root && !await liveMember(run, input.sessionID, context))) return null;
-    return { run, view };
+    const record = await readRecord(input.runID, context);
+    if (!record) return null;
+    const { run, archived } = record;
+    if (archived && input.sessionID !== run.root) return null;
+    const view = deckSnapshot(run, input.sessionID, input.compact, archived);
+    if (!view) return null;
+    if (!archived && (!await liveMember(run, run.root, context) ||
+        (input.sessionID !== run.root && !await liveMember(run, input.sessionID, context)))) return null;
+    return { run, view, archived };
   };
   const registration = await ctx.rpc.register(definition, {
     async snapshot(input, context) {
-      const pageKey = revision => `${input.sessionID}:${Boolean(input.compact)}:${Boolean(input.latestSignal)}:${revision}`;
+      const pageKey = revision => `${input.runID ?? ""}:${input.sessionID}:${Boolean(input.compact)}:${Boolean(input.latestSignal)}:${revision}`;
       let saved;
       if (input.offset) {
         saved = cache.get(pageKey(input.revision));
-        if (!saved || !await liveMember(saved.run, input.sessionID, context) ||
-            (saved.run.root !== input.sessionID && !await liveMember(saved.run, saved.run.root, context))) return null;
+        if (!saved) return null;
+        if (saved.archived ? input.sessionID !== saved.run.root :
+            (!await liveMember(saved.run, input.sessionID, context) ||
+              (saved.run.root !== input.sessionID && !await liveMember(saved.run, saved.run.root, context)))) return null;
       } else {
         const data = await scoped(input, context);
         if (!data) return null;
@@ -229,19 +457,19 @@ export async function registerDeck(ctx, gate, definition) {
         const fragments = graphFragments(data.view.rows);
         const revision = Math.max(fragments.length, data.view.signals.length) > 32 ? sha256(JSON.stringify(data.view)) : null;
         saved = { run: { root: data.run.root, location: data.run.location ?? data.run.directory },
-          view: data.view, fragments, revision };
+          archived: data.archived, view: data.view, fragments, revision };
         if (revision) {
           const key = pageKey(revision);
           if (!cache.has(key) && cache.size >= 8) cache.delete(cache.keys().next().value);
           cache.set(key, saved);
         }
       }
-      const { run, view, fragments, revision } = saved;
+      const { run, archived, view, fragments, revision } = saved;
       const offset = input.offset ?? 0;
       const rows = fragments.slice(offset, offset + 32);
       const signals = view.signals.slice(offset, offset + 32);
       const targets = [...new Set([...rows, ...signals].map(item => item.sessionID)
-        .filter(id => id && id !== run.root && id !== input.sessionID))];
+        .filter(id => id && (archived || (id !== run.root && id !== input.sessionID))))];
       const unavailable = new Set(await Promise.all(targets.map(async id =>
         await liveMember(run, id, context) ? null : id)));
       const visible = item => unavailable.has(item.sessionID) ? { ...item, sessionID: null } : item;
@@ -249,13 +477,35 @@ export async function registerDeck(ctx, gate, definition) {
         next: offset + 32 < Math.max(fragments.length, view.signals.length) ? offset + 32 : null };
     },
     async initialPlan(input, context) {
-      const run = await read(context);
-      if (!run || run.id !== input.runID || input.sessionID !== run.root || !run.plan?.content ||
-          !await liveMember(run, run.root, context)) return null;
-      return { content: run.plan.content };
+      const record = await readRecord(input.runID, context);
+      if (!record || record.run.id !== input.runID || input.sessionID !== record.run.root || !record.run.plan?.content ||
+          (!record.archived && !await liveMember(record.run, record.run.root, context))) return null;
+      return { content: record.run.plan.content };
+    },
+    async reviewReport(input, context) {
+      const record = await readRecord(input.runID, context);
+      if (!record || record.run.id !== input.runID || input.sessionID !== record.run.root ||
+          (!record.archived && !await liveMember(record.run, record.run.root, context))) return null;
+      return reviewReportData(record.run, input.signalID);
+    },
+    async htmlReport(input, context) {
+      const record = await readRecord(input.runID, context);
+      if (!record || record.run.id !== input.runID || input.sessionID !== record.run.root ||
+          (!record.archived && !await liveMember(record.run, record.run.root, context))) return null;
+      const { run } = record;
+      const candidate = run.candidate?.id ?? null;
+      if (run.phase !== "APPROVED" || !candidate || run.htmlReport?.candidate !== candidate || !run.htmlReport.path)
+        return null;
+      const artifacts = await gate.artifacts();
+      try {
+        const content = await verifyReport(run, artifacts);
+        return { path: run.htmlReport.path, content };
+      } catch (error) {
+        return { path: run.htmlReport.path, error: clean(error.message || "The approved report could not be verified.") };
+      }
     },
     async openReport(input, context) {
-      const data = await scoped(input, context);
+      const data = await scoped({ sessionID: input.sessionID }, context);
       const current = data?.view;
       if (!current?.report || current.id !== input.runID || current.candidate !== input.candidate)
         throw new Error("The approved report changed; reopen the deck.");
@@ -265,7 +515,7 @@ export async function registerDeck(ctx, gate, definition) {
     },
   });
   gate.notifyDeck = root => {
-    cache.clear();
+    for (const [key, entry] of cache) if (!entry.archived) cache.delete(key);
     void Promise.resolve().then(() => registration.events.emit("updated", { root })).catch(() => {});
   };
   // Native attention can arrive while the workflow lock is waiting on a

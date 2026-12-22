@@ -279,6 +279,259 @@ test("agent outputs prefer a successful submission over closing chatter and isol
   assert.deepEqual(await output(), { kind: "empty" });
 });
 
+test("review reports read directly from swarm-deck RPC and fall back to matched session submissions on older plugins", async () => {
+  const root = "root", role = "adversarial-reviewer", session = "child";
+  let supportsReviewReports = true;
+  let rpcDetail = {
+    source: "ledger", signalID: "report:r1", role, verdict: "changes_requested", round: 1, candidate: "1:aaa",
+    at: 21, summary: "Fix the edge case.", evidence: "Verified.", decisions: [], priorOpen: [],
+    findings: [{ id: `${role}:edge`, shortID: "edge", severity: "major", kind: "defect",
+      location: "app.js:4", description: "Null deref.", expected: "Guard null.", actual: "Throws.",
+      reproduction: "Pass null.", recommendation: "Add null check.", status: "resolved", resolvedInRound: 2 }],
+  };
+  let messageReads = 0;
+  const api = async (_, route, { data } = {}) => {
+    if (route === "/api/debug/location") return [{ directory: "/repo" }];
+    if (route === "/api/session/active") return { data: {} };
+    if (route.endsWith("/inspect")) return { output: { root, directory: "/repo", runID: "run", sessions: [] } };
+    if (route.endsWith("/snapshot")) return { output: {
+      root, id: "run", phase: "REVIEWING", startedAt: 10, endedAt: null,
+      supportsReviewReports,
+      rows: [{ role, sessionID: session, waits: [] }],
+      signals: [
+        { id: "report:r1", at: 21, role, sessionID: session, label: "Changes requested · 2 findings" },
+        { id: "report:r2", at: 51, role, sessionID: session, label: "Approved" },
+      ],
+    } };
+    if (route.endsWith("/reviewReport")) {
+      assert.deepEqual(data.input, { sessionID: root, runID: "run", signalID: data.input.signalID });
+      return { output: data.input.signalID === "report:r1" ? rpcDetail : null };
+    }
+    assert(route.startsWith(`/api/session/${session}/message?`));
+    messageReads++;
+    const ack2 = { operation: "report", id: "run", candidate: { id: "2:bbb" } };
+    const ack1 = { operation: "report", id: "run", candidate: { id: "1:aaa" } };
+    return { data: [
+      { type: "assistant", time: { created: 50 }, content: [{
+        type: "tool", name: "swarm_report", time: { ran: 50, completed: 52 }, state: { status: "completed",
+          content: [{ type: "text", text: JSON.stringify(ack2) }],
+          input: { candidate: "2:bbb", verdict: "approve", summary: "All fixed.", evidence: "Green.", findings: [], decisions: [] } },
+      }] },
+      { type: "assistant", time: { created: 20 }, content: [{
+        type: "tool", name: "swarm_report", time: { ran: 20, completed: 22 }, state: { status: "completed",
+          content: [{ type: "text", text: JSON.stringify(ack1) }],
+          input: { candidate: "1:aaa", verdict: "changes_requested", summary: "Round 1 issues.", evidence: "Checks.",
+            decisions: [], findings: [
+              { id: "minor-item", severity: "minor", kind: "coverage", location: "a.js:1", description: "d1",
+                expected: "e1", actual: "a1", reproduction: "r1", recommendation: "fix1" },
+              { id: "major-item", severity: "major", kind: "defect", location: "b.js:2", description: "d2",
+                expected: "e2", actual: "a2", reproduction: "r2", recommendation: "fix2" },
+            ] } },
+      }] },
+    ] };
+  };
+  const data = monitorData(api, async () => true);
+  await data.fleet();
+
+  // Updated plugin uses reviewReport RPC directly without reading assistant messages.
+  const fromLedger = await data.report(root, "run", "report:r1");
+  assert.equal(fromLedger.source, "ledger");
+  assert.equal(fromLedger.findings[0].status, "resolved");
+  assert.equal(messageReads, 0);
+
+  // Unknown signal or wrong run fails closed without falling back.
+  assert.equal(await data.report(root, "run", "report:missing"), null);
+  assert.equal(await data.report(root, "other", "report:r1"), null);
+  assert.equal(await data.report(root, "run", "enrolled"), null);
+  assert.equal(messageReads, 0);
+
+  // Older plugin falls back to matching the exact receipt timestamp in assistant history.
+  supportsReviewReports = false;
+  const fromSession = await data.report(root, "run", "report:r1");
+  assert.equal(fromSession.source, "session");
+  assert.equal(fromSession.round, 1);
+  assert.equal(fromSession.candidate, "1:aaa");
+  assert.equal(fromSession.summary, "Round 1 issues.");
+  assert.deepEqual(fromSession.findings.map(f => [f.shortID, f.severity, f.status]), [
+    ["major-item", "major", null],
+    ["minor-item", "minor", null],
+  ]);
+  assert.equal(messageReads, 1);
+});
+
+test("fleet and detail preserve archived finished runs sharing the same checkout or root session as read-only history", async () => {
+  const archived = {
+    runID: "run_1", root: "ses_shared", directory: "/repo", phase: "APPROVED", archived: true,
+    supportsHistory: true, webPrompts: false, webCommits: false, guardedStop: false,
+    startedAt: 10, endedAt: 50, sessions: [{ sessionID: "ses_shared" }, { sessionID: "ses_b1" }],
+  };
+  let activeRun = {
+    runID: "run_2", root: "ses_shared", directory: "/repo", phase: "BUILDING",
+    supportsHistory: true, webPrompts: true, webCommits: true, guardedStop: true,
+    startedAt: 100, endedAt: null, sessions: [{ sessionID: "ses_shared" }, { sessionID: "ses_b2" }],
+  };
+  let historyList = [archived];
+  let historyError = false;
+  const api = async (_, route, { data } = {}) => {
+    if (route === "/api/debug/location") return [{ directory: "/repo" }];
+    if (route === "/api/session/active") return { data: { ses_b2: { type: "running" } } };
+    if (route === "/api/form" || route === "/api/permission/request") return { data: [] };
+    if (route.endsWith("/inspect")) return { output: structuredClone(activeRun) };
+    if (route.endsWith("/history")) {
+      if (historyError) throw new Error("history unavailable");
+      const wanted = data?.input?.runID;
+      const list = structuredClone(historyList);
+      return { output: wanted ? list.filter(item => item.runID === wanted) : list };
+    }
+    if (route.endsWith("/snapshot")) {
+      const targetID = data.input.runID ?? activeRun.runID;
+      if (targetID === "run_1") {
+        return { output: {
+          id: "run_1", root: "ses_shared", phase: "APPROVED", archived: true, title: "First swarm",
+          plan: "plans/first.md", startedAt: 10, endedAt: 50, round: 1, maxRounds: 5,
+          supportsInitialPlan: true, supportsReviewReports: true, report: null,
+          rows: [{ role: "orchestrator", sessionID: "ses_shared", waits: [] },
+            { role: "builder", sessionID: "ses_b1", waits: [] }],
+          signals: [{ id: "report:j1", at: 40, role: "audit", sessionID: "ses_a1", label: "Changes requested · 1 finding" }],
+        } };
+      }
+      if (targetID === "run_2") {
+        const archivedRun2 = historyList.find(item => item.runID === "run_2");
+        return { output: {
+          id: "run_2", root: "ses_shared", phase: archivedRun2?.phase ?? activeRun.phase,
+          ...(archivedRun2 ? { archived: true } : {}), title: "Second swarm",
+          plan: "plans/second.md", startedAt: 100, endedAt: archivedRun2?.endedAt ?? activeRun.endedAt,
+          round: 1, maxRounds: 5, supportsInitialPlan: true, supportsReviewReports: true,
+          report: (archivedRun2?.phase ?? activeRun.phase) === "APPROVED" ? "/repo/.swarms/second.html" : null,
+          rows: [{ role: "orchestrator", sessionID: "ses_shared", waits: [] },
+            { role: "builder", sessionID: "ses_b2", waits: [] }],
+          signals: [{ id: "enrolled", at: 100, role: "orchestrator", sessionID: "ses_shared", label: "Plan enrolled" }],
+        } };
+      }
+      return { output: {
+        id: activeRun.runID, root: activeRun.root, phase: activeRun.phase, title: "Third swarm",
+        plan: "plans/third.md", startedAt: 200, endedAt: null, round: 1, maxRounds: 5,
+        supportsInitialPlan: true, supportsReviewReports: true, report: null,
+        rows: [{ role: "orchestrator", sessionID: activeRun.root, waits: [] }],
+        signals: [],
+      } };
+    }
+    if (route.endsWith("/initialPlan")) return { output: { content: `# Plan for ${data.input.runID}` } };
+    if (route.endsWith("/reviewReport")) return { output: { source: "ledger", signalID: data.input.signalID, summary: "Old findings", findings: [] } };
+    if (route.startsWith("/api/session/ses_b1/message?")) {
+      return { data: [{ type: "assistant", time: { created: 25 }, content: [{ type: "text", text: "Built run 1." }] }] };
+    }
+    assert.fail(`Unexpected ${route}`);
+  };
+
+  const data = monitorData(api, async () => true);
+  const fleet = await data.fleet();
+  assert.deepEqual(fleet.map(r => [r.id, r.state, r.archived]), [
+    ["run_2", "BUILDING", false],
+    ["run_1", "APPROVED", true],
+  ]);
+
+  // Both runs sharing ses_shared remain independently inspectable.
+  const first = await data.detail("ses_shared", "run_1");
+  const second = await data.detail("ses_shared", "run_2");
+  assert.equal(first.title, "First swarm");
+  assert.equal(first.archived, true);
+  assert.equal(first.controls.webCommits, false);
+  assert.equal(second.title, "Second swarm");
+  assert.equal(second.archived, false);
+
+  // Plan, review findings, and session activity all resolve for archived runs.
+  assert.deepEqual(await data.plan("ses_shared", "run_1"), { content: "# Plan for run_1", source: "enrollment" });
+  assert.equal((await data.report("ses_shared", "run_1", "report:j1")).summary, "Old findings");
+  const feed = await data.activity("ses_shared", "run_1", "builder", "ses_b1");
+  assert.equal(feed.entries[0].text, "Built run 1.");
+
+  // Archived runs reject all mutations.
+  await assert.rejects(data.act({ root: "ses_shared", id: "run_1", action: "commitPreview", candidate: "1:x" }),
+    /Archived runs are read-only/);
+
+  // Transient /history failures preserve previously confirmed archived runs as stale Finished entries and keep detail targets.
+  historyError = true;
+  const staleFleet = await data.fleet();
+  assert.deepEqual(staleFleet.map(r => [r.id, r.state, Boolean(r.archived), Boolean(r.unavailable)]), [
+    ["run_2", "BUILDING", false, false],
+    ["run_1", "APPROVED", true, true],
+  ]);
+  assert.equal((await data.detail("ses_shared", "run_1")).title, "First swarm");
+
+  // If the currently viewed run gets archived by a newer launch, a transient /history failure rejects instead of 404.
+  historyList = [{ ...activeRun, phase: "APPROVED", archived: true, endedAt: 150 }, archived];
+  activeRun = { ...activeRun, runID: "run_3", root: "ses_new", phase: "PLAN_REVIEW" };
+  await assert.rejects(data.detail("ses_shared", "run_2"), /history unavailable/);
+
+  // Once /history recovers, detail transitions the run to read-only archived mode instead of 404.
+  historyError = false;
+  const transitioned = await data.detail("ses_shared", "run_2");
+  assert.equal(transitioned.id, "run_2");
+  assert.equal(transitioned.archived, true);
+  assert.equal(transitioned.controls.webCommits, false);
+});
+
+test("htmlReport reads verified report HTML for active and archived runs and distinguishes older plugins and tamper errors", async () => {
+  let supportsHtmlReport = true;
+  let rpcResponse = null;
+  let rpcThrow = null;
+  let activeID = "run_active";
+  const api = async (_, route, { data } = {}) => {
+    if (route === "/api/debug/location") return [{ directory: "/repo" }];
+    if (route === "/api/session/active") return { data: {} };
+    if (route.endsWith("/inspect")) return { output: {
+      runID: activeID, root: "ses_root", directory: "/repo", phase: "APPROVED", supportsHistory: true, sessions: [],
+    } };
+    if (route.endsWith("/history")) return { output: [{
+      runID: "run_archived", root: "ses_old", directory: "/repo", phase: "APPROVED", archived: true, sessions: [],
+    }] };
+    if (route.endsWith("/snapshot")) {
+      const id = data.input.runID ?? activeID;
+      const isArchived = Boolean(data.input.runID) && id !== activeID;
+      return { output: {
+        id, root: data.input.sessionID, phase: "APPROVED", archived: isArchived,
+        report: `/repo/.swarms/${id}.html`, supportsHtmlReport, rows: [], signals: [],
+      } };
+    }
+    if (route.endsWith("/htmlReport")) {
+      if (rpcThrow) throw new Error(rpcThrow);
+      return { output: rpcResponse ?? { path: `/repo/.swarms/${data.input.runID}.html`, content: `<h1>${data.input.runID}</h1>` } };
+    }
+    assert.fail(`Unexpected ${route}`);
+  };
+  const data = monitorData(api, async () => true);
+  await data.fleet();
+
+  assert.deepEqual(await data.htmlReport("ses_root", "run_active"), {
+    path: "/repo/.swarms/run_active.html", content: "<h1>run_active</h1>",
+  });
+  assert.deepEqual(await data.htmlReport("ses_old", "run_archived"), {
+    path: "/repo/.swarms/run_archived.html", content: "<h1>run_archived</h1>",
+  });
+  assert.equal(await data.htmlReport("ses_root", "other"), null);
+
+  // If a new run replaces the active slot before fleet refreshes, htmlReport retries with runID and still succeeds.
+  activeID = "run_replacement";
+  assert.deepEqual(await data.htmlReport("ses_root", "run_active"), {
+    path: "/repo/.swarms/run_active.html", content: "<h1>run_active</h1>",
+  });
+  activeID = "run_active";
+
+  // Structured verification errors (e.g. modified, EACCES, EISDIR) pass through cleanly; transport errors throw.
+  rpcResponse = { error: "EACCES: permission denied", path: "/repo/.swarms/run_active.html" };
+  assert.deepEqual(await data.htmlReport("ses_root", "run_active"), rpcResponse);
+  rpcResponse = null;
+  rpcThrow = "service unavailable";
+  await assert.rejects(data.htmlReport("ses_root", "run_active"), /service unavailable/);
+  rpcThrow = null;
+
+  supportsHtmlReport = false;
+  assert.deepEqual(await data.htmlReport("ses_root", "run_active"), {
+    unsupported: true, path: "/repo/.swarms/run_active.html",
+  });
+});
+
 test("operator reply validates the pending owner and sends only a scoped native decision", async () => {
   const calls = [];
   const api = async (...args) => calls.push(args);
@@ -367,7 +620,10 @@ test("web prompts bind to the live orchestrator and preserve question versus req
 test("loopback server scopes writes to explicit local dashboard actions and shares its event feed", async t => {
   let notify, observers = 0;
   const released = Promise.withResolvers();
-  const server = monitorServer({ fleet: async () => [], detail: async () => null }, emit => {
+  const server = monitorServer({ fleet: async () => [], detail: async () => null,
+    report: async (_root, _id, signal) => signal === "report:1" ? { signalID: signal, findings: [] } : null,
+    htmlReport: async (_root, id) => id === "1" ? { path: "/repo/.swarms/r.html", content: "<h1>Report</h1>" } :
+      id === "tampered" ? { error: "The approved report was replaced or modified.", path: "/repo/.swarms/r.html" } : null }, emit => {
     notify = emit;
     observers++;
     emit({ type: "connected" });
@@ -378,12 +634,17 @@ test("loopback server scopes writes to explicit local dashboard actions and shar
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const get = (route, init) => fetch(base + route, init);
-  for (const file of ["/", "/mark.svg", "/monitor.css", "/monitor.js", "/auth.js", "/deck-display.js", "/agent-feed.js", "/operator.js", "/launcher.js"])
+  for (const file of ["/", "/mark.svg", "/monitor.css", "/monitor.js", "/auth.js", "/deck-display.js", "/agent-feed.js", "/agent-outputs.js", "/plan-viewer.js", "/findings-viewer.js", "/report-viewer.js", "/operator.js", "/launcher.js"])
     assert.equal((await get(file)).status, 200);
   assert.deepEqual(await (await get("/auth/status")).json(), { required: false, authenticated: true });
   assert.equal((await get("/auth/login", { method: "POST" })).status, 404);
   assert.equal((await get("/auth/logout", { method: "POST" })).status, 404);
   assert.deepEqual(await (await get("/fleet")).json(), []);
+  assert.deepEqual(await (await get("/report?root=r&id=1&signal=report:1")).json(), { signalID: "report:1", findings: [] });
+  assert.equal((await get("/report?root=r&id=1&signal=report:missing")).status, 404);
+  assert.deepEqual(await (await get("/html-report?root=r&id=1")).json(), { path: "/repo/.swarms/r.html", content: "<h1>Report</h1>" });
+  assert.equal((await get("/html-report?root=r&id=tampered")).status, 409);
+  assert.equal((await get("/html-report?root=r&id=missing")).status, 404);
   assert.equal((await get("/run?root=missing")).status, 404);
   assert.equal((await get("/api/session")).status, 404);
   assert.equal((await get("/fleet", { method: "POST" })).status, 405);
@@ -559,6 +820,8 @@ test("authenticated monitorServer requires both cookie and origin-scoped proof, 
       fleet: async () => { fleetCalls++; return [{ id: "run_1", directory: "/repo" }]; },
       detail: async () => ({ id: "run_1" }),
       plan: async () => ({ content: "# Plan", source: "enrollment" }),
+      report: async () => ({ signalID: "report:1", findings: [] }),
+      htmlReport: async () => ({ path: "/repo/.swarms/r.html", content: "<h1>Report</h1>" }),
       activity: async () => ({ entries: [], stats: {} }),
       act: async input => { actCalls++; return { ok: true, action: input.action }; },
     },
@@ -595,7 +858,9 @@ test("authenticated monitorServer requires both cookie and origin-scoped proof, 
 
   // Every protected endpoint rejects unauthenticated requests without touching data or observe.
   const protectedGets = ["/fleet", "/projects", "/checkout?project=p", "/launch?submission=1", "/run?root=r&id=1", "/plan?root=r&id=1",
-    "/activity?root=r&id=1&role=builder&session=s", "/output?root=r&id=1&role=builder&session=s", "/events"];
+    "/report?root=r&id=1&signal=report:1", "/html-report?root=r&id=1",
+    "/activity?root=r&id=1&role=builder&session=s",
+    "/output?root=r&id=1&role=builder&session=s", "/events"];
   for (const route of protectedGets) {
     assert.equal((await req(route)).status, 401, `${route} must require sign-in`);
   }

@@ -1244,7 +1244,7 @@ export class SwarmController {
         this.job(role).done = true;
         this.job(role).submittedDispatch = admitted;
         this.job(role).submission ??= {
-          at: this.now(), verdict: input.verdict, findings: input.findings.length,
+          at: this.now(), verdict: input.verdict, findings: input.findings.length, candidate: input.candidate,
         };
         if (this.job(role).kind === "report_only") {
           this.run.history.push({

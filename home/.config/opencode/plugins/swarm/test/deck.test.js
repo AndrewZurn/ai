@@ -3,9 +3,9 @@ import test from "node:test";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { sha256 } from "../lib/protocol.js";
+import { candidate, report, sha256, triage } from "../lib/protocol.js";
 import { isPlanForm, pendingRequests, readDeckPageSet, watchDeckStream } from "../lib/deck-client.js";
-import { deckSnapshot, registerDeck } from "../lib/deck.js";
+import { deckSnapshot, registerDeck, reviewReportData } from "../lib/deck.js";
 import { duration, progressBar, scanPosition, signalWindow, signature, stateLabel, waveFrame } from "../lib/deck-display.js";
 
 function fixture() {
@@ -88,26 +88,50 @@ test("reopening a report requires its original identity, content and a current s
   await assert.rejects(open());
   run.phase = "APPROVED";
   run.htmlReport = { candidate: "c2", path: filename, bytes: 4, sha256: artifact.sha256 };
+  run.history.push({ phase: "APPROVED", candidate: "c2", at: 900 });
   await assert.rejects(open({ runID: "stale" }));
   await assert.rejects(open({ sessionID: "s" }));
   await open({ path: "/elsewhere" });
   assert.deepEqual(opened, [run.htmlReport.path]);
   const view = await handlers.snapshot({ sessionID: "root" }, {});
+  assert.equal(view.supportsHtmlReport, true);
+  assert.deepEqual(view.signals.find(s => s.label === "HTML report ready")?.htmlReport, {
+    round: 2, candidate: "c2", findings: 0, resolved: 0,
+  });
   assert.equal(view.rows.find(r => r.role === "audit").sessionID, null);
   assert.equal(await handlers.snapshot({ sessionID: "a" }, {}), null);
   const initialPlan = (sessionID, runID = "run") => handlers.initialPlan({ sessionID, runID }, {});
   assert.deepEqual(await initialPlan("root"), { content: run.plan.content });
   assert.equal(await initialPlan("root", "old"), null);
   assert.equal(await initialPlan("a"), null);
+  const htmlReport = (sessionID, runID = "run") => handlers.htmlReport({ sessionID, runID }, {});
+  assert.deepEqual(await htmlReport("root"), { path: filename, content: "good" });
+  assert.equal(await htmlReport("root", "old"), null);
+  assert.equal(await htmlReport("a"), null);
   rootDir = "/elsewhere";
   assert.equal(await initialPlan("root"), null);
+  assert.equal(await htmlReport("root"), null);
   await assert.rejects(open());
   rootDir = run.directory;
   await fs.writeFile(filename, "evil");
   await assert.rejects(open(), /modified/);
+  const tampered = await htmlReport("root");
+  assert.equal(tampered.path, filename);
+  assert.match(tampered.error, /modified/);
+  // Replacing the report with a directory fails on metadata check before reading contents and returns structured error.
+  await fs.rm(filename);
+  await fs.mkdir(filename);
+  const asDir = await htmlReport("root");
+  assert.equal(asDir.path, filename);
+  assert.match(asDir.error, /replaced or modified/);
+  await fs.rmdir(filename);
+  await fs.writeFile(filename, "good", { mode: 0o600 });
   await fs.rename(folder, folder + "-moved");
   await fs.symlink(folder + "-moved", folder);
   await assert.rejects(open(), /directory/);
+  const linked = await htmlReport("root");
+  assert.equal(linked.path, filename);
+  assert.match(linked.error, /directory/);
   assert.equal(opened.length, 1);
 });
 
@@ -342,4 +366,345 @@ test("full run history is paged once, then refreshed by suffix, including stored
   assert.deepEqual((await handlers.snapshot({ sessionID: run.root, compact: true }, {})).signals, []);
   const fleet = await handlers.snapshot({ sessionID: run.root, compact: true, latestSignal: true }, {});
   assert.deepEqual(fleet.signals, [repaired.signals.at(-1)]);
+});
+
+test("review signals include compact severity summaries and reviewReport preserves multi-round findings with live status", async () => {
+  const r1AdvReport = {
+    candidate: "1:aaa", verdict: "changes_requested", summary: "Two issues and one blocker.",
+    evidence: "Ran edge-case probes.", decisions: [],
+    findings: [
+      { id: "missing-test", severity: "minor", kind: "coverage", location: "src/app.js:12",
+        description: "Missing regression test.", expected: "Test covers empty input.", actual: "No test.",
+        reproduction: "Inspect test suite.", recommendation: "Add a unit test." },
+      { id: "stale-session", severity: "major", kind: "defect", location: "src/app.js:48",
+        description: "Session check skipped on retry.", expected: "Verify session.", actual: "Reuses stale ID.",
+        reproduction: "Retry after session move.", recommendation: "Validate session against current run." },
+      { id: "auth-bypass", severity: "blocker", kind: "defect", location: "src/auth.js:9",
+        description: "Missing proof check.", expected: "Require proof header.", actual: "Accepts cookie only.",
+        reproduction: "Send cookie without header.", recommendation: "Enforce proof check." },
+    ],
+  };
+  const r1TestReport = {
+    candidate: "1:aaa", verdict: "blocked", summary: "Local test database unavailable.",
+    evidence: "Connection refused on port 5432.", findings: [], decisions: [],
+  };
+  const r1SpecReport = {
+    candidate: "1:aaa", verdict: "approve", summary: "Spec met.", evidence: "Checked.", findings: [], decisions: [],
+  };
+  const r2AdvReport = {
+    candidate: "2:bbb", verdict: "changes_requested", summary: "Session check still broken.",
+    evidence: "Retested retry path.", findings: [],
+    decisions: [
+      { findingID: "audit:missing-test", outcome: "resolved", reason: "Unit test passes." },
+      { findingID: "audit:stale-session", outcome: "rejected", reason: "Empty session still passes validation." },
+    ],
+  };
+  const r3AdvReport = {
+    candidate: "3:ccc", verdict: "approve", summary: "All issues verified.",
+    evidence: "Retested empty-session and auth paths.", findings: [],
+    decisions: [
+      { findingID: "audit:stale-session", outcome: "resolved", reason: "Trimmed check works." },
+      { findingID: "audit:auth-bypass", outcome: "resolved", reason: "Proof header enforced." },
+    ],
+  };
+  const staleTriageR1 = { action: "fix", reason: "Validate session.", round: 1 };
+  const staleProposalR1 = { action: "fixed", reason: "Added basic check." };
+  const staleTriageR2 = { action: "fix", reason: "Reject empty and whitespace session IDs.", round: 2 };
+  const staleProposalR2 = { action: "fixed", reason: "Trimmed and validated session ID." };
+  const run = {
+    id: "run", root: "root", directory: "/repo", phase: "REVIEWING", startedAt: 100,
+    plan: { path: "/repo/plans/check.md", content: "secret-plan" }, round: 3, maxRounds: 5,
+    workflow: { reviewers: { audit: { required: true }, test: { required: true }, spec: { required: true } } },
+    selectedReviewers: [],
+    sessions: { audit: "a", test: "t", spec: "s" },
+    candidate: { id: "3:ccc" },
+    reports: { audit: r3AdvReport },
+    history: [
+      { at: 450, candidate: { id: "1:aaa" }, reports: { audit: r1AdvReport, test: r1TestReport, spec: r1SpecReport } },
+      { at: 650, candidate: { id: "2:bbb" }, reports: { audit: r2AdvReport } },
+    ],
+    findings: [
+      { ...r1AdvReport.findings[0], id: "audit:missing-test", reviewer: "audit", round: 1, status: "resolved",
+        triage: { action: "fix", reason: "Add test.", round: 1 },
+        proposal: { action: "fixed", reason: "Added unit test." },
+        decisions: [{ round: 2, findingID: "audit:missing-test", outcome: "resolved", reason: "Unit test passes.",
+          triage: { action: "fix", reason: "Add test.", round: 1 },
+          proposal: { action: "fixed", reason: "Added unit test." } }] },
+      { ...r1AdvReport.findings[1], id: "audit:stale-session", reviewer: "audit", round: 1, status: "resolved",
+        triage: staleTriageR2,
+        proposal: staleProposalR2,
+        decisions: [
+          { round: 2, findingID: "audit:stale-session", outcome: "rejected", reason: "Empty session still passes validation.",
+            triage: staleTriageR1, proposal: staleProposalR1 },
+          { round: 3, findingID: "audit:stale-session", outcome: "resolved", reason: "Trimmed check works.",
+            triage: staleTriageR2, proposal: staleProposalR2 },
+        ] },
+      { ...r1AdvReport.findings[2], id: "audit:auth-bypass", reviewer: "audit", round: 1, status: "resolved",
+        triage: { action: "fix", reason: "Enforce proof header.", round: 2 },
+        proposal: { action: "fixed", reason: "Added proof check." },
+        decisions: [{ round: 3, findingID: "audit:auth-bypass", outcome: "resolved", reason: "Proof header enforced.",
+          triage: { action: "fix", reason: "Enforce proof header.", round: 2 },
+          proposal: { action: "fixed", reason: "Added proof check." } }] },
+    ],
+    jobs: [
+      { id: "r1_adv", sessionID: "a", role: "audit", round: 1, candidate: "1:aaa", sent: true, startedAt: 200,
+        finished: true, text: "secret-prompt", submission: { at: 300, verdict: "changes_requested", findings: 3, candidate: "1:aaa" } },
+      { id: "r1_test", sessionID: "t", role: "test", round: 1, candidate: "1:aaa", sent: true, startedAt: 210,
+        finished: true, submission: { at: 320, verdict: "blocked", findings: 0, candidate: "1:aaa" } },
+      { id: "r1_spec", sessionID: "s", role: "spec", round: 1, candidate: "1:aaa", sent: true, startedAt: 220,
+        finished: true, submission: { at: 340, verdict: "approve", findings: 0, candidate: "1:aaa" } },
+      { id: "r2_adv", sessionID: "a", role: "audit", round: 2, candidate: "2:bbb", sent: true, startedAt: 500,
+        finished: true, submission: { at: 600, verdict: "changes_requested", findings: 0, candidate: "2:bbb" } },
+      { id: "r3_adv", sessionID: "a", role: "audit", round: 3, candidate: "3:ccc", sent: true, startedAt: 700,
+        finished: true, submission: { at: 800, verdict: "approve", findings: 0, candidate: "3:ccc" } },
+    ],
+  };
+
+  const view = deckSnapshot(run, "root");
+  assert.equal(view.supportsReviewReports, true);
+  assert.ok(!JSON.stringify(view).includes("secret-plan"));
+  assert.ok(!JSON.stringify(view).includes("secret-prompt"));
+  assert.ok(!JSON.stringify(view).includes("Session check skipped"));
+
+  const sig = id => view.signals.find(s => s.id === id);
+  assert.deepEqual(sig("report:r1_adv").report, {
+    verdict: "changes_requested", round: 1, candidate: "1:aaa", findings: 3, unresolved: 0,
+    severities: { blocker: 1, major: 1, minor: 1 },
+  });
+  assert.deepEqual(sig("report:r1_test").report, {
+    verdict: "blocked", round: 1, candidate: "1:aaa", findings: 0, unresolved: 0, severities: {},
+  });
+  assert.equal(sig("report:r1_spec").report, undefined);
+  assert.equal(sig("report:r2_adv").label, "Changes requested · 2 unresolved");
+  assert.deepEqual(sig("report:r2_adv").report, {
+    verdict: "changes_requested", round: 2, candidate: "2:bbb", findings: 0, unresolved: 2,
+    severities: { blocker: 1, major: 1 },
+  });
+
+  let handlers, rootDir = run.directory;
+  const gate = { runtime: { wait: (_, read) => read() }, ctx: {
+    storage: { get: () => run, scan: () => ({ entries: [] }) },
+    session: { get: ({ sessionID }) => ({ location: { directory: sessionID === "root" ? rootDir : run.directory },
+      parentID: sessionID === "root" ? undefined : "root" }) },
+  } };
+  await registerDeck({ rpc: { register: (_, methods) => { handlers = methods; return { events: { emit: () => {} } }; } } }, gate, {});
+
+  const round1 = await handlers.reviewReport({ sessionID: "root", runID: "run", signalID: "report:r1_adv" }, {});
+  assert.equal(round1.source, "ledger");
+  assert.equal(round1.round, 1);
+  assert.equal(round1.candidate, "1:aaa");
+  assert.equal(round1.summary, "Two issues and one blocker.");
+  assert.deepEqual(round1.findings.map(f => [f.shortID, f.severity, f.status, f.resolvedInRound]), [
+    ["auth-bypass", "blocker", "resolved", 3],
+    ["stale-session", "major", "resolved", 3],
+    ["missing-test", "minor", "resolved", 2],
+  ]);
+  // Historical Round 1 view retains Round 1 triage/proposal and does not leak Round 2 responses.
+  assert.equal(round1.findings[0].triage, null);
+  assert.equal(round1.findings[0].proposal, null);
+  assert.equal(round1.findings[1].triage.reason, staleTriageR1.reason);
+  assert.equal(round1.findings[1].proposal.reason, staleProposalR1.reason);
+  assert.equal(round1.findings[2].triage.action, "fix");
+  assert.equal(round1.findings[2].proposal.action, "fixed");
+
+  const round2 = await handlers.reviewReport({ sessionID: "root", runID: "run", signalID: "report:r2_adv" }, {});
+  assert.equal(round2.round, 2);
+  assert.equal(round2.findings.length, 0);
+  assert.equal(round2.decisions.length, 2);
+  assert.equal(round2.decisions[1].outcome, "rejected");
+  assert.equal(round2.decisions[1].reason, "Empty session still passes validation.");
+  assert.equal(round2.decisions[1].finding.location, "src/app.js:48");
+  // Round 2 rejection keeps the Round 1->2 triage/proposal snapshot alongside live Round 3 resolution status.
+  assert.equal(round2.decisions[1].finding.status, "resolved");
+  assert.equal(round2.decisions[1].finding.resolvedInRound, 3);
+  assert.equal(round2.decisions[1].finding.triage.reason, staleTriageR1.reason);
+  assert.equal(round2.decisions[1].finding.proposal.reason, staleProposalR1.reason);
+  assert.deepEqual(round2.priorOpen.map(f => [f.id, f.triage, f.proposal]), [["audit:auth-bypass", null, null]]);
+
+  const round3 = await handlers.reviewReport({ sessionID: "root", runID: "run", signalID: "report:r3_adv" }, {});
+  assert.equal(round3.decisions[0].finding.triage.reason, staleTriageR2.reason);
+  assert.equal(round3.decisions[0].finding.proposal.reason, staleProposalR2.reason);
+
+  const blocked = await handlers.reviewReport({ sessionID: "root", runID: "run", signalID: "report:r1_test" }, {});
+  assert.equal(blocked.verdict, "blocked");
+  assert.equal(blocked.findings.length, 0);
+  assert.equal(blocked.evidence, "Connection refused on port 5432.");
+
+  // Isolation & validation checks.
+  assert.equal(await handlers.reviewReport({ sessionID: "a", runID: "run", signalID: "report:r1_adv" }, {}), null);
+  assert.equal(await handlers.reviewReport({ sessionID: "root", runID: "other", signalID: "report:r1_adv" }, {}), null);
+  assert.equal(await handlers.reviewReport({ sessionID: "root", runID: "run", signalID: "enrolled" }, {}), null);
+  assert.equal(await handlers.reviewReport({ sessionID: "root", runID: "run", signalID: "report:unknown" }, {}), null);
+  rootDir = "/moved";
+  assert.equal(await handlers.reviewReport({ sessionID: "root", runID: "run", signalID: "report:r1_adv" }, {}), null);
+});
+
+test("carried-open findings preserve the builder response for each reviewed candidate across later rounds", () => {
+  const run = {
+    id: "run_carry", root: "root", directory: "/repo", phase: "BUILDING", startedAt: 100,
+    plan: { path: "/repo/plans/p.md", content: "# Plan" }, round: 0, maxRounds: 5,
+    workflow: { reviewers: { audit: { required: true } } }, selectedReviewers: [],
+    sessions: { builder: "b", audit: "a" }, jobs: [], findings: [], reports: {}, history: [], candidate: null,
+  };
+  const deliver = (digest, responses = []) => {
+    if (run.candidate) run.history.push({ at: 100 * run.round, candidate: run.candidate, reports: run.reports });
+    candidate(run, { summary: `cand ${digest}`, evidence: "ok", ui: { changes: "none", evidence: "none" }, responses }, { digest });
+    run.phase = "REVIEWING";
+  };
+  const review = (jobID, input) => {
+    report(run, "audit", { candidate: run.candidate.id, ...input });
+    run.jobs.push({
+      id: jobID, sessionID: "a", role: "audit", round: run.round, candidate: run.candidate.id,
+      sent: true, startedAt: run.round * 100, finished: true,
+      submission: { at: run.round * 100 + 50, verdict: input.verdict, findings: input.findings.length, candidate: run.candidate.id },
+    });
+  };
+  const doTriage = (reqID, decisions) => {
+    run.phase = "TRIAGING";
+    run.triageRequest = { id: reqID, candidate: run.candidate.id };
+    triage(run, { request: reqID, candidate: run.candidate.id, summary: reqID, decisions });
+  };
+
+  // Round 1: raise stale-session.
+  deliver("aaa");
+  review("r1", {
+    verdict: "changes_requested", summary: "R1", evidence: "E1", decisions: [],
+    findings: [{ id: "stale", severity: "major", kind: "defect", location: "a.js:1", description: "d",
+      expected: "e", actual: "a", reproduction: "r", recommendation: "fix" }],
+  });
+  doTriage("t1", [{ findingID: "audit:stale", action: "fix", reason: "Triage R1" }]);
+
+  // Round 2: reject Round 1's repair.
+  deliver("bbb", [{ findingID: "audit:stale", action: "fixed", reason: "Proposal R2" }]);
+  review("r2", {
+    verdict: "changes_requested", summary: "R2", evidence: "E2", findings: [],
+    decisions: [{ findingID: "audit:stale", outcome: "rejected", reason: "Still broken in R2" }],
+  });
+  doTriage("t2", [{ findingID: "audit:stale", action: "fix", reason: "Triage R2" }]);
+
+  // Round 3: builder submits a new repair, reviewer leaves audit:stale undecided (carried open).
+  deliver("ccc", [{ findingID: "audit:stale", action: "fixed", reason: "Proposal R3" }]);
+  review("r3", {
+    verdict: "changes_requested", summary: "R3", evidence: "E3", decisions: [],
+    findings: [{ id: "other", severity: "minor", kind: "coverage", location: "b.js:2", description: "d2",
+      expected: "e2", actual: "a2", reproduction: "r2", recommendation: "add test" }],
+  });
+
+  // Even on a legacy ledger without proposals[], Round 3 must show Proposal R3, not rejected Proposal R2.
+  const legacyRun = structuredClone(run);
+  delete legacyRun.findings[0].proposals;
+  const r3Legacy = reviewReportData(legacyRun, "report:r3");
+  assert.equal(r3Legacy.priorOpen[0].triage.reason, "Triage R2");
+  assert.equal(r3Legacy.priorOpen[0].proposal.reason, "Proposal R3");
+
+  // Round 4: another triage + repair resolves both findings.
+  doTriage("t3", [
+    { findingID: "audit:stale", action: "fix", reason: "Triage R3" },
+    { findingID: "audit:other", action: "fix", reason: "Triage other" },
+  ]);
+  deliver("ddd", [
+    { findingID: "audit:stale", action: "fixed", reason: "Proposal R4" },
+    { findingID: "audit:other", action: "fixed", reason: "Proposal other" },
+  ]);
+  review("r4", {
+    verdict: "approve", summary: "R4", evidence: "E4", findings: [],
+    decisions: [
+      { findingID: "audit:stale", outcome: "resolved", reason: "Verified R4" },
+      { findingID: "audit:other", outcome: "resolved", reason: "Verified other" },
+    ],
+  });
+
+  const r1 = reviewReportData(run, "report:r1");
+  const r2 = reviewReportData(run, "report:r2");
+  const r3 = reviewReportData(run, "report:r3");
+  const r4 = reviewReportData(run, "report:r4");
+
+  assert.equal(r1.findings[0].triage.reason, "Triage R1");
+  assert.equal(r1.findings[0].proposal.reason, "Proposal R2");
+  assert.equal(r2.decisions[0].finding.triage.reason, "Triage R1");
+  assert.equal(r2.decisions[0].finding.proposal.reason, "Proposal R2");
+  assert.equal(r3.priorOpen[0].status, "resolved");
+  assert.equal(r3.priorOpen[0].resolvedInRound, 4);
+  assert.equal(r3.priorOpen[0].triage.reason, "Triage R2");
+  assert.equal(r3.priorOpen[0].proposal.reason, "Proposal R3");
+  assert.equal(r4.decisions[0].finding.triage.reason, "Triage R3");
+  assert.equal(r4.decisions[0].finding.proposal.reason, "Proposal R4");
+});
+
+test("deck snapshot, initialPlan and reviewReport support archived finished runs with live session filtering", async () => {
+  const archived = {
+    id: "run_old", root: "ses_old", directory: "/repo", phase: "APPROVED", startedAt: 100,
+    title: "Previous swarm", plan: { path: "/repo/plans/old.md", content: "# Archived plan" },
+    round: 1, maxRounds: 5, workflow: { reviewers: { audit: { required: true } } }, selectedReviewers: [],
+    sessions: { builder: "ses_old_b", audit: "ses_old_a" },
+    candidate: { id: "1:old" },
+    htmlReport: { candidate: "1:old", path: "/repo/.swarms/old.html" },
+    reports: { audit: { candidate: "1:old", verdict: "changes_requested", summary: "Archived issue.",
+      evidence: "Checked.", decisions: [], findings: [{ id: "f1", severity: "major", kind: "defect",
+        location: "x.js:1", description: "Old bug.", expected: "e", actual: "a", reproduction: "r", recommendation: "fix" }] } },
+    findings: [{ id: "audit:f1", reviewer: "audit", round: 1, status: "open", severity: "major", kind: "defect",
+      location: "x.js:1", description: "Old bug.", expected: "e", actual: "a", reproduction: "r", recommendation: "fix", decisions: [] }],
+    history: [{ phase: "APPROVED", at: 400 }],
+    jobs: [
+      { id: "j_b", sessionID: "ses_old_b", role: "builder", round: 1, sent: true, startedAt: 120, endedAt: 180, finished: true },
+      { id: "j_a", sessionID: "ses_old_a", role: "audit", round: 1, candidate: "1:old", sent: true, startedAt: 200,
+        endedAt: 350, finished: true, submission: { at: 300, verdict: "changes_requested", findings: 1, candidate: "1:old" } },
+    ],
+  };
+  const current = fixture();
+  const store = new Map([["active", current], ["active/run_old", archived]]);
+  let handlers;
+  const gate = {
+    key: "active",
+    runtime: { wait: (_, read) => read() },
+    ctx: {
+      storage: { get: key => structuredClone(store.get(key)), scan: () => ({ entries: [] }) },
+      session: {
+        get: ({ sessionID }) => {
+          if (sessionID === "ses_old") throw Object.assign(new Error("gone"), { _tag: "SessionNotFoundError" });
+          if (sessionID === "ses_old_a") return { location: { directory: "/repo" }, parentID: "ses_old" };
+          if (sessionID === "ses_old_b") return { location: { directory: "/moved" }, parentID: "ses_old" };
+          return { location: { directory: "/repo" }, parentID: sessionID === current.root ? undefined : current.root };
+        },
+      },
+    },
+  };
+  await registerDeck({ rpc: { register: (_, methods) => { handlers = methods; return { events: { emit: () => {} } }; } } }, gate, {});
+
+  // Child sessions cannot read archived runs; root session can read even if its live session was deleted.
+  assert.equal(await handlers.snapshot({ sessionID: "ses_old_a", runID: "run_old" }, {}), null);
+  const view = await handlers.snapshot({ sessionID: "ses_old", runID: "run_old" }, {});
+  assert.equal(view.id, "run_old");
+  assert.equal(view.archived, true);
+  assert.equal(view.endedAt, 400);
+  // Deleted root and moved builder have sessionID nulled out; live reviewer in same checkout stays visible.
+  assert.equal(view.rows.find(r => r.role === "orchestrator").sessionID, null);
+  assert.equal(view.rows.find(r => r.role === "builder").sessionID, null);
+  assert.equal(view.rows.find(r => r.role === "audit").sessionID, "ses_old_a");
+
+  assert.deepEqual(await handlers.initialPlan({ sessionID: "ses_old", runID: "run_old" }, {}), { content: "# Archived plan" });
+  const detail = await handlers.reviewReport({ sessionID: "ses_old", runID: "run_old", signalID: "report:j_a" }, {});
+  assert.equal(detail.summary, "Archived issue.");
+  assert.equal(detail.findings[0].shortID, "f1");
+  // Path traversal or non-archived keys rejected.
+  assert.equal(await handlers.snapshot({ sessionID: "ses_old", runID: "../other" }, {}), null);
+  assert.equal(await handlers.initialPlan({ sessionID: "ses_old_a", runID: "run_old" }, {}), null);
+
+  // Active-run notifications invalidate active cache entries without disrupting archived pagination.
+  archived.history = Array.from({ length: 70 }, (_, i) => ({ phase: i === 69 ? "APPROVED" : "TRIAGED", at: 400 + i }));
+  current.history = Array.from({ length: 70 }, (_, i) => ({ phase: "TRIAGED", at: 500 + i }));
+  const activeFirst = await handlers.snapshot({ sessionID: current.root }, {});
+  const archivedFirst = await handlers.snapshot({ sessionID: "ses_old", runID: "run_old" }, {});
+  assert(activeFirst.next && archivedFirst.next);
+  gate.notifyDeck(current.root);
+  assert.equal(await handlers.snapshot({
+    sessionID: current.root, offset: activeFirst.next, revision: activeFirst.revision,
+  }, {}), null);
+  const archivedSecond = await handlers.snapshot({
+    sessionID: "ses_old", runID: "run_old", offset: archivedFirst.next, revision: archivedFirst.revision,
+  }, {});
+  assert.equal(archivedSecond.signals.length, 32);
+  const fullArchived = await readDeckPageSet((offset, revision) =>
+    handlers.snapshot({ sessionID: "ses_old", runID: "run_old", offset, revision }, {}));
+  assert.equal(fullArchived.signals.length, 74);
 });

@@ -408,8 +408,11 @@ preventing other HTTP services on the same LAN IP (such as `/preview --lan` apps
 reusing the cookie. Use **Sign out** in the header to lock the browser session and revoke
 it on the server. LAN mode uses plain HTTP on the local network; use it only on a trusted LAN.
 Leave the command running while you watch; Ctrl+C stops the monitor. Filter the
-fleet by **Needs attention**, **In progress**, or **Finished**. Select **Tracked
-runs** to show the full fleet. Open a run to see its agent orbit.
+fleet by **Needs attention**, **In progress**, or **Finished**. Previously
+approved and cancelled runs archived by later launches in the same loaded
+checkout remain visible under **Finished** as read-only history (and in
+`oc2-swarms list --all`). Select **Tracked runs** to show the full fleet. Open
+a run to see its agent orbit.
 
 Choose **New swarm** on the fleet overview and select an OpenCode project.
 The dialog defaults to the current branch of its main checkout. On a clean,
@@ -464,9 +467,13 @@ The activity feed refreshes every three seconds and shows the newest work first.
 The inspector shows elapsed time, model, input/output tokens, and tool calls.
 Usage and tool counts cover the latest eight assistant steps within the assignment.
 Select a waiting agent to trace dependencies. Select a signal to highlight
-its agent; use **Only this agent** to filter the log. Browse with **Older**,
-**Newer**, or the arrow keys. **Return to latest** resumes following the
-newest 12 signals. A run URL can be bookmarked while that run is available.
+its agent; use **Only this agent** to filter the log. **Changes requested**,
+**Blocked**, and **HTML report ready** signals are highlighted; select a review
+signal to open that round's findings popup, or select **HTML report ready** (or
+the **Approved report** path beneath the progress bar) to view the verified HTML
+completion report in a sandboxed viewer. Browse with **Older**, **Newer**, or
+the arrow keys. **Return to latest** resumes following the newest 12 signals. A
+run URL can be bookmarked while that run is available.
 Select a pending permission to inspect its resources and choose **Allow once**,
 **Allow always**, or **Deny**. **Allow always** saves the tool's proposed patterns
 for the project; the dialog lists those patterns before you choose. Select a
@@ -513,7 +520,9 @@ interrupt/cancel before resuming or starting another run.
 `--json`, `--directory <checkout>` and `--timeout-seconds <n>` support scripts.
 Exit codes: 0 confirmed, 1 failed/invalid, 2 incomplete or unavailable.
 Run discovery covers the current service's loaded checkouts and active swarm
-sessions, not archived/unloaded history or other independent servers.
+sessions, including archived finished runs in those loaded checkouts through the
+web monitor, `list --all`, and `inspect`. Unloaded checkouts and other
+independent servers are not searched.
 If the plugin is unavailable, `interrupt <root-session-id>` can use native
 session controls and reports exit 2 because ledger state is unconfirmed.
 The utility uses the installed `opencode2` CLI for service discovery and

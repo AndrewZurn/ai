@@ -4,6 +4,7 @@ import { statusView } from "./views.js";
 import { randomUUID } from "node:crypto";
 import { operatorProtocolVersion } from "./operator-protocol.js";
 import { approvedCommit } from "./git-commit.js";
+import { listArchivedRuns, readRunRecord, runEndedAt } from "./archive.js";
 export { operatorDefinition } from "./operator-protocol.js";
 
 // This is an authenticated operator surface, not an agent tool. Inspection does
@@ -20,8 +21,10 @@ export async function registerOperator(ctx, gate, definition) {
     return {
       runID: run.id, root: run.root, directory: run.directory, rootDirectory: run.location, branch: run.branch ?? null,
       protocolVersion: operatorProtocolVersion, webPrompts: true, guardedStop: true, webCommits: true,
+      supportsHistory: true,
       phase: run.phase, reason: run.reason ?? null, round: run.round,
-      maxRounds: run.maxRounds, rootStopRequired: run.rootStopRequired ?? false,
+      maxRounds: run.maxRounds, startedAt: run.startedAt ?? null, endedAt: runEndedAt(run),
+      rootStopRequired: run.rootStopRequired ?? false,
       stopsPending: run.stopsPending ?? false,
       resumeRequest: sameEpisode(run) ? pending.request : null,
       blockID: run.blockCause?.id ?? null,
@@ -36,10 +39,34 @@ export async function registerOperator(ctx, gate, definition) {
       })),
     };
   };
+  const archivedView = run => ({
+    runID: run.id, root: run.root, directory: run.directory, rootDirectory: run.location, branch: run.branch ?? null,
+    protocolVersion: operatorProtocolVersion, webPrompts: false, guardedStop: false, webCommits: false,
+    supportsHistory: true, archived: true,
+    phase: run.phase, reason: run.reason ?? null, round: run.round,
+    maxRounds: run.maxRounds, startedAt: run.startedAt ?? null, endedAt: runEndedAt(run),
+    rootStopRequired: false, stopsPending: false,
+    resumeRequest: null, blockID: null, stopRevision: run.stopRevision ?? 0,
+    operatorStop: null, stopFailures: [],
+    sessions: [...new Set([run.root, ...(run.jobs ?? []).map(job => job.sessionID)])].map(sessionID => ({
+      sessionID,
+      role: sessionID === run.root ? "orchestrator"
+        : (run.jobs ?? []).findLast(job => job.sessionID === sessionID)?.role,
+      pendingAdmissions: [],
+    })),
+  });
   const inspect = async (input, context) => {
     const result = view(await read(context.signal));
     if (input.request && result?.resumeRequest === input.request) pending.acknowledge();
     return result;
+  };
+  const history = async (input, context) => {
+    if (input?.runID) {
+      const record = await readRunRecord(gate, input.runID, context.signal);
+      return record?.archived ? [archivedView(record.run)] : [];
+    }
+    const active = await read(context.signal);
+    return (await listArchivedRuns(gate, active?.id ?? null, context.signal)).map(archivedView);
   };
   const handle = action => async (input, context) => {
     try {
@@ -53,6 +80,7 @@ export async function registerOperator(ctx, gate, definition) {
     () => approvedCommit(gate, input, context.signal, write), context.signal));
   const registration = await ctx.rpc.register(definition, {
     inspect,
+    history,
     commitPreview: commitAction(false),
     commit: commitAction(true),
     recheck: handle((input, context) => gate.locked(async () => {

@@ -27,6 +27,8 @@ const assets = new Map([
   ["/operator.js", ["./web/operator.js", "text/javascript"]],
   ["/launcher.js", ["./web/launcher.js", "text/javascript"]],
   ["/plan-viewer.js", ["./web/plan-viewer.js", "text/javascript"]],
+  ["/findings-viewer.js", ["./web/findings-viewer.js", "text/javascript"]],
+  ["/report-viewer.js", ["./web/report-viewer.js", "text/javascript"]],
   ["/markdown-it.min.js", ["./web/vendor/markdown-it/markdown-it.min.js", "text/javascript"]],
   ["/deck-display.js", ["../../home/.config/opencode/plugins/swarm/lib/deck-display.js", "text/javascript"]],
 ]);
@@ -141,8 +143,89 @@ async function latestOutput(pages, deck, row) {
   return progress ?? { kind: "empty" };
 }
 
+const severityRank = level => {
+  const rank = ["blocker", "major", "minor", "nit"].indexOf(level);
+  return rank < 0 ? 4 : rank;
+};
+
+// Older swarm plugins do not expose the reviewReport RPC. Recover the exact
+// swarm_report tool submission matching the signal's ledger receipt.
+async function fallbackReviewReport(pages, deck, entry) {
+  const start = deck.startedAt;
+  const end = deck.endedAt ?? Infinity;
+  if (!Number.isFinite(start) || (!Number.isFinite(end) && ["CANCELLED", "APPROVED"].includes(deck.phase)))
+    return null;
+  for await (const messages of pages) {
+    for (const message of messages) {
+      if (message.type !== "assistant") continue;
+      const at = message.time.created;
+      if (at < start) return null;
+      if (at > end) continue;
+      for (const part of message.content.toReversed()) {
+        if (part.type !== "tool" || part.name !== "swarm_report" || part.state.status !== "completed") continue;
+        const input = part.state.input;
+        if (typeof input?.summary !== "string") continue;
+        const when = part.time.completed ?? at;
+        const began = part.time.ran ?? part.time.created;
+        if (when > end || entry.at < began || entry.at > when) continue;
+        let ack;
+        try { ack = JSON.parse(part.state.content?.find(c => c.type === "text")?.text); }
+        catch { continue; }
+        if (ack?.id !== deck.id || ack.operation !== "report" || !ack.candidate?.id ||
+            input.candidate !== ack.candidate.id) continue;
+        const roundMatch = /^(\d+):/.exec(ack.candidate.id);
+        const round = roundMatch ? Number(roundMatch[1]) : null;
+        const findings = (input.findings ?? []).map(finding => {
+          const fullID = typeof finding.id === "string" && finding.id.startsWith(`${entry.role}:`)
+            ? finding.id : `${entry.role}:${finding.id}`;
+          const shortID = fullID.startsWith(`${entry.role}:`) ? fullID.slice(entry.role.length + 1) : fullID;
+          return {
+            id: fullID, shortID,
+            severity: finding.severity ?? "minor",
+            kind: finding.kind ?? "defect",
+            location: String(finding.location ?? ""),
+            description: String(finding.description ?? ""),
+            expected: String(finding.expected ?? ""),
+            actual: String(finding.actual ?? ""),
+            reproduction: String(finding.reproduction ?? ""),
+            recommendation: String(finding.recommendation ?? ""),
+            status: null,
+            reportedInRound: round,
+            resolvedInRound: null,
+            triage: null,
+            proposal: null,
+          };
+        }).sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
+        const decisions = (input.decisions ?? []).map(decision => ({
+          findingID: decision.findingID,
+          outcome: decision.outcome,
+          reason: String(decision.reason ?? ""),
+          currentStatus: null,
+          finding: null,
+        }));
+        return {
+          source: "session",
+          signalID: entry.id,
+          role: entry.role,
+          verdict: input.verdict,
+          round,
+          candidate: ack.candidate.id,
+          at: entry.at,
+          summary: String(input.summary ?? ""),
+          evidence: String(input.evidence ?? ""),
+          findings,
+          decisions,
+          priorOpen: [],
+        };
+      }
+    }
+  }
+  return null;
+}
+
 export function monitorData(api, isRepository, { worktreeBase } = {}) {
   const launcher = swarmLauncher(api, isRepository, worktreeBase);
+  const keyOf = (root, id) => JSON.stringify([root, id]);
   let targets = new Map();
   let loading;
   const nativePlans = new Map();
@@ -157,14 +240,29 @@ export function monitorData(api, isRepository, { worktreeBase } = {}) {
     histories.clear();
   }
 
+  async function targetSnapshot(target, runKey, root, id, rpc) {
+    let deck = await rpc("snapshot", { sessionID: root, ...(target.archived && { runID: id }), compact: true });
+    if ((!deck || deck.id !== id || deck.root !== root) && !target.archived && target.supportsHistory) {
+      const archivedDeck = await rpc("snapshot", { sessionID: root, runID: id, compact: true });
+      if (archivedDeck?.root === root && archivedDeck.id === id && archivedDeck.archived) {
+        target = { ...target, archived: true };
+        targets.set(runKey, target);
+        deck = archivedDeck;
+      }
+    }
+    return { target, deck };
+  }
+
   async function view(target, compact, detailRequests = !compact) {
     const { root, runID } = target;
+    const archived = Boolean(target.archived);
+    const runKey = keyOf(root, runID);
     const directory = target.rootDirectory ?? target.directory;
     const epoch = historyEpoch;
-    const previous = compact ? null : histories.get(root);
+    const previous = compact ? null : histories.get(runKey);
     const run = await readDeckPageSet(async (offset, revision, cursor) => {
-      const input = { sessionID: root, offset, compact, ...(compact && { latestSignal: true }),
-        ...(revision && { revision }), ...cursor };
+      const input = { sessionID: root, ...(archived && { runID }), offset, compact,
+        ...(compact && { latestSignal: true }), ...(revision && { revision }), ...cursor };
       const snapshot = () => api("post", "/api/rpc/swarm-deck/snapshot", { directory, data: { input } });
       let result;
       try { result = await snapshot(); }
@@ -177,64 +275,91 @@ export function monitorData(api, isRepository, { worktreeBase } = {}) {
       return result.output;
     }, previous?.id === runID ? previous : null);
     if (!run || run.id !== runID || run.root !== root) return null;
+    const isArchived = Boolean(archived || run.archived);
     let requests = [];
     let runningSessions = {};
-    if (!run.report && run.phase !== "CANCELLED") {
+    if (!isArchived && !run.report && run.phase !== "CANCELLED") {
       const [{ data: forms }, { data: permissions }, status] = await Promise.all([
         api("get", "/api/form", { directory }), api("get", "/api/permission/request", { directory }),
         run.questions || !compact ? api("get", "/api/session/active") : null,
       ]);
       runningSessions = status?.data ?? {};
-      if (forms.some(form => isPlanForm(run, form))) nativePlans.set(root, run.planRequest);
+      if (forms.some(form => isPlanForm(run, form))) nativePlans.set(runKey, run.planRequest);
       requests = pendingRequests(run, {
         permission: { list: id => permissions.filter(p => p.sessionID === id) },
         form: { list: id => forms.filter(f => f.sessionID === id) },
         status: id => runningSessions[id] ? "running" : "idle",
-      }, directory, nativePlans.get(root));
+      }, directory, nativePlans.get(runKey));
       if (detailRequests) requests = requests.map(item => requestDetails(item, forms, permissions, run));
     }
     const common = { id: runID, root, directory, branch: target.branch, title: run.title, phase: run.phase,
-      pendingStop: controlState(target).pendingStop,
-      state: run.phase === "APPROVED" && !run.report ? "AWAITING REPORT" : stateLabel(run, requests),
+      archived: isArchived, startedAt: run.startedAt ?? target.startedAt ?? null,
+      endedAt: run.endedAt ?? target.endedAt ?? null,
+      pendingStop: isArchived ? false : controlState(target).pendingStop,
+      state: isArchived ? run.phase : run.phase === "APPROVED" && !run.report ? "AWAITING REPORT" : stateLabel(run, requests),
       round: run.round, submitted: run.submitted, total: run.total, candidate: run.candidate,
       reason: run.reason, requests, confirmed: Date.now(), latest: run.signals.at(-1) ?? null };
     if (!compact && epoch === historyEpoch) {
-      histories.delete(root);
+      histories.delete(runKey);
       if (histories.size >= 8) histories.delete(histories.keys().next().value);
-      histories.set(root, run);
+      histories.set(runKey, run);
     }
     if (compact) return common;
     const waitingForInput = new Set(requests.map(request => request.session));
-    const rows = run.rows.map(row => ({ ...row, running: Boolean(runningSessions[row.sessionID]) &&
+    const rows = run.rows.map(row => ({ ...row, running: !isArchived && Boolean(runningSessions[row.sessionID]) &&
       !waitingForInput.has(row.sessionID) }));
+    const controls = isArchived
+      ? { block: null, revision: target.stopRevision ?? 0, phase: run.phase, archived: true,
+        webPrompts: false, webCommits: false, canRecheck: false, pendingStop: false }
+      : controlState(target);
     return { ...common, maxRounds: run.maxRounds, rows, signals: run.signals,
-      plan: run.plan, recovery: run.recovery, report: run.report, controls: controlState(target) };
+      plan: run.plan, recovery: run.recovery, report: run.report, controls };
   }
 
   async function fleet() {
-    const found = await discover(api, isRepository);
+    const found = await discover(api, isRepository, { includeArchived: true });
     const rows = await parallel(found, async target => {
       if (target.runID) {
-        const key = JSON.stringify([target.root, target.runID]);
-        if (!checkoutPins.has(key)) checkoutPins.set(key, await checkoutIdentity(target.directory));
-        target.checkoutIdentity = checkoutPins.get(key);
+        const key = keyOf(target.root, target.runID);
+        if (!target.archived) {
+          if (!checkoutPins.has(key)) checkoutPins.set(key, await checkoutIdentity(target.directory));
+          target.checkoutIdentity = checkoutPins.get(key);
+        }
         try { return await view(target, true); }
-        catch { /* Keep unavailable checkouts distinct from empty ones. */ }
+        catch {
+          if (target.archived) {
+            return { directory: target.rootDirectory ?? target.directory, unavailable: true, archived: true,
+              id: target.runID, root: target.root, phase: target.phase, state: target.phase,
+              startedAt: target.startedAt ?? null, endedAt: target.endedAt ?? null };
+          }
+          /* Keep unavailable checkouts distinct from empty ones. */
+        }
       }
       return { directory: target.rootDirectory ?? target.directory, unavailable: true,
         ...(target.runID && { id: target.runID, root: target.root }) };
     });
     const unavailable = new Set(found.filter(t => !t.runID).map(t => t.directory));
-    const previous = [...targets.values()].filter(t => unavailable.has(t.rootDirectory ?? t.directory));
+    const historyUnavailable = new Set(found.filter(t => t.historyError).map(t => t.rootDirectory ?? t.directory));
+    const previous = [...targets.values()].filter(t => !t.archived && unavailable.has(t.rootDirectory ?? t.directory));
+    const preservedArchived = [...targets.values()].filter(t =>
+      t.archived && (unavailable.has(t.rootDirectory ?? t.directory) || historyUnavailable.has(t.rootDirectory ?? t.directory)));
     // If discovery itself failed, preserve the identity of the last confirmed run
     // for a stale card. A newly discovered run must never inherit its predecessor.
     for (const target of previous) {
-      const row = rows.find(r => r?.unavailable && r.directory === (target.rootDirectory ?? target.directory));
+      const row = rows.find(r => r?.unavailable && !r.archived && r.directory === (target.rootDirectory ?? target.directory));
       if (row && !row.id) Object.assign(row, { root: target.root, id: target.runID });
     }
-    targets = new Map([...previous, ...found.filter(t => t.runID)].map(t => [t.root, t]));
-    for (const root of nativePlans.keys()) if (!targets.has(root)) nativePlans.delete(root);
-    for (const root of answeredPlans.keys()) if (!targets.has(root)) answeredPlans.delete(root);
+    for (const target of preservedArchived) {
+      rows.push({
+        directory: target.rootDirectory ?? target.directory, unavailable: true, archived: true,
+        id: target.runID, root: target.root, phase: target.phase, state: target.phase,
+        startedAt: target.startedAt ?? null, endedAt: target.endedAt ?? null,
+      });
+    }
+    targets = new Map([...previous, ...preservedArchived, ...found.filter(t => t.runID)].map(t => [keyOf(t.root, t.runID), t]));
+    for (const key of nativePlans.keys()) if (!targets.has(key)) nativePlans.delete(key);
+    for (const key of answeredPlans.keys()) if (!targets.has(key)) answeredPlans.delete(key);
+    for (const key of histories.keys()) if (!targets.has(key)) histories.delete(key);
     return rows.filter(Boolean);
   }
 
@@ -249,8 +374,10 @@ export function monitorData(api, isRepository, { worktreeBase } = {}) {
       if (action === "createWorktree") return launcher.create(input);
       if (action === "launch") return launcher.start(input);
       if (input.launch) return launcher.reply(input);
-      const target = targets.get(root);
+      const runKey = keyOf(root, id);
+      const target = targets.get(runKey);
       if (!target || target.runID !== id) throw new Error("This run is no longer selected. Refresh the fleet.");
+      if (target.archived) throw new Error("Archived runs are read-only.");
       if (operating.has(root)) throw new Error("Another action is in progress for this run.");
       operating.add(root);
       try {
@@ -267,37 +394,52 @@ export function monitorData(api, isRepository, { worktreeBase } = {}) {
         const run = await view(snapshot, true, true);
         const request = run?.requests.find(r => r.id === input.request && r.session === input.session);
         const planKey = JSON.stringify([id, request?.planRequest, request?.questions]);
-        if (request?.kind === "plan" && answeredPlans.get(root) === planKey)
+        if (request?.kind === "plan" && answeredPlans.get(runKey) === planKey)
           throw new Error("The answer for this plan request was already sent.");
         const result = await replyToRequest(api, directory, request, input, snapshot);
-        if (request.kind === "plan") answeredPlans.set(root, planKey);
+        if (request.kind === "plan") answeredPlans.set(runKey, planKey);
         return result;
       } finally { operating.delete(root); }
     },
     async detail(root, id) {
-      const target = targets.get(root);
-      if (target?.runID !== id) return null;
-      const directory = target.rootDirectory ?? target.directory;
-      const { output: current } = await api("post", "/api/rpc/swarm-operator/inspect", { directory, data: { input: {} } });
-      if (current?.runID !== id || current.root !== root) return null;
-      const result = await view(current, false);
-      if (result && current.phase && result.phase !== current.phase)
-        throw new Error("The run changed during refresh.");
-      return result;
-    },
-    async plan(root, id, signal) {
-      const target = targets.get(root);
+      const runKey = keyOf(root, id);
+      const target = targets.get(runKey);
       if (!target || target.runID !== id) return null;
       const directory = target.rootDirectory ?? target.directory;
+      if (target.archived) return view(target, false);
+      const { output: current } = await api("post", "/api/rpc/swarm-operator/inspect", { directory, data: { input: {} } });
+      if (current?.runID === id && current.root === root) {
+        const result = await view(current, false);
+        if (result && current.phase && result.phase !== current.phase)
+          throw new Error("The run changed during refresh.");
+        return result;
+      }
+      if (current?.supportsHistory) {
+        const { output: history } = await api("post", "/api/rpc/swarm-operator/history", { directory, data: { input: { runID: id } } });
+        const archived = (Array.isArray(history) ? history : []).find(item => item.runID === id && item.root === root);
+        if (archived) {
+          const nextTarget = { ...archived, archived: true };
+          targets.set(runKey, nextTarget);
+          return view(nextTarget, false);
+        }
+      }
+      return null;
+    },
+    async plan(root, id, signal) {
+      const runKey = keyOf(root, id);
+      const initial = targets.get(runKey);
+      if (!initial || initial.runID !== id) return null;
+      const directory = initial.rootDirectory ?? initial.directory;
       const rpc = async (method, input) => (await api("post", `/api/rpc/swarm-deck/${method}`, {
         directory, data: { input }, signal,
       })).output;
-      const deck = await rpc("snapshot", { sessionID: root, compact: true });
+      const { target, deck } = await targetSnapshot(initial, runKey, root, id, rpc);
       if (deck?.root !== root || deck.id !== id || !deck.plan) return null;
       if (deck.supportsInitialPlan) {
         const plan = await rpc("initialPlan", { sessionID: root, runID: id });
         return plan && { content: plan.content, source: "enrollment" };
       }
+      if (target.archived) return null;
       // Older decks expose only a display path. Never accept a client-supplied
       // path or follow a replacement symlink when previewing the checkout copy.
       // Legacy display labels replace control characters with spaces and are
@@ -315,19 +457,56 @@ export function monitorData(api, isRepository, { worktreeBase } = {}) {
       return { content: plan.content, source: "checkout" };
     },
     async activity(root, id, role, sessionID, signal, output = false) {
-      const target = targets.get(root);
+      const target = targets.get(keyOf(root, id));
       if (!sessionID || !role || !target || target.runID !== id || (output && role === "orchestrator")) return null;
       const directory = target.rootDirectory ?? target.directory;
       // Check the current graph, including the deck's live membership check.
       // A role may have a different session after a retry or a new run.
       const deck = await readDeckPageSet(async (offset, revision) => {
-        const input = { sessionID, compact: !output, offset, ...(revision && { revision }) };
+        const input = {
+          sessionID: target.archived ? root : sessionID,
+          ...(target.archived && { runID: id }),
+          compact: !output, offset, ...(revision && { revision }),
+        };
         return (await api("post", "/api/rpc/swarm-deck/snapshot", { directory, data: { input }, signal })).output;
       });
       const row = deck?.rows.find(row => row.role === role && row.sessionID === sessionID);
       if (!row || deck.id !== id || deck.root !== root) return null;
       const pages = assistantPages(api, directory, sessionID, signal);
       return output ? latestOutput(pages, deck, row) : workFeed(pages, deck, row);
+    },
+    async report(root, id, signalID, signal) {
+      const runKey = keyOf(root, id);
+      const initial = targets.get(runKey);
+      if (!initial || initial.runID !== id || typeof signalID !== "string" || !signalID.startsWith("report:")) return null;
+      const directory = initial.rootDirectory ?? initial.directory;
+      const rpc = async (method, input) => (await api("post", `/api/rpc/swarm-deck/${method}`, {
+        directory, data: { input }, signal,
+      })).output;
+      const { target, deck: compact } = await targetSnapshot(initial, runKey, root, id, rpc);
+      if (compact?.root !== root || compact.id !== id) return null;
+      if (compact.supportsReviewReports) {
+        return rpc("reviewReport", { sessionID: root, runID: id, signalID });
+      }
+      const deck = await readDeckPageSet(async (offset, revision) =>
+        rpc("snapshot", { sessionID: root, ...(target.archived && { runID: id }), offset, ...(revision && { revision }) }));
+      if (deck?.root !== root || deck.id !== id) return null;
+      const entry = deck.signals.find(item => item.id === signalID);
+      if (!entry?.sessionID || entry.role === "orchestrator") return null;
+      return fallbackReviewReport(assistantPages(api, directory, entry.sessionID, signal), deck, entry);
+    },
+    async htmlReport(root, id, signal) {
+      const runKey = keyOf(root, id);
+      const initial = targets.get(runKey);
+      if (!initial || initial.runID !== id) return null;
+      const directory = initial.rootDirectory ?? initial.directory;
+      const rpc = async (method, input) => (await api("post", `/api/rpc/swarm-deck/${method}`, {
+        directory, data: { input }, signal,
+      })).output;
+      const { deck } = await targetSnapshot(initial, runKey, root, id, rpc);
+      if (deck?.root !== root || deck.id !== id || !deck.report) return null;
+      if (!deck.supportsHtmlReport) return { unsupported: true, path: deck.report };
+      return rpc("htmlReport", { sessionID: root, runID: id });
     },
   };
 }
@@ -511,13 +690,22 @@ export function monitorServer(data, observe = observeService, options = {}) {
         const run = await data.detail(url.searchParams.get("root"), url.searchParams.get("id"));
         return end(run ? 200 : 404, "application/json", JSON.stringify(run));
       }
-      if (["/plan", "/activity", "/output"].includes(url.pathname)) {
+      if (["/plan", "/activity", "/output", "/report", "/html-report"].includes(url.pathname)) {
         const query = url.searchParams;
         const controller = new AbortController();
         res.once("close", () => controller.abort());
         if (url.pathname === "/plan") {
           const plan = await data.plan(query.get("root"), query.get("id"), controller.signal);
           return end(plan ? 200 : 404, "application/json", JSON.stringify(plan));
+        }
+        if (url.pathname === "/report") {
+          const report = await data.report(query.get("root"), query.get("id"), query.get("signal"), controller.signal);
+          return end(report ? 200 : 404, "application/json", JSON.stringify(report));
+        }
+        if (url.pathname === "/html-report") {
+          const html = await data.htmlReport(query.get("root"), query.get("id"), controller.signal);
+          if (!html) return end(404, "application/json", JSON.stringify(null));
+          return end(html.error ? 409 : 200, "application/json", JSON.stringify(html));
         }
         const feed = await data.activity(query.get("root"), query.get("id"), query.get("role"), query.get("session"),
           controller.signal, url.pathname === "/output");
