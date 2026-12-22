@@ -125,7 +125,7 @@ GPT-6.2 Sol is the default and serves `ui-design-reviewer` and
 `specification-reviewer`. `build`, `builder`, and `test-engineer` retain
 GPT-6 Luna. Existing reasoning levels are unchanged.
 
-Both profiles enable local [Playwright MCP](https://github.com/microsoft/playwright-mcp)
+All profiles enable local [Playwright MCP](https://github.com/microsoft/playwright-mcp)
 servers through `npx -y @playwright/mcp@latest --headless`. OpenCode starts them
 automatically after the selected profile is regenerated with `oc2 --setup <name>`.
 This can download the package on first use; setup itself does not install or start it.
@@ -142,8 +142,8 @@ Use `/mcps` to check their connections.
 Work keeps the Snyk (`synk`), Lucid, and Datadog MCP servers disabled and blocks the Go usage plugin.
 `work-copilot-only` restricts provider use to `github-copilot` only, mirrors the
 work MCP and CA settings, and blocks both the Go and OpenAI usage plugins.
-Copilot is allowed, but no Copilot model ID is assumed: connect the account, check
-`/models`, then update the work profile if it should be the default.
+These profiles configure default Copilot model IDs, so connect the Copilot
+account and confirm available model IDs and variants with `/models` before use.
 Personal retains the local provider settings. Existing sessions can retain their
 selected model; profile defaults do not reset those selections.
 
@@ -156,7 +156,7 @@ are not a network sandbox for tools/plugins, an account/organization restriction
 or protection for a separately selected remote server. Use approved work accounts
 and enforce remote-server policy on that server.
 
-The optional `launcher.ca_file` setting belongs to the work profile. `oc2` sets
+The optional `launcher.ca_file` setting belongs to both work profiles. `oc2` sets
 `NODE_EXTRA_CA_CERTS` only when that file exists and the caller has not set a value.
 It does not set a corporate CA on a personal machine. This affects the launched
 client and newly inherited child processes, not an already-running server.
@@ -178,7 +178,7 @@ and [upstream LSP port task](https://github.com/anomalyco/opencode/issues/38528)
 Use each project's compiler, typecheck, or lint commands until runtime support
 is available. Reloading config or restarting the service does not add support.
 
-Both profiles inherit staged settings from `config/opencode/common.json`:
+All profiles inherit staged settings from `config/opencode/common.json`:
 
 - `kotlin-ls`: runs `kotlin-lsp --stdio` for `.kt` and `.kts`, using the official
   [JetBrains Kotlin LSP](https://github.com/Kotlin/kotlin-lsp), based on IntelliJ.
@@ -367,7 +367,7 @@ Shared swarm options are set in `config/opencode/common.json`, in the
 }
 ```
 
-Both profiles use **3 hours per dispatched agent turn** (elapsed time, not
+All profiles use **3 hours per dispatched agent turn** (elapsed time, not
 inactivity) and **300 seconds per controller operation**, including permission
 approval waits. The local plugin path resolves beside the generated
 `~/.config/opencode/opencode.jsonc`. Edit the shared source, then run

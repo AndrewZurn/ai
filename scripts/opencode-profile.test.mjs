@@ -24,6 +24,7 @@ function fixture(t) {
     "config/opencode/common.json",
     "config/opencode/profiles/personal.json",
     "config/opencode/profiles/work.json",
+    "config/opencode/profiles/work-copilot-only.json",
     "home/.config/opencode/plugins/swarm/lib/workflow.js",
     "home/.config/opencode/plugins/swarm/workflow.json",
   ]) fs.copyFileSync(path.join(repoRoot, file), path.join(repo, file));
@@ -86,6 +87,7 @@ test("discovers added profiles without changes to scripts", t => {
   success(result);
   assert.match(result.stdout, /personal\t/);
   assert.match(result.stdout, /work\t/);
+  assert.match(result.stdout, /work-copilot-only\t/);
   assert.match(result.stdout, /travel\t/);
   success(f.run(["--setup", "travel"]));
   assert.match(f.run(["--profile-status"]).stdout, /Profile: travel/);
@@ -148,7 +150,7 @@ test("personal defaults use Go with local providers, without work settings", t =
   });
 });
 
-for (const profile of ["work", "personal"]) {
+for (const profile of ["work", "work-copilot-only", "personal"]) {
   test(`${profile} inherits shared swarm deadlines and artifact exclusions`, t => {
     const f = fixture(t);
     success(f.run(["--setup", profile]));
@@ -206,6 +208,56 @@ test("work renders GPT-6.2 Astra and Sol assignments while retaining Luna models
     assert.equal(agentModel(text), expected[id] ?? "openai/gpt-6.2-sol",
       `${id}: generated Markdown`);
   }
+});
+
+test("work-copilot-only restricts provider use to github-copilot and renders Copilot agent models", t => {
+  const f = fixture(t);
+  const expected = {
+    build: "github-copilot/gemini-4-neon#xhigh",
+    plan: "github-copilot/gpt-6.3-astra#xhigh",
+    orchestrator: "github-copilot/gpt-6.3-astra#high",
+    builder: "github-copilot/gpt-6.3-astra#medium",
+    "test-engineer": "github-copilot/claude-opus-5.6#medium",
+    "ui-design-reviewer": "github-copilot/gpt-6.3-astra#medium",
+    "specification-reviewer": "github-copilot/gpt-6.3-astra#high",
+    "adversarial-reviewer": "github-copilot/gpt-6.3-astra#high",
+  };
+  const profile = JSON.parse(fs.readFileSync(f.profileFile("work-copilot-only"), "utf8"));
+  assert.deepEqual(profile.allowed_providers, ["github-copilot"]);
+  assert.equal(profile.launcher.ca_file, "/Library/Application Support/Netskope/STAgent/data/nscacert.pem");
+  success(f.run(["--setup", "work-copilot-only"]));
+  const config = f.config();
+  assert.equal(config.model, "github-copilot/gpt-6.3-astra#high");
+  for (const [id, model] of Object.entries(expected)) {
+    assert.equal(profile.config.agents[id].model, model, `${id}: work-copilot-only profile`);
+    assert.equal(config.agents[id].model, model, `${id}: generated JSON`);
+  }
+  for (const file of fs.readdirSync(path.join(f.repo, "home/.config/opencode/agents"))) {
+    const id = path.basename(file, ".md");
+    const text = fs.readFileSync(path.join(f.configDir, "agents", file), "utf8");
+    assert.equal(agentModel(text), expected[id] ?? "github-copilot/gpt-6.3-astra#high",
+      `${id}: generated Markdown`);
+  }
+  assert.deepEqual(config.policies.slice(-2), [
+    { action: "provider.use", resource: "*", effect: "deny" },
+    { action: "provider.use", resource: "github-copilot", effect: "allow" },
+  ]);
+  for (const plugin of ["*go-usage*", "*openai-usage*"]) {
+    assert(config.policies.some(rule => rule.action === "plugin.use" && rule.effect === "deny" &&
+      rule.resource === plugin), `missing deny rule for ${plugin}`);
+  }
+  assert.equal(config.providers, undefined);
+  const workProfile = JSON.parse(fs.readFileSync(f.profileFile("work"), "utf8"));
+  assert.deepEqual(profile.config.mcp, workProfile.config.mcp);
+  assert.deepEqual(Object.keys(config.mcp.servers).sort(), ["datadog", "lucid", "playwright", "synk", "ui-browser"]);
+  for (const name of ["synk", "lucid", "datadog"]) {
+    assert.equal(config.mcp.servers[name].disabled, true);
+  }
+  success(f.run(["--profile-status"]));
+  f.edit(f.profileFile("work-copilot-only"), p => {
+    p.config.agents.plan.model = "openai/gpt-6.3-astra#xhigh";
+  });
+  assert.equal(f.run(["--setup", "work-copilot-only"]).status, 1);
 });
 
 test("link setup never relinks generated agent files", t => {
@@ -515,7 +567,7 @@ test("failure installing the agents directory rolls back the whole profile, incl
   }
 });
 
-for (const profile of ["personal", "work"]) {
+for (const profile of ["personal", "work", "work-copilot-only"]) {
   test(`${profile} stages JetBrains Kotlin and Eclipse Java language servers`, t => {
     const f = fixture(t);
     success(f.run(["--setup", profile]));

@@ -1,0 +1,86 @@
+{
+  "description": "GitHub Copilot only",
+  "allowed_providers": [
+    "github-copilot"
+  ],
+  "launcher": {
+    "ca_file": "/Library/Application Support/Netskope/STAgent/data/nscacert.pem"
+  },
+  "config": {
+    "model": "github-copilot/gpt-6.3-astra#high",
+    "agents": {
+      "build": {
+        "model": "github-copilot/gemini-4-neon#xhigh"
+      },
+      "plan": {
+        "model": "github-copilot/gpt-6.3-astra#xhigh"
+      },
+      "orchestrator": {
+        "model": "github-copilot/gpt-6.3-astra#high"
+      },
+      "builder": {
+        "model": "github-copilot/gpt-6.3-astra#medium"
+      },
+      "test-engineer": {
+        "model": "github-copilot/claude-opus-5.6#medium"
+      },
+      "ui-design-reviewer": {
+        "model": "github-copilot/gpt-6.3-astra#medium"
+      },
+      "specification-reviewer": {
+        "model": "github-copilot/gpt-6.3-astra#high"
+      },
+      "adversarial-reviewer": {
+        "model": "github-copilot/gpt-6.3-astra#high"
+      }
+    },
+    "policies": [
+      {
+        "action": "plugin.use",
+        "resource": "*go-usage*",
+        "effect": "deny"
+      },
+      {
+        "action": "plugin.use",
+        "resource": "*openai-usage*",
+        "effect": "deny"
+      }
+    ],
+    "mcp": {
+      "servers": {
+        "synk": {
+          "type": "local",
+          "disabled": true,
+          "command": [
+            "npx",
+            "-y",
+            "snyk@latest",
+            "mcp",
+            "-t",
+            "stdio"
+          ],
+          "environment": {
+            "SNYK_TOKEN": "{env:SNYK_TOKEN}",
+            "SNYK_CFG_ORG": "{env:SNYK_CFG_ORG}"
+          }
+        },
+        "lucid": {
+          "type": "local",
+          "disabled": true,
+          "command": [
+            "npx",
+            "-y",
+            "mcp-remote",
+            "https://mcp.lucid.app/mcp"
+          ]
+        },
+        "datadog": {
+          "type": "remote",
+          "disabled": true,
+          "url": "https://mcp.datadoghq.com/v1/mcp?referrer_ide=opencode-plugin&plugin_version=0.7.13&toolsets=all",
+          "oauth": {}
+        }
+      }
+    }
+  }
+}

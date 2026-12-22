@@ -14,13 +14,13 @@
         "model": "github-copilot/gemini-4-neon#xhigh"
       },
       "plan": {
-        "model": "openai/gpt-6.3-astra#high"
+        "model": "openai/gpt-6.3-astra#xhigh"
       },
       "orchestrator": {
         "model": "openai/gpt-6.3-astra#high"
       },
       "builder": {
-        "model": "openai/gpt-6.3-astra#high"
+        "model": "openai/gpt-6.3-astra#medium"
       },
       "test-engineer": {
         "model": "github-copilot/claude-opus-5.5#medium"
