@@ -9,6 +9,7 @@
 .local/bin/oc2
 .local/bin/oc2-swarms
 .local/bin/oc2-restart-service
+.local/bin/gh-copilot-usage
 .gemini/settings.json
 .gemini/skills
 .gemini/GEMINI.md

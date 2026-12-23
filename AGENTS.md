@@ -28,6 +28,8 @@ Use the scripts below as the primary validation mechanisms.
   - `./scripts/check-links.sh`
 - Test link migration in an isolated temporary home:
   - `bash scripts/test-links.sh`
+- Test the GitHub Copilot usage CLI script with mocked `gh` responses:
+  - `bash scripts/test-gh-copilot-usage.sh`
 - Test OpenCode profiles and the launcher in isolated temporary homes:
   - `node --test scripts/opencode-profile.test.mjs`
 - Test the OpenCode preview command without Tailscale (LAN cases need a private IPv4 address):

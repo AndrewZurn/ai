@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: gh-copilot-usage [OPTIONS]
+
+Show current monthly GitHub Copilot credit or premium-request utilization.
+
+Options:
+  --oneline, -1  Print a single-line summary
+  --json         Print normalized usage fields as JSON
+  --raw          Print the raw JSON response from /copilot_internal/user
+  -h, --help     Show this help message
+
+Authentication:
+  Uses `gh api /copilot_internal/user` with your active `gh` auth (GH_TOKEN,
+  GITHUB_TOKEN, or keyring). If neither GH_TOKEN nor GITHUB_TOKEN is set and
+  the default `gh` call fails, retries with GITHUB_OAUTH when set.
+EOF
+}
+
+output_mode="pretty"
+mode_selected=0
+
+set_mode() {
+  local new_mode="$1"
+  if [[ "${mode_selected}" -eq 1 && "${output_mode}" != "${new_mode}" ]]; then
+    printf "Error: Conflicting output options (--%s and --%s).\n" \
+      "${output_mode}" "${new_mode}" >&2
+    exit 1
+  fi
+  output_mode="${new_mode}"
+  mode_selected=1
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --oneline|-1)
+      set_mode "oneline"
+      ;;
+    --json)
+      set_mode "json"
+      ;;
+    --raw)
+      set_mode "raw"
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf "Error: Unknown option: %s\n" "$1" >&2
+      printf "Run 'gh-copilot-usage --help' for usage.\n" >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+if ! command -v gh >/dev/null 2>&1; then
+  printf "Error: 'gh' (GitHub CLI) was not found on PATH.\n" >&2
+  exit 1
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  printf "Error: 'jq' was not found on PATH.\n" >&2
+  exit 1
+fi
+
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/gh-copilot-usage-XXXXXX")
+trap 'rm -rf "${tmp_dir}"' EXIT
+
+body_file="${tmp_dir}/response.json"
+err_file="${tmp_dir}/error.txt"
+
+fetch_usage() {
+  if [[ -n "${GH_TOKEN:-}" || -n "${GITHUB_TOKEN:-}" ]]; then
+    gh api /copilot_internal/user >"${body_file}" 2>"${err_file}"
+    return $?
+  fi
+
+  if gh api /copilot_internal/user >"${body_file}" 2>"${err_file}"; then
+    return 0
+  fi
+
+  if [[ -n "${GITHUB_OAUTH:-}" ]]; then
+    GH_TOKEN="${GITHUB_OAUTH}" gh api /copilot_internal/user >"${body_file}" 2>"${err_file}"
+    return $?
+  fi
+
+  return 1
+}
+
+if ! fetch_usage; then
+  printf "Error: Failed to query GitHub Copilot usage via /copilot_internal/user.\n" >&2
+  if [[ -s "${err_file}" ]]; then
+    cat "${err_file}" >&2
+  fi
+  printf "Check 'gh auth status' or set GH_TOKEN / GITHUB_TOKEN / GITHUB_OAUTH.\n" >&2
+  exit 1
+fi
+
+if ! jq -e 'type == "object"' "${body_file}" >/dev/null 2>&1; then
+  printf "Error: GitHub API returned a non-JSON response.\n" >&2
+  exit 1
+fi
+
+if [[ "${output_mode}" == "raw" ]]; then
+  jq . "${body_file}"
+  exit 0
+fi
+
+if ! jq -e '.quota_snapshots.premium_interactions | type == "object"' "${body_file}" >/dev/null 2>&1; then
+  api_message=$(jq -r '.message // empty' "${body_file}" 2>/dev/null || true)
+  if [[ -n "${api_message}" ]]; then
+    printf "Error: Copilot quota data unavailable: %s\n" "${api_message}" >&2
+  else
+    printf "Error: Response did not include quota_snapshots.premium_interactions.\n" >&2
+  fi
+  exit 1
+fi
+
+if ! jq -e '
+  . as $root
+  | .quota_snapshots.premium_interactions as $q
+  | ($q.unlimited == true) as $unlimited
+  | (
+      if ($q.token_based_billing | type == "boolean") then $q.token_based_billing
+      else ($root.token_based_billing == true)
+      end
+    ) as $token_based
+  | $unlimited or (
+      ($q.entitlement | type == "number")
+      and (
+        ($q.remaining | type == "number")
+        or ($q.quota_remaining | type == "number")
+        or ($token_based and ($q.credits_used | type == "number"))
+      )
+    )
+' "${body_file}" >/dev/null 2>&1; then
+  printf "Error: Incomplete Copilot quota data in quota_snapshots.premium_interactions.\n" >&2
+  exit 1
+fi
+
+jq_program='
+def mag:
+  if . < 0 then -. else . end;
+
+def round1:
+  ((. * 10 | round) / 10) | if . == 0 then 0 else . end;
+
+def fmt_int:
+  (if . < 0 then "-" else "" end) as $sign
+  | (mag | floor | tostring) as $s
+  | ($s | length) as $len
+  | $sign + (
+      [range(0; $len) | $s[.:.+1]]
+      | to_entries
+      | map(
+          if (.key > 0) and ((($len - .key) % 3) == 0)
+          then "," + .value
+          else .value
+          end
+        )
+      | join("")
+    );
+
+def fmt_num:
+  if . == null then "n/a"
+  elif (. == floor) then fmt_int
+  else
+    (if . < 0 then "-" else "" end) as $sign
+    | (mag | tostring | split(".")) as $parts
+    | $sign + ($parts[0] | tonumber | fmt_int) + "." + $parts[1]
+  end;
+
+def fmt_pct:
+  if . == null then "n/a"
+  else
+    (. * 10 | round) as $t
+    | (if $t < 0 then "-" else "" end) as $sign
+    | ($t | mag) as $a
+    | "\($sign)\(($a / 10) | floor).\($a % 10)%"
+  end;
+
+. as $root
+| .quota_snapshots.premium_interactions as $q
+| ($q.unlimited == true) as $unlimited
+| (
+    if ($q.token_based_billing | type == "boolean") then $q.token_based_billing
+    else ($root.token_based_billing == true)
+    end
+  ) as $token_based
+| (if $token_based then "credits" else "requests" end) as $unit
+| (if ($q.entitlement | type == "number") then $q.entitlement else 0 end) as $entitlement
+| (if ($q.overage_count | type == "number") then $q.overage_count else 0 end) as $overage_count
+| (
+    if $unlimited then 0
+    elif ($token_based | not) and ($q.quota_remaining | type == "number") then $q.quota_remaining
+    elif ($q.remaining | type == "number") then $q.remaining
+    elif ($q.quota_remaining | type == "number") then $q.quota_remaining
+    elif ($token_based and ($q.credits_used | type == "number") and $entitlement > 0) then ($entitlement - $q.credits_used)
+    else 0
+    end
+  ) as $raw_remaining
+| (if $raw_remaining < 0 then 0 else $raw_remaining end) as $remaining
+| (
+    if $unlimited then null
+    elif ($token_based and ($q.credits_used | type == "number")) then $q.credits_used
+    elif ($raw_remaining < 0 and $overage_count == 0) then ($entitlement - $raw_remaining)
+    else ($entitlement - $remaining + $overage_count)
+    end
+    | if . != null and . < 0 then 0 else . end
+  ) as $used
+| (
+    if $unlimited then null
+    elif ($entitlement > 0) then (($used / $entitlement) * 100 | round1)
+    elif ($q.percent_remaining | type == "number") then ((100 - $q.percent_remaining) | round1)
+    else null
+    end
+  ) as $percent_used
+| (
+    if $unlimited then null
+    elif ($entitlement > 0) then (($remaining / $entitlement) * 100 | round1)
+    elif ($q.percent_remaining | type == "number") then ($q.percent_remaining | round1)
+    else null
+    end
+  ) as $percent_remaining
+| {
+    login: ($root.login // null),
+    plan: ($root.copilot_plan // null),
+    organizations: ($root.organization_login_list // []),
+    unit: $unit,
+    token_based_billing: $token_based,
+    unlimited: $unlimited,
+    entitlement: (if $unlimited then null else $entitlement end),
+    used: $used,
+    remaining: (if $unlimited then null else $remaining end),
+    percent_used: $percent_used,
+    percent_remaining: $percent_remaining,
+    api_percent_remaining: (if ($q.percent_remaining | type == "number") then $q.percent_remaining else null end),
+    overage_count: $overage_count,
+    overage_permitted: ($q.overage_permitted // false),
+    reset_date: ($root.quota_reset_date // null),
+    reset_date_utc: ($root.quota_reset_date_utc // null),
+    timestamp_utc: ($q.timestamp_utc // null)
+  } as $summary
+| if $mode == "json" then
+    $summary
+  elif $mode == "oneline" then
+    (
+      if $summary.unlimited then
+        "Copilot: unlimited"
+      else
+        "Copilot: \($summary.used | fmt_num) / \($summary.entitlement | fmt_num) \($summary.unit) used (\($summary.percent_used | fmt_pct)) | \($summary.remaining | fmt_num) left (\($summary.percent_remaining | fmt_pct))"
+        + (if $summary.overage_count > 0 then " | overage \($summary.overage_count | fmt_num)" else "" end)
+      end
+      + (if $summary.reset_date != null then " | resets \($summary.reset_date)" else "" end)
+    )
+  else
+    (
+      ([$summary.login, $summary.plan, ($summary.organizations | join(", "))]
+        | map(select(. != null and . != ""))
+        | join(" · ")) as $meta
+      | [
+          "GitHub Copilot Monthly Usage" + (if $meta != "" then " (\($meta))" else "" end),
+          (
+            if $summary.unlimited then
+              "  Quota:      Unlimited"
+            else
+              "  Used:       \($summary.used | fmt_num) / \($summary.entitlement | fmt_num) \($summary.unit) (\($summary.percent_used | fmt_pct))",
+              "  Remaining:  \($summary.remaining | fmt_num) / \($summary.entitlement | fmt_num) \($summary.unit) (\($summary.percent_remaining | fmt_pct))"
+            end
+          ),
+          (if $summary.overage_count > 0 then "  Overage:    \($summary.overage_count | fmt_num) \($summary.unit)" else empty end),
+          (if $summary.reset_date != null then "  Resets:     \($summary.reset_date)" else empty end)
+        ]
+      | join("\n")
+    )
+  end
+'
+
+if [[ "${output_mode}" == "json" ]]; then
+  jq --arg mode "json" "${jq_program}" "${body_file}"
+else
+  jq -r --arg mode "${output_mode}" "${jq_program}" "${body_file}"
+fi
